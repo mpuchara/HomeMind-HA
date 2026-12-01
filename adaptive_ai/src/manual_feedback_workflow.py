@@ -10,6 +10,8 @@ creation remains owned by agent_workflow_actions and the parent model stays immu
 """
 from __future__ import annotations
 
+import json
+import math
 import time
 
 from agent_candidate_lineage import config_fingerprint, model_metadata
@@ -20,6 +22,7 @@ from manual_feedback import _manual_value
 from manual_feedback_unified import latest_feedback_since
 from teaching_rl import fingerprint as rl_fingerprint
 from training_budget import TRAINING_BUDGET
+from workflow_request_queue import _request_id
 
 
 
@@ -145,6 +148,19 @@ def _link_change_context(manager, feedback_id, agent_id, started_ts):
     return None
 
 
+def _point_receipt(store, request_id, request_json):
+    with store.conn() as connection:
+        row = connection.execute(
+            "SELECT request_json,result_json FROM agent_correct_point_receipts WHERE request_id=?",
+            (request_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    if row["request_json"] != request_json:
+        raise ValueError("request_id already belongs to a different Correct point")
+    return json.loads(row["result_json"])
+
+
 def install(manager):
     if getattr(manager, "_manual_feedback_workflow_installed", False):
         return manager
@@ -161,13 +177,40 @@ def install(manager):
     original_commit = manager.workflow_correct_commit
     original_change = manager.workflow_change_decision
 
-    def add_correct_label(ref, desired, sample_ts):
+    def add_correct_label(ref, desired, sample_ts, *, request_id=None,
+                          expected_generation_id=None, expected_generation_number=None):
         service = getattr(manager.engine, "rl_teaching", None)
         journal = getattr(manager.engine, "manual_feedback_journal", None)
         if journal is None or not callable(getattr(service, "add_feedback_label", None)):
+            if request_id is not None:
+                raise ValueError("Durable Correct point journal is unavailable")
             return original_add(ref, desired, sample_ts)
 
+        request_json = None
+        if request_id is not None:
+            if not isinstance(request_id, str) or not request_id.strip():
+                raise ValueError("Correct request_id must be a non-empty string")
+            request_id = _request_id(request_id)
+            try:
+                sample_ts, desired = float(sample_ts), float(desired)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Correct point requires a valid timestamp and desired value") from exc
+            if not math.isfinite(sample_ts) or not math.isfinite(desired):
+                raise ValueError("Correct point requires a finite timestamp and desired value")
+            if (not isinstance(expected_generation_id, str) or not expected_generation_id
+                    or type(expected_generation_number) is not int):
+                raise ValueError("Correct point requires the selected generation")
+            request_json = json.dumps([str(ref), expected_generation_id,
+                                       expected_generation_number, sample_ts, desired])
+            receipt = _point_receipt(manager.store, request_id, request_json)
+            if receipt is not None:
+                return receipt
+
         generation, agent = _resolve_history_generation(manager, ref)
+        if request_id is not None and (
+                generation["generation_id"] != expected_generation_id
+                or generation["generation_number"] != expected_generation_number):
+            raise ValueError("Generation changed since the Correct point was selected")
         if generation.get("lifecycle_state") in {"discarded", "pruned", "promoted"}:
             raise ValueError("Generation model is no longer retained")
         initial_model = manager.store.get_model(agent["id"])
@@ -175,6 +218,9 @@ def install(manager):
             raise ValueError("Generation has no usable model")
         initial_identity = model_metadata(initial_model)["model_identity"]
         point = manager.workflow_correct_point(ref, float(sample_ts))
+        if (point.get("generation_id", generation["generation_id"]) != generation["generation_id"]
+                or point.get("generation_number", generation["generation_number"]) != generation["generation_number"]):
+            raise ValueError("Generation changed while reading the Correct point")
         if point.get("desired") is None:
             raise ValueError("This generation has no observed prediction at that moment; a gap cannot be corrected")
         if point.get("current") is None or not point.get("context_complete"):
@@ -192,12 +238,16 @@ def install(manager):
         normalized = _manual_value(agent, target_state, desired)
         signature = teaching_signature(policy, states, temporal, float(sample_ts))
         with manager.store.correct_label_transaction():
+            if request_id is not None:
+                receipt = _point_receipt(manager.store, request_id, request_json)
+                if receipt is not None:
+                    return receipt
             current_generation, current_agent = _resolve_history_generation(manager, ref)
             current_model = manager.store.get_model(agent["id"])
             if (current_generation.get("lifecycle_state") in {"discarded", "pruned", "promoted"}
                     or current_generation["generation_id"] != generation["generation_id"]
                     or current_generation["generation_number"] != generation["generation_number"]
-                    or config_fingerprint(current_agent) != config_fingerprint(agent)
+                    or current_model is None or config_fingerprint(current_agent) != config_fingerprint(agent)
                     or model_metadata(current_model)["model_identity"] != initial_identity):
                 raise ValueError("Generation changed while preparing the Correct point; select it again")
             _retire_same_correct_point(manager, agent, sample_ts)
@@ -208,9 +258,16 @@ def install(manager):
                 scope="similar_context", states=states, temporal=temporal,
                 policy=policy, signature=signature,
             )
-        result = dict(result or {})
-        result["generation_id"] = generation["generation_id"]
-        result["parent_model_unchanged"] = True
+            result = dict(result or {})
+            result["generation_id"] = generation["generation_id"]
+            result["parent_model_unchanged"] = True
+            if request_id is not None:
+                result.update(request_id=request_id, durable=True)
+                with manager.store.conn() as connection:
+                    connection.execute(
+                        "INSERT INTO agent_correct_point_receipts VALUES(?,?,?)",
+                        (request_id, request_json, json.dumps(result, separators=(",", ":"))),
+                    )
         return result
 
     def undo_correct_label(ref):

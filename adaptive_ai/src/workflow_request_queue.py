@@ -138,7 +138,7 @@ class WorkflowRequestQueue(threading.Thread):
         read_parent = getattr(self.manager, "workflow_correct_parent_token", None)
         parent = read_parent(ref) if callable(read_parent) else None
         payload = json.dumps({"generation_ref": ref, "parent": parent}, separators=(",", ":"))
-        with self.store.lock, self.store.conn() as c:
+        with self.store.lock, self.store.conn(durable=True) as c:
             existing = c.execute(
                 "SELECT * FROM agent_workflow_requests WHERE request_id=?",
                 (rid,),

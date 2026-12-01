@@ -340,7 +340,7 @@ class Store:
         if not self.lock.acquire(timeout=0.25):
             raise sqlite3.OperationalError("database is locked")
         try:
-            with self.background_sqlite(retryable=False), self.conn() as connection:
+            with self.background_sqlite(retryable=False), self.conn(durable=True) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 callbacks = []
                 self._connection_session.correct_label = (connection, callbacks)
@@ -361,13 +361,15 @@ class Store:
             transaction[1].append(callback)
 
     @contextmanager
-    def conn(self):
+    def conn(self, *, durable=False):
         correct_label = getattr(self._connection_session, "correct_label", None)
         if correct_label is not None:
             yield correct_label[0]
             return
         borrowed = getattr(self._connection_session, "connection", None)
-        reuse = borrowed is not None and not borrowed.in_transaction
+        # A critical write owns its connection so FULL cannot leak into a
+        # borrowed inference session or be accidentally downgraded by one.
+        reuse = not durable and borrowed is not None and not borrowed.in_transaction
         busy_timeout_ms = getattr(self._connection_session, "busy_timeout_ms", None)
         if busy_timeout_ms is None:
             busy_timeout_ms = 60000 if self.training_worker_process else 30000
@@ -408,7 +410,7 @@ class Store:
                 if reuse:
                     self._connection_session.connection_busy_timeout_ms = busy_timeout_ms
             if not reuse:
-                c.execute("PRAGMA synchronous=NORMAL")
+                c.execute("PRAGMA synchronous=FULL" if durable else "PRAGMA synchronous=NORMAL")
                 if getattr(self, 'recovery_generation', False):
                     page_size = int(c.execute('PRAGMA page_size').fetchone()[0])
                     disk_mb = max(16,min(2048,int(OPTIONS.get('max_recovery_disk_mb',512))))
