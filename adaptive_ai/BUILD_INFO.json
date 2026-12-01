@@ -1,9 +1,14 @@
 {
-  "version": "0.15.25",
-  "release_date": "2026-11-26",
-  "base_version": "0.15.24",
-  "base_commit": "97f1207f8c3db349b5673b0cb32fd7de5fa98fe3",
-  "release_status": "pi5-manual-validation-candidate-poll-batch",
+  "version": "0.15.26",
+  "release_date": "2026-12-02",
+  "base_version": "0.15.25",
+  "base_commit": "f16bc60e15ca0d5f1ca6548d2eafc0cc3173c0dd",
+  "release_status": "pi5-manual-validation-candidate-storage-redesign-in-progress",
+  "storage_redesign": {
+    "scope": "WAL scheduling, idempotent Correct point receipts, runtime storage quarantine and write diagnostics",
+    "physical_pi_validation": "NOT RUN",
+    "report": "docs/STORAGE_REDESIGN_PROGRESS.md"
+  },
   "poll_batch_storage": {
     "scope": "adaptive 128-row FIFO poll-only turn with normal 64-row fallback, bounded payload and same prune boundary",
     "receipt_and_replay_contract": "unchanged event and received timestamps, keys, payload and protection queries",
