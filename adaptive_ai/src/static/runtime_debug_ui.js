@@ -36,18 +36,24 @@
     const budget=sqlite.storage_budget||{};
     const wal=sqlite.wal_checkpoint||{};
     const health=wal.write_health||{};
+    const integrity=sqlite.integrity_health||{};
     const training=status.history?.training_process||{};
     const mib=value=>value==null||!Number.isFinite(Number(value))?'—':(Number(value)/1048576).toLocaleString(undefined,{maximumFractionDigits:2})+' MiB';
     const rate=value=>value==null?'—':mib(value)+' / h';
-    const storageHealth=Object.keys(health).length?`
+    const storageHealth=Object.keys(health).length||integrity.state?`
       <div class="history-timing"><b>Storage Health</b><span>RAM only · Linux I/O accounting, not physical SD wear</span></div>
+      ${integrity.write_blocked?`<div class="notice" role="alert">Add-on persistence and Control paused. Correct, model publication and cleanup are unavailable.</div>`:''}
       <div class="history-grid runtime-debug-grid">
-        <div><b>${health.available&&!health.stale?rate(health.recent_write_bytes_per_hour):'—'}</b><span>runtime writes · up to 5 min</span></div>
-        <div><b>${health.available&&!health.stale?rate(health.hour_write_bytes_per_hour):'—'}</b><span>runtime writes · up to 60 min</span></div>
+        <div><b>${escLocal(integrity.state||'—')}</b><span>SQLite integrity and write admission</span></div>
+        <div><b>${mib(health.recent_write_bytes)}</b><span>runtime writes · up to 5 min · ${rate(health.recent_write_bytes_per_hour)}</span></div>
+        <div><b>${mib(health.hour_write_bytes)}</b><span>runtime writes · up to 60 min · ${rate(health.hour_write_bytes_per_hour)}</span></div>
+        <div><b>${mib(health.day_write_bytes)}</b><span>runtime writes · up to 24 h · ${Number(health.day_window_seconds||0).toFixed(0)} s coverage</span></div>
         <div><b>${mib(health.observed_write_bytes)}</b><span>observed writes since valid baseline</span></div>
         <div><b>${mib(wal.wal_bytes)}</b><span>WAL allocated · not bytes written</span></div>
         <div><b>${mib(training.write_bytes)}</b><span>training process · latest reported cumulative counter</span></div>
+        <div><b>${ms(wal.mean_duration_ms)} / ${ms(wal.max_duration_ms)}</b><span>PASSIVE checkpoint · mean / max</span></div>
       </div>
+      ${Object.keys(integrity.error_counts||{}).length?`<div class="history-meta">${escLocal(Object.entries(integrity.error_counts).map(([name,count])=>name+' '+count).join(' · '))}</div>`:''}
       <div class="history-meta"><span>${health.available&&!health.stale?'Sample age '+Number(health.sample_age_seconds??0).toFixed(0)+' s · '+Number(health.recent_window_seconds??0).toFixed(0)+' s recent coverage':'Write counter unavailable or stale; no rate inferred.'}</span>
       <span>Runtime accounting can include reaped children; active workers are not a complete separate total. Do not add these counters. Restart resets the observation window.</span></div>`:'';
     const audit=status.provenance_queue?.events?.audit_health||dbg.event_audit_health||(status.engine||dbg.engine)?.deferred_persistence?.provenance?.events?.audit_health||{};

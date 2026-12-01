@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from sqlite_background import connection_session, is_sqlite_busy
+from sqlite_health import StorageQuarantined
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from context import target_value
@@ -697,6 +698,8 @@ def register_mutation_routes(registry, manager):
         except ValueError as exc:
             return http.send_json(409, {"error": str(exc)})
         except Exception as exc:
+            if isinstance(exc, StorageQuarantined):
+                return http.send_json(503, {"error": str(exc), "storage_state": "DATABASE CORRUPTED"})
             if action == "correct-label" and is_sqlite_busy(exc):
                 return http.send_json(503, {"error": "SQLite is busy; retry saving this Correct point"})
             return http.send_json(

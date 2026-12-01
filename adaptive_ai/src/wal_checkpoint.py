@@ -7,6 +7,7 @@ from pathlib import Path
 
 from telemetry import RUNTIME_DEBUG, TELEMETRY
 from sqlite_policy import WAL_RETAIN_BYTES
+from sqlite_health import is_quarantined
 from storage_write_health import StorageWriteHealth
 
 
@@ -141,6 +142,8 @@ class WALCheckpointWorker:
         timeout means no lock retry; disk I/O itself has no wall-clock bound. This
         is infrequent maintenance, never a foreground durability barrier.
         """
+        if is_quarantined(self.store):
+            return False
         size = self.sample_storage()
         if (size is None or size < self.RECLAIM_THRESHOLD_BYTES
                 or checkpoint_result.get("busy")
@@ -172,7 +175,7 @@ class WALCheckpointWorker:
             # background batches a bounded opportunity to drain before trying.
             with self.lock:
                 self.stats['quiesce_runs'] += 1
-            if self.stop_event.wait(self.quiesce_seconds):
+            if self.stop_event.wait(self.quiesce_seconds) or is_quarantined(self.store):
                 status = 'cancelled'
                 return False
             connection.execute("PRAGMA busy_timeout=0")
@@ -193,6 +196,9 @@ class WALCheckpointWorker:
                     budget.sample()  # Resume RAM-only recording admission after recovery.
             return not bool(busy)
         except Exception as exc:
+            health = getattr(self.store, "sqlite_health", None)
+            if health is not None:
+                health.observe(exc)
             # Keep PASSIVE scheduling alive. Busy is a normal row result; an I/O
             # error here must not force every foreground commit to checkpoint.
             with self.lock:
@@ -212,6 +218,9 @@ class WALCheckpointWorker:
             RUNTIME_DEBUG.end(trace, status=status, **fields)
 
     def _error(self, exc):
+        health = getattr(self.store, "sqlite_health", None)
+        if health is not None:
+            health.observe(exc)
         with self.lock:
             # New foreground connections fall back to ordinary auto-checkpoints.
             self.active = False
@@ -291,7 +300,7 @@ class WALCheckpointWorker:
             while not self.stop_event.is_set():
                 requested = self.wake_event.wait(self.POLL_SECONDS)
                 self.wake_event.clear()
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or is_quarantined(self.store):
                     break
                 try:
                     age = time.monotonic() - last_attempt
@@ -343,10 +352,11 @@ class WALCheckpointWorker:
                     clean_version = None  # checkpoint() records the failure.
                 finally:
                     last_attempt = time.monotonic()
-            try:
-                self.checkpoint(connection, reason="shutdown")
-            except Exception:
-                pass  # Keeper's final close still performs SQLite's native cleanup.
+            if not is_quarantined(self.store):
+                try:
+                    self.checkpoint(connection, reason="shutdown")
+                except Exception:
+                    pass  # Keeper's final close still performs SQLite's native cleanup.
         except Exception as exc:
             self._error(exc)
         finally:

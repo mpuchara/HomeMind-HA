@@ -7,6 +7,7 @@ adding a second dispatcher: Executor remains the only HA command boundary.
 from __future__ import annotations
 from sqlite_background import background_sqlite, is_sqlite_busy, run_connection_worker, DeferredBatchError
 from storage_budget import StoragePressure, StorageRetry, require_storage_available, storage_recording_paused
+from sqlite_health import is_quarantined
 
 from contextlib import contextmanager
 import threading
@@ -374,6 +375,8 @@ def install(core):
             # event turn so a very large event backlog cannot starve Shadow decisions/ACKs.
             deferred_event.wait(2.0)
             deferred_event.clear()
+            if is_quarantined(store):
+                return
             try:
                 with background_sqlite(store):
                     flush_all_provenance(max_event_batches=4)

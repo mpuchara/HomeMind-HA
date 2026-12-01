@@ -1,6 +1,7 @@
 """Bounded background cleanup of replay/audit data, never durable preferences."""
 import threading
 import time
+from sqlite_health import is_quarantined
 from datetime import datetime, timezone
 from storage_recovery import StorageRecovery
 
@@ -157,6 +158,8 @@ class StorageRetention:
         return reclaimed
 
     def run_once(self, now=None):
+        if is_quarantined(self.store):
+            return 0
         now = time.time() if now is None else float(now)
         cutoff = now - self.days * 86400
         deleted = 0
@@ -232,7 +235,7 @@ class StorageRetention:
 
     def _run(self):
         next_retention = 0.
-        while not self.stop_event.is_set():
+        while not self.stop_event.is_set() and not is_quarantined(self.store):
             self.wake_event.clear()
             try:
                 self.recovery.step()

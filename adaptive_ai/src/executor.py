@@ -10,6 +10,7 @@ from control import timing_for, legal_value, review_status, same_value
 from context import target_value, target_call
 from settings import (OPTIONS, now_ts)
 from storage import STORE
+from sqlite_health import StorageQuarantined, is_quarantined
 from ha import HA, AUTOMATION_KNOWLEDGE
 from telemetry import TELEMETRY
 from action_latency import service_started, service_returned
@@ -57,6 +58,8 @@ class Executor:
         the complete resource set from fresh config and serialize ownership checks under
         the same canonical arbiter locks used by dispatch reservations.
         """
+        if is_quarantined(STORE):
+            raise StorageQuarantined('Control is paused because persistence is unavailable')
         with self.target_lock(agent['target_entity']):
             current = STORE.get_agent_config(agent['id'])
             if not current or not current['enabled'] or current.get('training_state') != 'qualified':
@@ -212,6 +215,8 @@ class Executor:
         timestamp = now_ts()
         if intent.expired(timestamp):
             return reject('expired: intent TTL exceeded', 'EXPIRED')
+        if is_quarantined(STORE):
+            return reject('storage: Control paused because persistence is unavailable', decision='paused')
         agent = STORE.get_agent_config(intent.agent_id)
         if not agent or not agent['enabled']:
             return reject('disabled: agent missing or disabled')
@@ -339,10 +344,12 @@ class Executor:
             return reject('experiment: another probe is active or this trial was revoked', decision='waiting')
         rt.update(last_service_ts=now_ts(), last_service=f'{domain}.{service}', last_service_data=data,
                   device_dispatch_semantics=plan.get('semantics'))
-        engine.record_command(agent, value)
-        started = now_ts()
-        request_started = service_started(engine, rt, started)
         try:
+            engine.record_command(agent, value)
+            if is_quarantined(STORE):
+                raise StorageQuarantined('Control is paused because persistence is unavailable')
+            started = now_ts()
+            request_started = service_started(engine, rt, started)
             request_ok = False
             try:
                 response = self._service(domain, service, data)
@@ -423,8 +430,10 @@ class Executor:
             )
             if not reservation:
                 raise ValueError('Shared resource lease/min-dwell is active')
-            self.engine.record_command(agent, value)
             try:
+                self.engine.record_command(agent, value)
+                if is_quarantined(STORE):
+                    raise StorageQuarantined('Control is paused because persistence is unavailable')
                 response = self._service(plan['domain'], plan['service'], plan['data'])
                 self.engine.record_command(agent, value, response)
             except Exception:

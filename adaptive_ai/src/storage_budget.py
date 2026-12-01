@@ -13,6 +13,7 @@ import time
 from contextlib import contextmanager, closing
 from pathlib import Path
 from sqlite_background import is_sqlite_busy
+from sqlite_health import is_quarantined
 
 MIB = 1024 * 1024
 MAX_WRITE_BYTES = 16 * MIB
@@ -72,6 +73,7 @@ def _payload_bytes(parameters):
 class StorageBudget:
     def __init__(self, path, options):
         self.path = Path(path)
+        self.integrity_health = None
         self.mode = options.get('storage_budget_mode', 'auto')
         self.auto_use_percent = max(10, min(80, int(options.get('storage_auto_use_percent', 50))))
         self.auto_pool_bytes = None
@@ -419,6 +421,13 @@ class BudgetConnection(sqlite3.Connection):
         self.storage_denial = None
         budget = self.storage_budget
         write = budget is not None and _is_write(sql)
+        if budget is not None and budget.integrity_health is not None:
+            health = budget.integrity_health
+            if health.quarantined.is_set() and (write or re.match(
+                    r'\s*(?:BEGIN\s+(?:IMMEDIATE|EXCLUSIVE)|PRAGMA\s+(?:\w+\.)?'
+                    r'(?:incremental_vacuum\b|wal_checkpoint\b|journal_mode\s*=|auto_vacuum\s*=))',
+                    _clean_sql(sql), re.I)):
+                health.require_writable()
         if write and not self.in_transaction and self.storage_write_admission is not None:
             self.storage_write_admission()
         if budget is not None:
@@ -447,6 +456,8 @@ class BudgetConnection(sqlite3.Connection):
             if write:
                 budget.check(refresh=not self.storage_batch_depth)
         except sqlite3.DatabaseError as exc:
+            if write and budget.integrity_health is not None:
+                budget.integrity_health.observe(exc)
             # SQLite suppresses exceptions in C callbacks. Translate only a denial
             # issued by our budget; external authorizers retain SQLITE_AUTH semantics.
             if self.storage_denial is not None and getattr(exc, 'sqlite_errorcode', None) in (
@@ -473,6 +484,8 @@ class BudgetConnection(sqlite3.Connection):
     def __exit__(self, kind, value, tb):
         if kind is None and self.in_transaction and self.storage_budget is not None:
             try:
+                if self.storage_budget.integrity_health is not None:
+                    self.storage_budget.integrity_health.require_writable()
                 self.storage_budget.check()
             except BaseException:
                 self.rollback()
@@ -481,8 +494,14 @@ class BudgetConnection(sqlite3.Connection):
             return super().__exit__(kind, value, tb)
         finally:
             if self.storage_budget is not None and self.storage_pages_dirty:
-                self.storage_budget.observe_pages(self)
-                self.storage_pages_dirty = False
+                try:
+                    self.storage_budget.observe_pages(self)
+                except sqlite3.DatabaseError as exc:
+                    # Sampling after the transaction cannot change its outcome.
+                    if self.storage_budget.integrity_health is not None:
+                        self.storage_budget.integrity_health.observe(exc)
+                finally:
+                    self.storage_pages_dirty = False
             elif self.storage_budget is not None:
                 with self.storage_budget.lock:
                     self.storage_budget.stats['readonly_page_observations_skipped'] += 1
@@ -490,6 +509,8 @@ class BudgetConnection(sqlite3.Connection):
     def commit(self):
         if self.in_transaction and self.storage_budget is not None:
             try:
+                if self.storage_budget.integrity_health is not None:
+                    self.storage_budget.integrity_health.require_writable()
                 self.storage_budget.check()
             except BaseException:
                 self.rollback()
@@ -532,7 +553,7 @@ def require_storage_available(store):
 
 def storage_recording_paused(store):
     # Producers use the existing RAM snapshot, with no disk calls in event->intent.
-    return storage_status(store).get('level', 'normal') != 'normal'
+    return is_quarantined(store) or storage_status(store).get('level', 'normal') != 'normal'
 
 
 def run_storage_write(store, callback, stop_event, cancel_event=None, timeout=90.0,
