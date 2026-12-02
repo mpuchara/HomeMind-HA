@@ -7,6 +7,7 @@ from pathlib import Path
 
 from telemetry import RUNTIME_DEBUG, TELEMETRY
 from sqlite_policy import WAL_RETAIN_BYTES
+from sqlite_health import is_quarantined
 from storage_write_health import StorageWriteHealth
 
 
@@ -17,6 +18,7 @@ class WALCheckpointWorker:
     RECLAIM_THRESHOLD_BYTES = 64 * 1024 * 1024
     RECLAIM_INTERVAL_SECONDS = 60.0
     RECLAIM_PRESSURE_INTERVAL_SECONDS = 5.0
+    HAS_WAL_NOOP = sqlite3.sqlite_version_info >= (3, 51, 0)
 
     def __init__(self, store):
         from settings import OPTIONS
@@ -42,6 +44,8 @@ class WALCheckpointWorker:
         self.active = False
         self._last_reclaim_attempt = None
         self.stats = dict(runs=0, errors=0, busy_results=0, last_busy=0, last_error=None,
+                          clean_polls=0, frame_probes=0, total_duration_ms=0.0,
+                          checkpoint_failures=0,
                           wal_bytes=0, log_frames=0, checkpointed_frames=0,
                           remaining_frames=0, last_duration_ms=0.0,
                           max_duration_ms=0.0, last_checkpoint_at=None,
@@ -86,6 +90,9 @@ class WALCheckpointWorker:
                     "mode": "PASSIVE", "poll_seconds": self.POLL_SECONDS,
                     "max_idle_seconds": self.MAX_IDLE_SECONDS,
                     "threshold_pages": self.THRESHOLD_PAGES,
+                    "frame_probe_supported": self.HAS_WAL_NOOP,
+                    "mean_duration_ms": (self.stats["total_duration_ms"] /
+                                         max(1, self.stats["runs"] + self.stats["checkpoint_failures"])),
                     "wal_retain_bytes": WAL_RETAIN_BYTES,
                     "reclaim_threshold_bytes": self.RECLAIM_THRESHOLD_BYTES,
                     "reclaim_pressure_threshold_bytes": self.storage_pressure_threshold_bytes,
@@ -135,6 +142,8 @@ class WALCheckpointWorker:
         timeout means no lock retry; disk I/O itself has no wall-clock bound. This
         is infrequent maintenance, never a foreground durability barrier.
         """
+        if is_quarantined(self.store):
+            return False
         size = self.sample_storage()
         if (size is None or size < self.RECLAIM_THRESHOLD_BYTES
                 or checkpoint_result.get("busy")
@@ -166,7 +175,7 @@ class WALCheckpointWorker:
             # background batches a bounded opportunity to drain before trying.
             with self.lock:
                 self.stats['quiesce_runs'] += 1
-            if self.stop_event.wait(self.quiesce_seconds):
+            if self.stop_event.wait(self.quiesce_seconds) or is_quarantined(self.store):
                 status = 'cancelled'
                 return False
             connection.execute("PRAGMA busy_timeout=0")
@@ -187,6 +196,9 @@ class WALCheckpointWorker:
                     budget.sample()  # Resume RAM-only recording admission after recovery.
             return not bool(busy)
         except Exception as exc:
+            health = getattr(self.store, "sqlite_health", None)
+            if health is not None:
+                health.observe(exc)
             # Keep PASSIVE scheduling alive. Busy is a normal row result; an I/O
             # error here must not force every foreground commit to checkpoint.
             with self.lock:
@@ -206,6 +218,9 @@ class WALCheckpointWorker:
             RUNTIME_DEBUG.end(trace, status=status, **fields)
 
     def _error(self, exc):
+        health = getattr(self.store, "sqlite_health", None)
+        if health is not None:
+            health.observe(exc)
         with self.lock:
             # New foreground connections fall back to ordinary auto-checkpoints.
             self.active = False
@@ -241,6 +256,8 @@ class WALCheckpointWorker:
         finally:
             elapsed = (time.perf_counter() - started) * 1000.0
             with self.lock:
+                self.stats["checkpoint_failures"] += int(status == "error")
+                self.stats["total_duration_ms"] += elapsed
                 self.stats["last_duration_ms"] = elapsed
                 self.stats["max_duration_ms"] = max(self.stats["max_duration_ms"], elapsed)
             TELEMETRY.observe("sqlite_wal_checkpoint", elapsed)
@@ -248,6 +265,20 @@ class WALCheckpointWorker:
 
     def _connect(self):
         return sqlite3.connect(self.store.path, timeout=0, isolation_level=None)
+
+    def _pending_frames(self, connection):
+        # Older SQLite interprets an unrecognized mode as PASSIVE. Gate on the
+        # linked version so a supposedly read-only probe never copies frames.
+        if not self.HAS_WAL_NOOP:
+            return None
+        busy, frames, copied = connection.execute("PRAGMA main.wal_checkpoint(NOOP)").fetchone()
+        valid = not busy and frames >= copied >= 0
+        with self.lock:
+            self.stats["frame_probes"] += 1
+            if valid:
+                self.stats.update(log_frames=frames, checkpointed_frames=copied,
+                                  remaining_frames=frames - copied)
+        return frames - copied if valid else None
 
     def _run(self):
         connection = None
@@ -265,37 +296,67 @@ class WALCheckpointWorker:
                 self.active = True
             self.ready.set()
             last_attempt = time.monotonic()
+            clean_version = None
             while not self.stop_event.is_set():
                 requested = self.wake_event.wait(self.POLL_SECONDS)
                 self.wake_event.clear()
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or is_quarantined(self.store):
                     break
                 try:
                     age = time.monotonic() - last_attempt
                     # Repeated paused inferences cannot turn pressure wakeups into
                     # an unbounded checkpoint loop on the microSD.
-                    if age < 1.0:
+                    if requested and age < 1.0:
                         continue
                     size = self.sample_storage()
                     if size is None:
                         continue
+                    if size <= 32:
+                        continue
+                    version = connection.execute("PRAGMA main.data_version").fetchone()[0]
+                    if version == clean_version and not requested:
+                        with self.lock:
+                            self.stats["clean_polls"] += 1
+                        # Reconsider a previously blocked/cooling truncation
+                        # without another PASSIVE copy. SQLite arbitrates races.
+                        if size >= self.RECLAIM_THRESHOLD_BYTES:
+                            self.reclaim(connection, {"busy": 0, "remaining_frames": 0})
+                        continue
+                    pending = self._pending_frames(connection)
+                    if pending == 0:
+                        clean_version = version
+                        with self.lock:
+                            self.active = True
+                            self.stats["clean_polls"] += 1
+                        if size >= self.RECLAIM_THRESHOLD_BYTES:
+                            self.reclaim(connection, {"busy": 0, "remaining_frames": 0})
+                        continue
+                    due = (pending >= self.THRESHOLD_PAGES if pending is not None
+                           else size >= threshold)
+                    if not (requested or due or age >= self.MAX_IDLE_SECONDS):
+                        continue
                 except Exception as exc:
                     self._error(exc)
                     continue
-                if size > 32 and (requested or size >= threshold or age >= self.MAX_IDLE_SECONDS):
-                    try:
-                        result = self.checkpoint(connection)
-                        if not self.stop_event.is_set():
-                            self.reclaim(connection, result)
-                    except Exception:
-                        pass  # checkpoint() records failure and enables the fallback.
-                    finally:
-                        # Bound retries even on failure; never spin on a busy disk.
-                        last_attempt = time.monotonic()
-            try:
-                self.checkpoint(connection, reason="shutdown")
-            except Exception:
-                pass  # Keeper's final close still performs SQLite's native cleanup.
+                try:
+                    result = self.checkpoint(connection)
+                    if not result["busy"] and not result["remaining_frames"]:
+                        # Use the version read before PASSIVE. A commit racing
+                        # with the copy is detected on the next poll.
+                        clean_version = version
+                    else:
+                        clean_version = None
+                    if not self.stop_event.is_set():
+                        self.reclaim(connection, result)
+                except Exception:
+                    clean_version = None  # checkpoint() records the failure.
+                finally:
+                    last_attempt = time.monotonic()
+            if not is_quarantined(self.store):
+                try:
+                    self.checkpoint(connection, reason="shutdown")
+                except Exception:
+                    pass  # Keeper's final close still performs SQLite's native cleanup.
         except Exception as exc:
             self._error(exc)
         finally:

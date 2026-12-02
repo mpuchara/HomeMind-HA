@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from sqlite_background import connection_session, is_sqlite_busy
+from sqlite_health import StorageQuarantined
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from context import target_value
@@ -91,6 +92,12 @@ def ensure_workflow_tables(store):
                 ON agent_correct_operations(parent_generation_id,created_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_correct_operations_child
                 ON agent_correct_operations(child_generation_id,created_ts DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_correct_point_receipts (
+                request_id TEXT PRIMARY KEY,
+                request_json TEXT NOT NULL,
+                result_json TEXT NOT NULL
+            );
             """
         )
 
@@ -667,8 +674,15 @@ def register_mutation_routes(registry, manager):
                 return http.send_json(202, manager.workflow_autonomous(ref))
             if action == "correct-label":
                 with connection_session(getattr(manager, "store", None)):
+                    options = {}
+                    if "request_id" in payload:
+                        if payload["request_id"] is None:
+                            raise ValueError("Correct request_id must be a non-empty string")
+                        options = dict(request_id=payload["request_id"],
+                                       expected_generation_id=payload.get("generation_id"),
+                                       expected_generation_number=payload.get("generation_number"))
                     label = manager.workflow_add_correct_label(
-                        ref, payload.get("desired_value"), payload.get("sample_ts")
+                        ref, payload.get("desired_value"), payload.get("sample_ts"), **options
                     )
                 return http.send_json(200, label)
             if action == "correct-undo":
@@ -684,6 +698,8 @@ def register_mutation_routes(registry, manager):
         except ValueError as exc:
             return http.send_json(409, {"error": str(exc)})
         except Exception as exc:
+            if isinstance(exc, StorageQuarantined):
+                return http.send_json(503, {"error": str(exc), "storage_state": "DATABASE CORRUPTED"})
             if action == "correct-label" and is_sqlite_busy(exc):
                 return http.send_json(503, {"error": "SQLite is busy; retry saving this Correct point"})
             return http.send_json(

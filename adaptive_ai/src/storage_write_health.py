@@ -23,7 +23,7 @@ def read_proc_io():
 
 class StorageWriteHealth:
     SAMPLE_SECONDS = 30.
-    MAX_SAMPLES = 121
+    MAX_SAMPLES = 24 * 60 * 2 + 1
     MIN_RATE_SECONDS = 60.
     STALE_SECONDS = 90.
 
@@ -70,7 +70,7 @@ class StorageWriteHealth:
             self._error = None
         return True
 
-    def _rate(self, seconds):
+    def _window(self, seconds):
         if not self._samples:
             return None, 0.
         end, written = self._samples[-1]
@@ -79,13 +79,14 @@ class StorageWriteHealth:
         span = end-start
         if span < self.MIN_RATE_SECONDS:
             return None, span
-        return round((written-first)*3600./span, 2), span
+        return written-first, span
 
     def snapshot(self):
         now = self._clock()
         with self._lock:
-            recent, recent_span = self._rate(300.)
-            hour, hour_span = self._rate(3600.)
+            recent, recent_span = self._window(300.)
+            hour, hour_span = self._window(3600.)
+            day, day_span = self._window(86400.)
             last = self._last
             age = max(0., now-last[0]) if last else None
             stale = age is None or age > self.STALE_SECONDS
@@ -98,8 +99,14 @@ class StorageWriteHealth:
                 "sample_count": len(self._samples),
                 "recent_window_seconds": recent_span,
                 "hour_window_seconds": hour_span,
-                "recent_write_bytes_per_hour": None if stale else recent,
-                "hour_write_bytes_per_hour": None if stale else hour,
+                "day_window_seconds": day_span,
+                "recent_write_bytes_per_hour": (None if stale or recent is None
+                                                else round(recent*3600./recent_span, 2)),
+                "hour_write_bytes_per_hour": (None if stale or hour is None
+                                              else round(hour*3600./hour_span, 2)),
+                "recent_write_bytes": None if stale else recent,
+                "hour_write_bytes": None if stale else hour,
+                "day_write_bytes": None if stale else day,
                 "observed_write_bytes": last[1]-self._baseline if last else None,
                 "process_write_bytes": last[1] if last else None,
                 "process_cancelled_write_bytes": last[2] if last else None,

@@ -158,6 +158,47 @@ class BackgroundCheckpoint155Tests(unittest.TestCase):
             self.assertLess(worker.snapshot()['wal_bytes'], 32 + 1000 * 4120)
             worker.stop()
 
+    def test_retained_allocation_stays_idle_then_external_commit_is_copied(self):
+        with patch.object(WALCheckpointWorker, 'POLL_SECONDS', .025), \
+                patch.object(WALCheckpointWorker, 'THRESHOLD_PAGES', 1), \
+                patch.object(WALCheckpointWorker, 'MAX_IDLE_SECONDS', .1):
+            worker = self.start()
+            self.write('bootstrap')
+            self.wait_until(lambda: worker.snapshot()['clean_polls'] >= 1)
+            before = worker.snapshot()
+            self.assertGreater(before['wal_bytes'], 32 + 4120)
+            self.wait_until(lambda: worker.snapshot()['clean_polls'] >= before['clean_polls'] + 8)
+            self.assertEqual(worker.snapshot()['runs'], before['runs'])
+
+            # Separate client bypasses Store; the observer must see its commit.
+            with closing(sqlite3.connect(self.store.path)) as writer, writer:
+                writer.execute('INSERT INTO app_meta VALUES(?, ?)', ('external', 'visible'))
+            self.wait_until(lambda: worker.snapshot()['runs'] > before['runs'])
+            with closing(sqlite3.connect(Path(self.store.path).as_uri() + '?immutable=1',
+                                         uri=True)) as witness:
+                self.assertEqual(witness.execute(
+                    "SELECT value FROM app_meta WHERE key='external'").fetchone()[0], 'visible')
+                self.assertEqual(witness.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+
+    def test_worker_retries_checkpoint_after_reader_leaves_without_new_commit(self):
+        with patch.object(WALCheckpointWorker, 'POLL_SECONDS', .025), \
+                patch.object(WALCheckpointWorker, 'THRESHOLD_PAGES', 1), \
+                patch.object(WALCheckpointWorker, 'MAX_IDLE_SECONDS', .1):
+            worker = self.start()
+            self.write('previous')
+            self.wait_until(lambda: worker.snapshot()['clean_polls'] >= 1)
+            with closing(sqlite3.connect(self.store.path, isolation_level=None)) as reader:
+                reader.execute('BEGIN')
+                reader.execute('SELECT count(*) FROM app_meta').fetchone()
+                self.write('pinned')
+                self.wait_until(lambda: worker.snapshot()['remaining_frames'] > 0)
+                reader.execute('ROLLBACK')
+                self.wait_until(lambda: worker.snapshot()['remaining_frames'] == 0)
+            with closing(sqlite3.connect(Path(self.store.path).as_uri() + '?immutable=1',
+                                         uri=True)) as witness:
+                self.assertIsNotNone(witness.execute(
+                    "SELECT 1 FROM app_meta WHERE key='pinned'").fetchone())
+
     def test_setup_failure_closes_connection_and_keeps_default_policy(self):
         worker = WALCheckpointWorker(self.store)
         self.store._wal_checkpoint_worker = worker

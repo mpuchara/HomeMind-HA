@@ -492,6 +492,7 @@ def build_correct_point(manager, ref, timestamp, legacy_point):
         "desired_source": "observed_generation_runtime",
         "chart_contract": CHART_CONTRACT,
         "policy_replay_used_for_desired": False,
+        "generation_id": generation["generation_id"],
         "generation_number": int(generation["generation_number"]),
         "generation_type": generation["generation_type"],
     }

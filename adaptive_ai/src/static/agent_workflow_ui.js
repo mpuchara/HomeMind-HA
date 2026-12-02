@@ -29,6 +29,21 @@
   const pendingRequest=ref=>{try{return sessionStorage.getItem(requestStorageKey(ref));}catch(_){return null;}};
   const clearRequest=ref=>{try{sessionStorage.removeItem(requestStorageKey(ref));}catch(_){}};
   const newRequestId=()=>{try{if(globalThis.crypto?.randomUUID)return crypto.randomUUID();}catch(_){}return `correct-${Date.now()}-${Math.random().toString(16).slice(2)}`;};
+  const pendingPoints=new Map();
+  const pointStorageKey=ref=>`adaptive-ai:correct-point:${String(ref)}`;
+  function pendingPoint(ref){
+    if(pendingPoints.has(ref))return pendingPoints.get(ref);
+    try{return JSON.parse(sessionStorage.getItem(pointStorageKey(ref)));}catch(_){return null;}
+  }
+  function rememberPoint(ref,point){
+    try{
+      if(point)sessionStorage.setItem(pointStorageKey(ref),JSON.stringify(point));
+      else sessionStorage.removeItem(pointStorageKey(ref));
+      pendingPoints.delete(ref);
+    }catch(_){
+      if(point)pendingPoints.set(ref,point);else pendingPoints.delete(ref);
+    }
+  }
   const provisionalSubject=generationRef=>{
     const a=liveAgents().find(x=>String(x.id)===String(generationRef));
     if(!a)return {name:'Agent',generation_number:'…',target_property:'power',min_value:0,max_value:1,current:null};
@@ -149,7 +164,11 @@ Parent pozostaje bez zmian. Wynik przejdzie offline gate i Shadow A/B; nie dosta
       <p class="teach-legend" data-legend></p>
       <div class="teach-chart" data-chart></div><p data-status role="status"></p><p data-error role="alert"></p>
       <form data-point><label>Wybrany moment<input data-time type="datetime-local" step="1" required></label><button type="button" class="ghost" data-inspect>Sprawdź punkt</button><p data-point-info>Wybierz moment na wykresie.</p><label>Poprawne Desired<input data-value type="number" step="any" required></label><button class="primary" type="submit" data-save disabled>Zapisz punkt Correct</button><button class="ghost" type="button" data-undo>Cofnij ostatni Correct</button></form>
+      <p data-save-status role="status"></p><button type="button" class="ghost" data-retry-point>Ponów zapis oczekującego punktu</button>
       <p>Wykres używa wyłącznie observed generation decision history. Candidate jest porównywany tylko z bezpośrednim parentem; brak runtime pozostaje luką i nie jest odtwarzany obecną policy.</p>`;
+    const retryPoint=dialog.querySelector('[data-retry-point]');
+    retryPoint.hidden=!pendingPoint(ref);
+    retryPoint.onclick=()=>{const pending=pendingPoint(ref);if(pending)persistPoint(pending);};
     dialog.querySelector('[data-close]').onclick=()=>{setFollowLive(false);++requestSeq;dialog.close();};
     dialog.onclose=()=>{setFollowLive(false);++requestSeq;++viewEpoch;};
     dialog.querySelector('[data-live]').onclick=()=>{setFollowLive(!followLive);if(followLive){selected=null;dialog.querySelector('[data-save]').disabled=true;refreshChartLive();}};
@@ -379,21 +398,53 @@ Parent pozostaje bez zmian. Wynik przejdzie offline gate i Shadow A/B; nie dosta
   async function save(ev){
     ev.preventDefault();if(!selected)return;
     const desired=Number(dialog.querySelector('[data-value]').value);if(!Number.isFinite(desired)){error(Error('Podaj poprawne Desired'));return;}
-    const epoch=viewEpoch,point=selected;
+    const pending=pendingPoint(ref);
+    if(pending&&(pending.sample_ts!==selected.ts||pending.desired_value!==desired||
+      pending.generation_id!==selected.generation_id||pending.generation_number!==selected.generation_number)){
+      error(Error('Najpierw ponów zapis poprzedniego punktu.'));
+      return;
+    }
+    return persistPoint(pending||{request_id:newRequestId(),sample_ts:selected.ts,
+      desired_value:desired,generation_id:selected.generation_id||subject.generation_id,
+      generation_number:selected.generation_number??subject.generation_number});
+  }
+
+  async function persistPoint(point){
+    if(mutationBusy)return;
+    const epoch=viewEpoch,key=ref;
+    const status=dialog.querySelector('[data-save-status]');
+    const retry=dialog.querySelector('[data-retry-point]');
+    const saveButton=dialog.querySelector('[data-save]');
+    rememberPoint(key,point);
+    dialog.querySelector('[data-error]').textContent='';
+    selectedTs=point.sample_ts;markPoint();
+    status.textContent='Oczekuje na zapis · przygotowywanie kontekstu.';
+    retry.hidden=true;
     setBusy(true);
     try{
-      const saved=await post(ref,'correct-label',{sample_ts:point.ts,desired_value:desired});
+      const saved=await post(ref,'correct-label',point);
+      if(saved.durable!==true)throw Error('Brak potwierdzenia trwałego zapisu.');
+      rememberPoint(key,null);
       if(epoch!==viewEpoch||!dialog.open)return;
       selected=null;selectedTs=null;markPoint();
       if(saved.label_id!=null&&data){
-        data.labels=(data.labels||[]).filter(row=>Math.abs(Number(row.sample_ts)-point.ts)>=.001);
+        data.labels=(data.labels||[]).filter(row=>Math.abs(Number(row.sample_ts)-point.sample_ts)>=.001);
         data.labels.push({id:saved.label_id,sample_ts:saved.sample_ts,desired:saved.desired_value});
         ++requestSeq;
         draw();
       }
-      dialog.querySelector('[data-status]').textContent=saved.ui_message||
-        'Punkt Correct zapisany. Możesz zaznaczyć następny.';
-    }catch(e){if(epoch===viewEpoch&&dialog.open)error(e);}
+      saveButton.textContent='Zapisz punkt Correct';
+      status.textContent=saved.label_id!=null?'Punkt Correct zapisany i gotowy do treningu.':
+        (saved.ui_message||'Zapisano zgłoszenie. Punkt wymaga rozstrzygnięcia przed treningiem.');
+    }catch(e){
+      if(e.status===409)rememberPoint(key,null);
+      if(epoch===viewEpoch&&dialog.open){
+        retry.hidden=e.status===409;
+        if(!retry.hidden)saveButton.textContent='Ponów zapis';
+        status.textContent=retry.hidden?'Nie zapisano punktu.':'Brak potwierdzenia zapisu. Możesz ponowić próbę.';
+        error(e);
+      }
+    }
     finally{if(epoch===viewEpoch&&dialog.open)setBusy(false);}
   }
 

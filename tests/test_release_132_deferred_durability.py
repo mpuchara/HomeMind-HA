@@ -1,9 +1,10 @@
 """0.14.132 deferred persistence and shutdown durability regressions."""
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from provenance import ProvenanceJournal
 from provenance_runtime import install as install_provenance
@@ -107,6 +108,64 @@ class DeferredDecisionRetryTests(unittest.TestCase):
         self.assertGreaterEqual(flushed, 1)
         after = f.e.provenance_deferred_snapshot()
         self.assertEqual(after["decisions"]["pending"], 0)
+
+    def test_sparse_shadow_turns_reduce_transaction_count_with_exact_persisted_rows(self):
+        f = self.fixture
+        f.e.stop_event.set()
+        f.e.provenance_writer_event.set()
+        f.e.provenance_writer_thread.join(timeout=2.0)
+        self.assertFalse(f.e.provenance_writer_thread.is_alive())
+        f.store.update_agent(f.a["id"], {"mode": "shadow"})
+        f.e.agent_configs = {f.a["id"]: f.store.get_agent_config(f.a["id"])}
+        start = time.time() - 1.0
+        clock = SimpleNamespace(monotonic=lambda: tick)
+
+        def replay(coalesce_sparse):
+            nonlocal tick
+            trace = []
+            with f.store.connection_session() as connection:
+                connection.set_trace_callback(trace.append)
+                try:
+                    for turn in range(8):
+                        tick = float(turn * 2)
+                        for item in range(4):
+                            index = turn * 4 + item
+                            result = f.e.executor.submit(
+                                f.intent(intent_id=f"sparse-{index}", created_at=start + index * .001, ttl=120),
+                                {0: 1.0}, 1,
+                            )
+                            self.assertEqual(result["status"], "SHADOW")
+                        f.store._flush_all_provenance(max_event_batches=4, coalesce_sparse=coalesce_sparse)
+                    tick = 18.0
+                    f.store._flush_all_provenance(max_event_batches=4, coalesce_sparse=coalesce_sparse)
+                    rows = connection.execute(
+                        "SELECT * FROM provenance_decisions ORDER BY created_time"
+                    ).fetchall()
+                finally:
+                    connection.set_trace_callback(None)
+            return trace.count("COMMIT"), [tuple(row) for row in rows]
+
+        tick = 0.0
+        with patch("provenance_runtime.time", clock):
+            before_commits, before = replay(False)
+            with f.store.conn() as connection:
+                connection.execute("DELETE FROM provenance_decisions")
+            after_commits, after = replay(True)
+        self.assertEqual((before_commits, after_commits), (8, 2))
+        self.assertEqual(len(after), 32)
+        self.assertEqual(after, before)
+
+        # A manual read barrier can still drain a fresh sparse batch.
+        with patch("provenance_runtime.time", clock):
+            result = f.e.executor.submit(f.intent(), {0: 1.0}, 1)
+            self.assertEqual(result["status"], "SHADOW")
+            self.assertEqual(f.store._flush_all_provenance(coalesce_sparse=True)["decisions"], 0)
+            self.assertIsNotNone(f.e.provenance.decision(result["intent_id"]))
+
+            linked = f.e.executor.submit(f.intent(teaching_id=7), {0: 1.0}, 1)
+            self.assertEqual(linked["status"], "SHADOW")
+            self.assertEqual(f.store._flush_all_provenance(coalesce_sparse=True)["decisions"], 1)
+            self.assertIsNotNone(f.e.provenance.decision(linked["intent_id"]))
 
 
 class ShutdownContractTests(unittest.TestCase):

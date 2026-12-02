@@ -126,7 +126,9 @@ class IngressIntegration227Tests(unittest.TestCase):
         worker.join(timeout=1.)
         self.assertEqual(errors,[])
         self.assertEqual(f.e.state_map['light.kitchen']['state'],'on')
-        self.assertTrue(any(row[0]=='sensor.poll' for row in f.e.pending_archive))
+        self.assertFalse(any(row[0]=='sensor.poll' for row in f.e.pending_archive))
+        self.assertGreater(f.e.housekeeping_stats['archive_storage_skipped'], 0)
+        self.assertTrue(f.store.sqlite_health.quarantined.is_set())
         f.service.assert_not_called()
 
     def test_combined_error_keeps_native_code_and_debug_status_reads_health_from_ram(self):

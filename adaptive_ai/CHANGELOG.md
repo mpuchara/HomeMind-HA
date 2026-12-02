@@ -1,3 +1,9 @@
+# 0.15.26 — Storage redesign development checkpoint (TEST ONLY)
+
+- Schedule routine WAL copies around pending frames or newly observed commits. Reuse an idle WAL allocation and continue processing frames after a long reader releases its snapshot.
+- Save generation-bound Correct point receipts in the same full-sync transaction as the label and feedback. A retry can recover a committed result after a lost response. The dialog keeps the selected point and its request ID while the outcome is uncertain.
+- Expose SQLite integrity status, typed error counts, checkpoint timings and process I/O windows up to 24 hours. Quarantine corrupt runtime storage and pause further Control dispatch and maintenance in the runtime process.
+
 # 0.15.25 — Preserve sensor receipts, coalesce eligible poll writes (TEST ONLY)
 
 - A ready FIFO prefix of 128 small REST confirmation rows from the same poll can use one native journal write instead of two 64-row turns, only when foreground is idle, no training or optional collector is active, no evidence windows are pending, and the original prune boundary is preserved.

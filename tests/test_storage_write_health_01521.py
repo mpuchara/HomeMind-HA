@@ -35,14 +35,16 @@ class StorageWriteHealthTests(unittest.TestCase):
         self.assertEqual(self.reader.call_count, 3)
 
     def test_idle_is_zero_not_unavailable_and_ring_is_bounded(self):
-        for i in range(160):
+        for i in range(StorageWriteHealth.MAX_SAMPLES + 15):
             self.sample(i*30, 1000)
         result = self.health.snapshot()
-        self.assertEqual(result["sample_count"], 121)
+        self.assertEqual(result["sample_count"], StorageWriteHealth.MAX_SAMPLES)
         self.assertEqual(result["recent_window_seconds"], 300.)
         self.assertEqual(result["hour_window_seconds"], 3600.)
         self.assertEqual(result["recent_write_bytes_per_hour"], 0.)
         self.assertEqual(result["hour_write_bytes_per_hour"], 0.)
+        self.assertEqual(result["day_window_seconds"], 86400.)
+        self.assertEqual(result["day_write_bytes"], 0)
 
     def test_missing_stale_and_counter_reset_never_invent_rates(self):
         self.sample(0, 1000)

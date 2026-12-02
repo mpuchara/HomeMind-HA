@@ -10,6 +10,7 @@ import time
 
 from settings import OPTIONS
 from sqlite_background import is_sqlite_busy
+from sqlite_health import is_quarantined
 from training_snapshot import FEATURE_EVENTS, feature_retention_filter, retention_protected
 
 
@@ -130,6 +131,8 @@ class StorageRecovery:
         return max(0, removed), len(rows), (rows[-1][1], rows[-1][0])
 
     def step(self, now=None):
+        if is_quarantined(self.store):
+            return 0
         started = time.monotonic()
         now = time.time() if now is None else float(now)
         deleted = scanned = 0
@@ -150,7 +153,11 @@ class StorageRecovery:
                     hours = min(hours, self.hours('storage_pressure_retention_hours', 1))
                 cutoff = now - hours * 3600
                 with self.store.conn() as c:
-                    tables = {row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    schema = c.execute(
+                        "SELECT type,name FROM sqlite_master WHERE type IN ('table','index')"
+                    ).fetchall()
+                    tables = {row[1] for row in schema if row[0] == 'table'}
+                    indexes = {row[1] for row in schema if row[0] == 'index'}
                     specs = {}
                     for table in self.TABLES:
                         if table not in tables:
@@ -183,13 +190,19 @@ class StorageRecovery:
                         if not self.active and retention_protected(self.store,table):
                             exhausted.add(table)
                             continue
+                        added_indexes = set()
                         with self.store.conn() as c:
                             expression, eligible, parameters = specs[table]
-                            c.execute(f'CREATE INDEX IF NOT EXISTS idx_storage_retention_{table} ON {table}({expression})')
+                            index = f'idx_storage_retention_{table}'
+                            if index not in indexes:
+                                c.execute(f'CREATE INDEX IF NOT EXISTS {index} ON {table}({expression})')
+                                added_indexes.add(index)
                             if table == FEATURE_EVENTS:
-                                if 'idx_storage_window_start' in eligible:
+                                if ('idx_storage_window_start' in eligible
+                                        and 'idx_storage_window_start' not in indexes):
                                     # Seek old intervals directly instead of walking all recent windows.
                                     c.execute('CREATE INDEX IF NOT EXISTS idx_storage_window_start ON feature_windows(start_time)')
+                                    added_indexes.add('idx_storage_window_start')
                                 if status['level'] == 'normal':
                                     guard, owners = feature_retention_filter(c, self.store)
                                     eligible += guard
@@ -197,6 +210,7 @@ class StorageRecovery:
                             bound = cutoff / 86400 + 2440587.5 if table == 'events' else cutoff
                             removed, count, next_cursor = self._batch(c, table, (expression, eligible, parameters), bound)
                         # Publish traversal/statistics only after the transaction commits.
+                        indexes.update(added_indexes)
                         if count < self.BATCH_ROWS or (table == 'feature_windows' and not removed):
                             self.cursors.pop(table, None)
                             exhausted.add(table)

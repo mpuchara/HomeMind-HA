@@ -317,7 +317,10 @@ class AgentHotPathTests(unittest.TestCase):
         self.assertIn('str(level).lower() == "error"', storage)
         provenance_runtime = (ROOT / "adaptive_ai/src/provenance_runtime.py").read_text(encoding="utf-8")
         observation = (ROOT / "adaptive_ai/src/observation_contract.py").read_text(encoding="utf-8")
-        self.assertIn("deferred_event.wait(2.0)", provenance_runtime)
+        # The adaptive decision deadline may shorten the two-second raw/ACK poll.
+        self.assertIn("wait = 2.0", provenance_runtime)
+        self.assertIn("wait = min(wait, max(0.0, remaining))", provenance_runtime)
+        self.assertIn("deferred_event.wait(wait)", provenance_runtime)
         self.assertIn("journal_event.wait(2.0)", observation)
         event_section = provenance.split("def record_event(", 1)[1].split("def generation_for_agent", 1)[0]
         self.assertNotIn("self.store.conn()", event_section.split("def event(", 1)[0])

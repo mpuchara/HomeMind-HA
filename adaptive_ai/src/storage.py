@@ -15,6 +15,7 @@ from settings import (DATA_DIR, DB_PATH, OPTIONS, clamp, iso_now, now_ts)
 from storage_budget import BudgetConnection, StorageBudget, StoragePressure
 from archive_reads import archive_query
 from sqlite_background import is_sqlite_busy
+from sqlite_health import SQLiteHealth
 
 CONFIDENCE_REPORT_CACHES = frozenset({
     'confidence_selection_scan_cache', 'confidence_final_report_cache',
@@ -26,6 +27,8 @@ class Store:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.path = str(path)
         self.storage_budget = StorageBudget(self.path, OPTIONS)
+        self.sqlite_health = SQLiteHealth()
+        self.storage_budget.integrity_health = self.sqlite_health
         self._retention_worker = None
         self.lock = threading.RLock()
         self._training_admission_lock = threading.Lock()
@@ -183,12 +186,16 @@ class Store:
     def sqlite_snapshot(self):
         """RAM-only diagnostics, never run SQL from the debug export."""
         with self._wal_keeper_lock:
+            budget = self.storage_budget.snapshot()
+            wal = (self._wal_checkpoint_worker.snapshot()
+                   if self._wal_checkpoint_worker is not None else None)
             return dict(version=sqlite3.sqlite_version,
                         confidence_cache_writes=self.confidence_cache_write_snapshot(),
                         startup_seconds=dict(self.startup_timings),
                         runtime_cache=(self._runtime_sqlite_cache.snapshot()
                                        if self._runtime_sqlite_cache is not None else None),
-                        storage_budget=self.storage_budget.snapshot(),
+                        storage_budget=budget,
+                        integrity_health=self.sqlite_health.snapshot(budget, (wal or {}).get("write_health", {})),
                         storage_retention=(self._retention_worker.snapshot()
                                            if self._retention_worker is not None else None),
                         wal_keeper_active=self._wal_keeper is not None,
@@ -196,8 +203,7 @@ class Store:
                         wal_keeper_stops=self._wal_keeper_stops,
                         wal_reclaiming=self._wal_reclaiming.is_set(),
                         wal_writer_deferrals=self._wal_writer_deferrals,
-                        wal_checkpoint=(self._wal_checkpoint_worker.snapshot()
-                                        if self._wal_checkpoint_worker is not None else None))
+                        wal_checkpoint=wal)
 
     def start_wal_checkpoint(self):
         if self.training_worker_process:
@@ -337,10 +343,11 @@ class Store:
     @contextmanager
     def correct_label_transaction(self):
         """Publish a Correct point and all its journal effects as one write."""
+        self.sqlite_health.require_writable()
         if not self.lock.acquire(timeout=0.25):
             raise sqlite3.OperationalError("database is locked")
         try:
-            with self.background_sqlite(retryable=False), self.conn() as connection:
+            with self.background_sqlite(retryable=False), self.conn(durable=True) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 callbacks = []
                 self._connection_session.correct_label = (connection, callbacks)
@@ -361,13 +368,15 @@ class Store:
             transaction[1].append(callback)
 
     @contextmanager
-    def conn(self):
+    def conn(self, *, durable=False):
         correct_label = getattr(self._connection_session, "correct_label", None)
         if correct_label is not None:
             yield correct_label[0]
             return
         borrowed = getattr(self._connection_session, "connection", None)
-        reuse = borrowed is not None and not borrowed.in_transaction
+        # A critical write owns its connection so FULL cannot leak into a
+        # borrowed inference session or be accidentally downgraded by one.
+        reuse = not durable and borrowed is not None and not borrowed.in_transaction
         busy_timeout_ms = getattr(self._connection_session, "busy_timeout_ms", None)
         if busy_timeout_ms is None:
             busy_timeout_ms = 60000 if self.training_worker_process else 30000
@@ -408,7 +417,7 @@ class Store:
                 if reuse:
                     self._connection_session.connection_busy_timeout_ms = busy_timeout_ms
             if not reuse:
-                c.execute("PRAGMA synchronous=NORMAL")
+                c.execute("PRAGMA synchronous=FULL" if durable else "PRAGMA synchronous=NORMAL")
                 if getattr(self, 'recovery_generation', False):
                     page_size = int(c.execute('PRAGMA page_size').fetchone()[0])
                     disk_mb = max(16,min(2048,int(OPTIONS.get('max_recovery_disk_mb',512))))
@@ -436,6 +445,7 @@ class Store:
             if trace:
                 timings["commit_ms"] = round((time.perf_counter() - commit_started) * 1000, 3)
         except BaseException as exc:
+            self.sqlite_health.observe(exc)
             status = "error"
             if trace:
                 metric, phase_start = (
