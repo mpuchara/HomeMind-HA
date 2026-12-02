@@ -210,6 +210,40 @@ pozostaje otwarty.
   Przedział resamplingu par obejmuje zarówno poprawę, jak i regresję
   (−26,1% do +44,8%). To próba diagnostyczna sprzed zmiany grupowania,
   bez wniosku o latencji Raspberry Pi.
+- Jedna kolejna para `f16bc60e` → `8183d9b7` w kontenerze bez sieci
+  obejmowała po 70 s, 24 skonfigurowane agenty, 6 aktywnych,
+  kandydatów, UI i identyczny strumień 2800 zdarzeń. Obie próby
+  zakończyły się bez wywołań usług HA. p95 event → decision wyniósł
+  25,15 → 24,41 ms. Licznik procesu Linux wskazał 19,47 → 19,62 GB/h
+  na oknach odpowiednio 61,4 i 68,0 s. Ta para nie wykazała spadku
+  zapisu całego procesu. Okna próbkowania różnią się, a strumień
+  40 zdarzeń/s jest syntetyczny. Wyniku nie można przenieść na microSD.
+- Oddzielny przebieg z włączonym śladem SQL objął 720 zdarzeń,
+  start i opróżnienie kolejek. Najczęściej w transakcjach występowały
+  `candidate_generation_decisions` (409), `agent_candidate_generations`
+  (188), `agent_candidates` (179) i `candidate_generation_comparisons`
+  (170). Dla porównania `provenance_decisions` wystąpiło 52 razy,
+  a `feature_observation_events` 42 razy. Liczniki tabel mogą dotyczyć
+  tej samej transakcji. Ślad liczył instrukcje `COMMIT`, więc nie
+  przypisuje bajtów zapisu tabelom. Najbliższy punkt pomiarowy to
+  opróżnianie kolejki w `candidate_shadow_persistence.py`, zbiorczy
+  zapis decyzji w `agent_candidate_shadow_runtime.py` i atomowe
+  podsumowania z kursorem w `performance_f22.py`. Pomiar obejmie
+  kolejkę, wiek prób oraz zgodność decyzji i kursora po restarcie.
+- W jednorazowej próbie na osobnej kopii kodu zwiększono okno
+  grupowania zapisu Candidate z 25 do 250 ms. Przy identycznym
+  strumieniu 1000 zdarzeń ślad `candidate_generation_decisions`
+  spadł z 557 do 147 transakcji, a licznik zapisanych pakietów
+  pozostał 1401 w obu próbach. p95 event → decision wzrósł z 26 do
+  41 ms w tym przebiegu z włączonym śladem SQL. Zaobserwowano także
+  różną liczbę zakończonych obserwacji, więc wynik nie potwierdza
+  zgodności dowodów. Zmiana 250 ms pozostała w kopii eksperymentalnej.
+- Dla `8183d9b7` pełne suity jednostkowe CI na Pythonie 3.11 i 3.13
+  oraz zadanie budowy obrazu zakończyły się powodzeniem. Próby
+  rozszerzone i canary mają własne statusy w [przebiegu CI](https://github.com/mpuchara/HomeMind-HA/actions/runs/46785596453).
+  Lokalnie zweryfikowano manifest, identyfikator źródła i SHA-256
+  pakietu TEST `HomeMind-HA-0.15.26-addon.zip` z `8183d9b7`:
+  `6de090c9781becb9437a79b1a8ec5ce645e71c6b365058be5c0a01a157ddaa49`.
 
 ## Kontynuacja
 
