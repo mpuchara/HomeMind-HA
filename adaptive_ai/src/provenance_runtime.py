@@ -17,9 +17,17 @@ from state_event_pipeline import install_state_event_wrapper
 from process_agent_pipeline import install_process_agent_wrapper
 from provenance import ProvenanceJournal, UNKNOWN
 from rewards import RewardEngine
-from settings import now_ts, parse_ts
+from settings import OPTIONS, now_ts, parse_ts
 
 _TLS = threading.local()
+DECISION_BATCH_ROWS = 32
+SHADOW_BATCH_MAX_AGE_SECONDS = 8.0
+
+
+def _ordinary_shadow(row):
+    return row.get("dispatch_status") == "SHADOW" and not any(
+        row.get(key) for key in ("teaching_id", "experiment_id", "episode_id")
+    )
 
 
 def _event_time(state, fallback=None):
@@ -107,6 +115,9 @@ def install(core):
         "max_queue": 0,
         "overflow_sync": 0,
         "errors": 0,
+        "background_coalesced_turns": 0,
+        "last_batch_rows": 0,
+        "last_batch_oldest_age_seconds": 0.0,
     }
     deferred_acks = {}
     ack_stats = {
@@ -144,10 +155,16 @@ def install(core):
         schema_cache[key] = exported
         return exported
 
-    def flush_deferred(agent_id=None):
+    def flush_deferred(agent_id=None, *, coalesce_sparse=False):
         aid = None if agent_id is None else str(agent_id)
         with deferred_lock:
             if not deferred_rows:
+                return 0
+            if (coalesce_sparse and len(deferred_rows) < DECISION_BATCH_ROWS
+                    and time.monotonic() - min(row["queued_monotonic"] for row in deferred_rows)
+                    < SHADOW_BATCH_MAX_AGE_SECONDS
+                    and all(_ordinary_shadow(row) for row in deferred_rows)):
+                deferred_stats["background_coalesced_turns"] += 1
                 return 0
             if aid is None:
                 batch = list(deferred_rows)
@@ -159,6 +176,7 @@ def install(core):
                 deferred_rows[:] = [
                     row for row in deferred_rows if str(row.get("agent_id")) != aid
                 ]
+        batch_oldest = min(row["queued_monotonic"] for row in batch)
         try:
             inserted = journal.record_decisions_batch(batch)
         except Exception:
@@ -177,6 +195,9 @@ def install(core):
         with deferred_lock:
             deferred_stats["flushed"] += len(batch)
             deferred_stats["flushes"] += 1
+            deferred_stats["last_batch_rows"] = len(batch)
+            deferred_stats["last_batch_oldest_age_seconds"] = max(
+                0.0, time.monotonic() - batch_oldest)
         return inserted
 
     def queue_deferred(row):
@@ -186,6 +207,7 @@ def install(core):
             return False
         prepared = dict(row)
         with deferred_lock:
+            prepared["queued_monotonic"] = time.monotonic()
             overflow = len(deferred_rows) >= decision_limit
             if overflow:
                 deferred_stats["overflow_sync"] += 1
@@ -196,7 +218,7 @@ def install(core):
                 deferred_stats["max_queue"] = max(
                     int(deferred_stats["max_queue"]), len(deferred_rows)
                 )
-                wake = len(deferred_rows) >= 32
+                wake = len(deferred_rows) >= DECISION_BATCH_ROWS
         if overflow:
             # Normal Shadow stays RAM-first. Only a saturated queue applies synchronous
             # backpressure, matching FeatureJournal's overload contract. If the writer is
@@ -327,7 +349,7 @@ def install(core):
             event_stats["flushes"] += 1
         return total
 
-    def flush_all_provenance(*, max_event_batches=None):
+    def flush_all_provenance(*, max_event_batches=None, coalesce_sparse=False):
         """Attempt every deferred provenance class even if one SQLite write fails."""
         require_storage_available(store)
         results = {}
@@ -338,7 +360,7 @@ def install(core):
             ("events", lambda: 0 if (max_event_batches is not None
                 and journal.event_audit_health()['paused']) else
                 flush_event_provenance(max_batches=max_event_batches)),
-            ("decisions", flush_deferred),
+            ("decisions", lambda: flush_deferred(coalesce_sparse=coalesce_sparse)),
             ("acks", flush_deferred_acks),
         )
         for name, callback in callbacks:
@@ -370,16 +392,27 @@ def install(core):
         while not engine.stop_event.is_set():
             if engine.stop_event.wait(storage_retry.delay()):
                 break
-            # Sparse event streams otherwise degenerate into one SQLite transaction per
-            # event. Keep observational provenance in RAM for up to 2 seconds. Bound each
-            # event turn so a very large event backlog cannot starve Shadow decisions/ACKs.
-            deferred_event.wait(2.0)
+            # Keep raw events and ACKs on their existing two-second poll. The
+            # decision queue can get an earlier turn when a small batch ages out.
+            with deferred_lock:
+                wait = 2.0
+                if len(deferred_rows) >= DECISION_BATCH_ROWS:
+                    wait = 0.0
+                elif deferred_rows:
+                    remaining = (min(row["queued_monotonic"] for row in deferred_rows) +
+                                 SHADOW_BATCH_MAX_AGE_SECONDS - time.monotonic())
+                    wait = min(wait, max(0.0, remaining))
+            deferred_event.wait(wait)
             deferred_event.clear()
             if is_quarantined(store):
                 return
             try:
                 with background_sqlite(store):
-                    flush_all_provenance(max_event_batches=4)
+                    flush_all_provenance(
+                        max_event_batches=4,
+                        # The optional collector has direct SQLite readers.
+                        coalesce_sparse=not OPTIONS.get("universal_training_collector_enabled", False),
+                    )
                 storage_retry.recovered()
             except StoragePressure as exc:
                 storage_retry.defer(exc)

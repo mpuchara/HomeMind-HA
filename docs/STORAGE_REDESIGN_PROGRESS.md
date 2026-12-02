@@ -173,6 +173,34 @@ Porównanie mierzy wywołania checkpoint dla kontrolowanego fragmentu
 obciążenia. Pomiar wymaganych MiB/h, pamięci i p95 na docelowym obciążeniu
 pozostaje otwarty.
 
+### Wznowienie prac
+
+- CI dla `a00f63fd` zbudowało obraz, ale dwa testy ingress zakładały
+  przyjmowanie nowych wierszy do kolejki archiwum po wykryciu uszkodzenia.
+  `edb37e78` sprawdza zamierzone zachowanie kwarantanny. Stan bieżący
+  dociera pod zajętą blokadą Store, wiersz nie trafia do kolejki zapisu,
+  a rośnie licznik pominięć. Test heartbeat używa upływu czasu od
+  bieżącej wartości monotonicznej, dzięki czemu działa przy długim uptime.
+- Dla zwykłych obserwacji Shadow proces grupuje małe partie decyzji
+  poniżej 32 pozycji, do osiągnięcia wieku 8 s. Jest to próg gotowości
+  dla planisty. Blokada zapisu lub przeciążenie mogą wydłużyć zapis.
+  Powiązane decyzje, ACK, raw audit, Control, jawne odczyty wymuszające
+  zapis oraz końcowy zapis przy zamknięciu zachowują dotychczasowe
+  reguły. Opcjonalny kolektor uczący ma bezpośrednie odczyty SQLite,
+  dlatego przy jego włączeniu obowiązuje dotychczasowy cykl.
+- Porównanie kontrolowanego strumienia 32 decyzji Shadow w ośmiu
+  porcjach zarejestrowało `COMMIT` bezpośrednio w SQLite.
+  Dotychczasowy harmonogram wykonał 8 transakcji, nowy 2. Wszystkie
+  kolumny 32 zapisanych wierszy były identyczne. Osobno sprawdzono
+  natychmiastowe wymuszenie zapisu przez odczyt i partię z korektą.
+  Powtórzenie na hoście:
+  `PYTHONPATH=tests python -m unittest test_release_132_deferred_durability`.
+- Wcześniejszy dopasowany test syntetyczny 24 agentów w kontenerze
+  (`cc7a92b2`, dwie pary) dał p95 event → decision 119,7 → 109,9 ms.
+  Przedział resamplingu par obejmuje zarówno poprawę, jak i regresję
+  (−26,1% do +44,8%). To próba diagnostyczna sprzed zmiany grupowania,
+  bez wniosku o latencji Raspberry Pi.
+
 ## Kontynuacja
 
 1. Sprawdź HEAD gałęzi i aktualne wyniki CI oraz dalsze wpisy w tym pliku.
@@ -180,7 +208,8 @@ pozostaje otwarty.
    Zacznij od identyfikacji liczby commitów, bajtów logicznych i wieku
    batchy dla `provenance`, feature journal, observed pool, retencji i
    statusów treningu. Znaleziona średnia 4,1 wiersza/commit w provenance
-   uzasadnia sprawdzenie wybudzeń i możliwości grupowania. Wymuś
+   uzasadnia sprawdzenie na dłuższym strumieniu i pomiar rzeczywistych
+   zapisów po wdrożeniu grupowania. Wymuś
    równoważność identyfikatorów, event/received time, decyzji, ACK,
    provenance i śladu reward.
 2. Przenieś zapisy głównej bazy do jednego logicznego właściciela. Wykorzystaj
