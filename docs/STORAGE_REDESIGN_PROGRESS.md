@@ -195,6 +195,16 @@ pozostaje otwarty.
   natychmiastowe wymuszenie zapisu przez odczyt i partię z korektą.
   Powtórzenie na hoście:
   `PYTHONPATH=tests python -m unittest test_release_132_deferred_durability`.
+- W dodatkowym pomiarze SQLite 3.53.4 obie próby zaczęły od pustego WAL,
+  z otwartym połączeniem podtrzymującym WAL i bez checkpointu podczas
+  pomiaru. W tym samym strumieniu liczba ramek spadła z 40 do 16,
+  a długość WAL ze 164 832 do 65 952 B. Obie bazy zachowały 32 decyzje
+  i przeszły `quick_check`. To pomiar zapisu WAL w izolowanym teście,
+  bez szacowania zapisu całego procesu lub zużycia nośnika.
+- Obraz ARM64 z `7d6d0688` osiągnął `ready` w QEMU na pustych danych.
+  Pełny przebieg CI tego commita wykazał jedną asercję statyczną
+  odwołującą się do dawnego literalnego `wait(2.0)`. Test uwzględnia
+  teraz dwusekundowy limit oraz wcześniejsze budzenie po terminie.
 - Wcześniejszy dopasowany test syntetyczny 24 agentów w kontenerze
   (`cc7a92b2`, dwie pary) dał p95 event → decision 119,7 → 109,9 ms.
   Przedział resamplingu par obejmuje zarówno poprawę, jak i regresję
