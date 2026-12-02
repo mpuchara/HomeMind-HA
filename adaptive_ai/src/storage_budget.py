@@ -331,6 +331,7 @@ class BudgetConnection(sqlite3.Connection):
     storage_denial = None
     storage_batch_depth = 0
     storage_pages_dirty = False
+    storage_transaction_writes = False
     storage_managed_progress = None
 
     def set_progress_handler(self, callback, n):
@@ -421,6 +422,8 @@ class BudgetConnection(sqlite3.Connection):
         self.storage_denial = None
         budget = self.storage_budget
         write = budget is not None and _is_write(sql)
+        if self.storage_transaction_writes and not self.in_transaction:
+            self.storage_transaction_writes = False
         if budget is not None and budget.integrity_health is not None:
             health = budget.integrity_health
             if health.quarantined.is_set() and (write or re.match(
@@ -454,6 +457,9 @@ class BudgetConnection(sqlite3.Connection):
         try:
             yield
             if write:
+                # Preserve read-only snapshots, while fencing any transaction
+                # that could publish data after another connection detects corruption.
+                self.storage_transaction_writes = self.in_transaction
                 budget.check(refresh=not self.storage_batch_depth)
         except sqlite3.DatabaseError as exc:
             if write and budget.integrity_health is not None:
@@ -484,7 +490,7 @@ class BudgetConnection(sqlite3.Connection):
     def __exit__(self, kind, value, tb):
         if kind is None and self.in_transaction and self.storage_budget is not None:
             try:
-                if self.storage_budget.integrity_health is not None:
+                if self.storage_transaction_writes and self.storage_budget.integrity_health is not None:
                     self.storage_budget.integrity_health.require_writable()
                 self.storage_budget.check()
             except BaseException:
@@ -509,7 +515,7 @@ class BudgetConnection(sqlite3.Connection):
     def commit(self):
         if self.in_transaction and self.storage_budget is not None:
             try:
-                if self.storage_budget.integrity_health is not None:
+                if self.storage_transaction_writes and self.storage_budget.integrity_health is not None:
                     self.storage_budget.integrity_health.require_writable()
                 self.storage_budget.check()
             except BaseException:

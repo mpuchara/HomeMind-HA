@@ -17,6 +17,7 @@ import uuid
 from urllib.parse import unquote, urlsplit
 
 from sqlite_background import connection_session, is_sqlite_busy
+from sqlite_health import StorageQuarantined, is_quarantined
 
 
 CONTRACT_VERSION = 1
@@ -133,6 +134,8 @@ class WorkflowRequestQueue(threading.Thread):
             if existing["action"] != ACTION_CORRECT or existing["generation_ref"] != ref:
                 raise ValueError("request_id already belongs to a different workflow request")
             return existing
+        if is_quarantined(self.store):
+            self.store.sqlite_health.require_writable()
 
         now = time.time()
         read_parent = getattr(self.manager, "workflow_correct_parent_token", None)
@@ -237,6 +240,8 @@ class WorkflowRequestQueue(threading.Thread):
                     str(row["generation_ref"]), request_id=rid, **options
                 )
         except Exception as exc:
+            if isinstance(exc, StorageQuarantined):
+                return http.send_json(503, {"error": str(exc), "storage_state": "DATABASE CORRUPTED"})
             if is_sqlite_busy(exc):
                 self._finish(rid, state=STATE_ACCEPTED)
                 self.stop_event.wait(0.25)

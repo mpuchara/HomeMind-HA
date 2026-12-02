@@ -20,6 +20,7 @@ from agent_workflow_actions import _resolve_generation
 from teaching import signature as teaching_signature
 from manual_feedback import _manual_value
 from manual_feedback_unified import latest_feedback_since
+from sqlite_health import is_quarantined
 from teaching_rl import fingerprint as rl_fingerprint
 from training_budget import TRAINING_BUDGET
 from workflow_request_queue import _request_id
@@ -205,6 +206,9 @@ def install(manager):
             receipt = _point_receipt(manager.store, request_id, request_json)
             if receipt is not None:
                 return receipt
+
+        if is_quarantined(manager.store):
+            manager.store.sqlite_health.require_writable()
 
         generation, agent = _resolve_history_generation(manager, ref)
         if request_id is not None and (

@@ -39,7 +39,9 @@ class SQLiteRuntimeHealthTests(unittest.TestCase):
         self.assertEqual(health["state"], "DATABASE CORRUPTED")
         self.assertEqual(health["error_counts"], {"SQLITE_CORRUPT": 1})
         with self.store.conn() as conn:
-            self.assertEqual(conn.execute("SELECT 1").fetchone()[0], 1)
+            conn.execute("BEGIN")
+            self.assertIsNone(conn.execute(
+                "SELECT value FROM app_meta WHERE key='blocked'").fetchone())
             with self.assertRaises(StorageQuarantined):
                 conn.execute("INSERT INTO app_meta VALUES ('blocked','yes')")
         with self.assertRaises(StorageQuarantined):
@@ -70,3 +72,21 @@ class SQLiteRuntimeHealthTests(unittest.TestCase):
         with self.store.conn() as conn:
             conn.execute("INSERT INTO app_meta VALUES ('fixture','recovered')")
             self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_quarantine_during_an_open_write_rolls_it_back(self):
+        broken = self.path.with_name("broken-fixture.db")
+        broken.write_bytes(b"fixture that is not a SQLite database")
+        with self.assertRaises(sqlite3.DatabaseError) as failure:
+            with closing(sqlite3.connect(broken)) as candidate:
+                candidate.execute("SELECT COUNT(*) FROM sqlite_master")
+        self.assertEqual(failure.exception.sqlite_errorcode & 255, sqlite3.SQLITE_NOTADB)
+
+        with self.assertRaises(StorageQuarantined):
+            with self.store.conn() as conn:
+                conn.execute("INSERT INTO app_meta VALUES ('uncommitted','no')")
+                # Inject the error at the commit boundary of a healthy fixture.
+                self.store.sqlite_health.observe(failure.exception)
+        with self.store.conn() as conn:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM app_meta WHERE key='uncommitted'").fetchone())
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")

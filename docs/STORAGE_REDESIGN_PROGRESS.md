@@ -6,6 +6,7 @@ Stan z 2 grudnia 2026 r. Wersja rozwojowa **0.15.26 TEST** na gałęzi
 `origin/codex/poll-batch-0.15.25`). `origin/main` wskazywał wersję 0.14.185.
 To pierwszy etap przebudowy. Wydanie produkcyjne wymaga testów porównawczych,
 próby na fizycznym Raspberry Pi i zamknięcia luk wymienionych poniżej.
+[Draft PR #391](https://github.com/mpuchara/HomeMind-HA/pull/391)
 
 ## Baseline produkcyjny
 
@@ -135,6 +136,26 @@ pozostają do pomiaru.
   zmianę generacji i `integrity_check`. Konstrukcja punktu w testach
   potwierdzeń jest kontrolowanym fixture; oddzielne testy kontraktu
   weryfikują ścieżkę Candidate i statyczny UI.
+- Ostatni test celowany na Windows objął 82 testy Python i rzeczywisty
+  widok Correct uruchomiony w symulacji DOM Node. Testy przeszły. Marker
+  pojawił się w czasie poniżej 1 ms w symulacji, a 503 zachowało punkt
+  i treść następnego żądania.
+- Obraz amd64 z `cc7a92b2` wszedł w stan `ready` z pustego katalogu
+  i właściwego PID 1 `trial_queue_main.py`, w sieci `none`.
+  Izolowana baza miała 84 tabele łącznie z tabelą systemową,
+  175 indeksów, 30 triggerów, stronę 4096 B, `auto_vacuum=INCREMENTAL`
+  i `quick_check=ok`. To pomiar schematu domyślnych modułów i lokalnej
+  inicjalizacji, bez konfiguracji lub bazy produkcyjnej.
+- `tools/validate_training_queue_e2e.py` na `cc7a92b2` zakończył
+  trening trzech modeli przez realny proces roboczy i HTTP runtime.
+  Potwierdził restart oraz zachowanie modeli, z 8 odczytami stubu
+  Recorder i 0 wywołań usług. Fixture rozpoczynał od lokalnie
+  wypełnionego archiwum, więc pełny ponowny import z Recorder
+  po czystej instalacji nadal wymaga testu.
+- Uzupełnienie izolacji zachowuje odczyty w jawnej transakcji po
+  kwarantannie i wycofuje otwarty zapis przy wykryciu błędu przed
+  commit. Idempotentny odczyt zapisanych potwierdzeń Correct
+  pozostaje dostępny tam, gdzie SQLite może odczytać odpowiednią tabelę.
 
 ### Porównanie harmonogramu WAL
 

@@ -594,6 +594,9 @@ def install(core):
                     getattr(engine, "agent_configs", {}).get(intent.agent_id) or {}
                 )
         defer_shadow = hot_agent.get("mode") == "shadow"
+        if not defer_shadow and is_quarantined(store):
+            # The Executor reports paused before the Control dispatch path.
+            return original_submit(intent, features, action_index, agent_snapshot=agent_snapshot)
         payload = decision_payload(intent, features)
 
         # Control and uncertain routing remain synchronous because provenance must exist
