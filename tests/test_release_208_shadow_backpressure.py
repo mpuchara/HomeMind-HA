@@ -95,7 +95,8 @@ class ShadowBackpressureTests(unittest.TestCase):
         f.engine.state_revision = 600
         f.engine.state_map = f.states('on')
         with patch.object(runtime, '_predict_candidate', side_effect=AssertionError('passive policy ran')):
-            with patch('agent_candidate_shadow_runtime.time.monotonic', return_value=100000.):
+            with patch('agent_candidate_shadow_runtime.time.monotonic',
+                       return_value=runtime.time.monotonic() + runtime.DECISION_HEARTBEAT_MAX_DEFER_SECONDS + 1):
                 self.assertEqual(f.manager.drain_candidate_shadow_events(force=True), 0)
         self.assertGreater(f.manager.candidate_shadow_persistence_snapshot()['admission']['skipped'], 0)
         self.assertEqual(f.manager._worker_health()['error_count'], 0)

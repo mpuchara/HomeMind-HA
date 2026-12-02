@@ -42,11 +42,13 @@ def main():
             worker.join(timeout=3.)
         assert not worker.is_alive() and not errors,errors
         assert f.e.state_map['light.kitchen']['state']=='on'
-        assert any(row[0]=='sensor.poll' for row in f.e.pending_archive)
+        assert not any(row[0]=='sensor.poll' for row in f.e.pending_archive)
+        assert f.e.housekeeping_stats['archive_storage_skipped'] > 0
+        assert f.store.sqlite_health.quarantined.is_set()
         f.service.assert_not_called()
         result=dict(completed_with_store_writer_held=completed_with_lock_held,
             host_deadline_ms=500,host_elapsed_ms=round(elapsed_ms,3),current_delivered=True,
-            poll_archive_delivered=True,ha_service_calls=0,
+            poll_archive_paused=True,storage_quarantined=True,ha_service_calls=0,
             controlled_fixture=True,physical_pi_latency_claim=False)
         print(json.dumps(result));return 0 if completed_with_lock_held else 1
     finally:
