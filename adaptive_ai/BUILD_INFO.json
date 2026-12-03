@@ -1,11 +1,11 @@
 {
-  "version": "0.15.26",
-  "release_date": "2026-12-02",
-  "base_version": "0.15.25",
-  "base_commit": "f16bc60e15ca0d5f1ca6548d2eafc0cc3173c0dd",
-  "release_status": "pi5-manual-validation-candidate-storage-redesign-in-progress",
+  "version": "0.15.27",
+  "release_date": "2026-12-03",
+  "base_version": "0.15.26",
+  "base_commit": "10a942b17da0b056d5e6e95b449b127c8e1801ab",
+  "release_status": "pi5-manual-validation-candidate-storage-release",
   "storage_redesign": {
-    "scope": "WAL scheduling, idempotent Correct point receipts, runtime storage quarantine and write diagnostics",
+    "scope": "WAL scheduling, idempotent Correct point receipts, runtime storage quarantine, RAM-admitted training copy batches and write diagnostics",
     "physical_pi_validation": "NOT RUN",
     "report": "docs/STORAGE_REDESIGN_PROGRESS.md"
   },

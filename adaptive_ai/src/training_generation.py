@@ -148,6 +148,13 @@ class Preparation:
         self.wal_peak_bytes = 0
         self.pending_batches = 0
         self.pending_bytes = 0
+        self.copy_commits = 0
+        # Spend a fraction of the existing worker cache allowance on a longer
+        # private transaction. Keep source page and recovery budgets separate.
+        self.cache_mb = max(2,min(256,int(self.options.get('training_worker_effective_sqlite_cache_mb',16))))
+        self.commit_payload_bytes = max(self.memory,self.cache_mb*MIB//4)
+        self.commit_batch_limit = 64 if self.cache_mb < 64 else 256
+        self.commit_interval = 5. if self.cache_mb < 64 else 15.
         self.last_commit = time.monotonic()
         self.commit_seconds = 0.
         self.status_write_seconds = 0.
@@ -288,6 +295,7 @@ class Preparation:
             explicit_source_transaction_active=bool(self.src.in_transaction),
             snapshot_max_seconds=self.snapshot_max_seconds,
             job_id=self.destination.stem, commit_seconds=self.commit_seconds,
+            copy_commits=self.copy_commits, copy_commit_payload_bytes=self.commit_payload_bytes,
             status_write_seconds=self.status_write_seconds, generation_limit_bytes=self.disk,
             generation_scratch_bytes=scratch_bytes(self.working), recovery_disk_limit_bytes=self.recovery_disk)
         message = f"{'Recovering historical data' if self.in_recovery else 'Preparing training history'}: {table}, {metric.get('rows_copied',0):,} records copied"
@@ -307,10 +315,14 @@ class Preparation:
         self.status_write_seconds += time.monotonic()-status_started
 
     def save(self, force=True):
-        # Rows and the cursor always commit together. Bound uncommitted work by
-        # 64 bounded pages, the payload memory budget, or five seconds of work.
-        # Scratch is rebuildable. Rows and their cursor still commit together.
-        if not force and self.pending_batches < 64 and self.pending_bytes < self.memory and time.monotonic()-self.last_commit < 5.:
+        # Recovery keeps its original cadence. Normal copy groups released source
+        # pages in the private SQLite cache and commits rows with their cursor.
+        batch_limit = 64 if self.in_recovery else self.commit_batch_limit
+        payload_limit = self.memory if self.in_recovery else self.commit_payload_bytes
+        interval = 5. if self.in_recovery else self.commit_interval
+        if (not force and self.pending_batches < batch_limit
+                and self.pending_bytes < payload_limit
+                and time.monotonic()-self.last_commit < interval):
             return
         started = time.monotonic()
         for metric in self.state['tables'].values():
@@ -318,6 +330,7 @@ class Preparation:
             metric['committed_batches'] = metric.get('committed_batches', 0)+pending
         self.dst.execute('INSERT OR REPLACE INTO __training_copy_state VALUES(1,?)',(json.dumps({k:v for k,v in self.state.items() if k!='source_schema'}),))
         self.dst.commit()
+        self.copy_commits += 1
         self.commit_seconds += time.monotonic()-started
         self.last_commit = time.monotonic()
         self.pending_batches = self.pending_bytes = 0
@@ -613,9 +626,8 @@ class Preparation:
             self.src.execute('PRAGMA query_only=ON')
             # Payload budget and SQLite page cache are different resources.
             # Split the already RAM-admitted worker cache across these two connections.
-            cache_mb = max(2,min(256,int(self.options.get('training_worker_effective_sqlite_cache_mb',16))))
-            self.src.execute(f'PRAGMA cache_size=-{cache_mb*512}')
-            self.dst.execute(f'PRAGMA cache_size=-{cache_mb*512}')
+            self.src.execute(f'PRAGMA cache_size=-{self.cache_mb*512}')
+            self.dst.execute(f'PRAGMA cache_size=-{self.cache_mb*512}')
             # Only the private, disposable copy uses WAL/NORMAL. This removes
             # the two filesystem syncs per tiny rollback-journal transaction.
             # A lost power-cycle tail is reconstructed from the atomic cursor.
@@ -845,6 +857,8 @@ class Preparation:
             report['preparation_index_seconds'] = index_seconds
             report['skipped_retention_indexes'] = skipped_retention_indexes
             report['preparation_checkpoint_commit_seconds'] = self.commit_seconds
+            report['copy_commits'] = self.copy_commits
+            report['copy_commit_payload_bytes'] = self.commit_payload_bytes
             self.begin_operation('Finalize recovery projection and manifest')
             self.dst.execute('CREATE TABLE IF NOT EXISTS recovery_projection(id INTEGER PRIMARY KEY,lo REAL,hi REAL)')
             self.dst.execute('INSERT OR REPLACE INTO recovery_projection VALUES(1,NULL,NULL)')

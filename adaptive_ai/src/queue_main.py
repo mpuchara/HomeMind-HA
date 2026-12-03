@@ -35,7 +35,8 @@ def training_timing_report(profile):
             'elapsed_seconds', 'cpu_seconds', 'sqlite_seconds', 'sqlite_wait_seconds',
             'lock_wait_seconds', 'throttle_seconds', 'commit_seconds', 'wal_peak_bytes',
             'generation_scratch_bytes', 'payload_rows_fetched', 'unique_rows_copied',
-            'committed_batches', 'pending_batches', 'history_copy_rows_per_second',
+            'committed_batches', 'pending_batches', 'copy_commits', 'copy_commit_payload_bytes',
+            'history_copy_rows_per_second',
             'history_entities_done', 'history_entities_total', 'sqlite_busy_retries')),
         'worker': numbers(process, (
             'wall_seconds', 'cpu_seconds', 'peak_rss_mb', 'rss_mb', 'read_bytes',
@@ -54,6 +55,7 @@ def training_timing_report(profile):
     if recovery:
         result['preparation'].update(numbers(recovery, (
             'preparation_wall_seconds', 'preparation_index_seconds', 'preparation_checkpoint_commit_seconds',
+            'copy_commits', 'copy_commit_payload_bytes',
             'preparation_cpu_seconds', 'skipped_records', 'sqlite_busy_retries', 'sqlite_busy_wait_seconds')))
         result['preparation']['payload_rows_fetched_total'] = sum(
             table.get('payload_rows_fetched', table.get('source_rows_scanned', 0))

@@ -1,3 +1,9 @@
+# 0.15.27 — Group training writes in RAM
+
+- High-memory workers group more private copy pages per atomic cursor commit. Low-memory and corruption recovery cadence remains conservative.
+- Private training copies omit runtime-only retention indexes. Storage diagnostics distinguish committed copy pages from SQLite cursor commits.
+- A rejected history replay reports whether a new model and real replay, persisted and benchmark samples were available. The previously saved model is preserved and the next training job can run.
+
 # 0.15.26 — Storage redesign development checkpoint (TEST ONLY)
 
 - Schedule routine WAL copies around pending frames or newly observed commits. Reuse an idle WAL allocation and continue processing frames after a long reader releases its snapshot.

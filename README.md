@@ -1,6 +1,6 @@
-# HomeMind-HA / Adaptive AI 0.15.26 TEST
+# HomeMind-HA / Adaptive AI 0.15.27
 
-Storage redesign development checkpoint on 0.15.25 (`codex/poll-batch-0.15.25`). See [status and validation](docs/STORAGE_REDESIGN_PROGRESS.md).
+Group private training writes within the worker RAM budget. See the [release notes](docs/RELEASE_0_15_27_PL.md) and [storage validation](docs/STORAGE_REDESIGN_PROGRESS.md).
 
 Sensor receipts remain causal; eligible REST batches share one journal commit. Latest baseline is validated 0.15.24 (`codex/retention-vacuum-0.15.24`).
 
