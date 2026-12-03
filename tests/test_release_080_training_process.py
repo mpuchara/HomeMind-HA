@@ -659,6 +659,15 @@ class ActualWorkerSmoke(unittest.TestCase):
     def test_clean_worker_process_trains_tiny_explicit_schema_job(self):
         self.run_worker_fixture()
 
+    def test_generation_worker_reports_quality_rejection_without_replacing_model(self):
+        result = self.run_worker_fixture(samples=2, corruption_recovery=True,
+                                         qualify=True, expect_unavailable=True)
+        self.assertEqual(result["error_type"], "RecoveryUnavailable")
+        self.assertEqual(result["history_quality"]["replay_experiences"], 1)
+        self.assertEqual(result["history_quality"]["benchmark_samples"], 0)
+        self.assertTrue(result["history_quality"]["rebuild"])
+        self.assertTrue(result["previous_model_retained"])
+
     def test_generation_child_completes_with_production_inherited_budget(self):
         result=self.run_worker_fixture(samples=480,corruption_recovery=True,
                                        qualify=True,inherit_storage_budget=True)
@@ -1144,7 +1153,8 @@ runpy.run_path(args[0],run_name='__main__')
                 self.assertFalse(failed['ok'])
                 self.assertEqual(store.get_model(agent['id']),previous_model)
                 self.assertEqual(store.get_agent_config(agent['id'])['training_cursor_ts'],previous_agent['training_cursor_ts'])
-                return dict(status='INSUFFICIENT',previous_model_retained=True,error=failed.get('error'))
+                return dict(status='INSUFFICIENT', previous_model_retained=True, error=failed.get('error'),
+                            error_type=failed.get('error_type'), history_quality=failed.get('history_quality'))
             if completed.returncode:
                 log = Path(job["log_path"])
                 self.fail(

@@ -817,8 +817,15 @@ class Preparation:
                         end_ts=float(gap.get('end_ts',gap.get('end'))),source='ha_recorder',
                         failure_reason='HISTORY_GAP_HTTP500' if not gap.get('failure_reason') or 'HTTP500' in gap.get('failure_reason','') else 'HISTORY_UNKNOWN',recovery_attempts=0))
             index_seconds = 0.
+            skipped_retention_indexes = []
             for item in self.schema:
                 if item['type']=='index':
+                    # The private worker never runs the runtime retention service.
+                    # Leave replay indexes, uniqueness and the source schema intact.
+                    if (item['name'].startswith('idx_storage_retention_')
+                            and item['sql'].upper().startswith('CREATE INDEX ')):
+                        skipped_retention_indexes.append(item['name'])
+                        continue
                     self.begin_operation('Build index '+item['name'])
                     self.checkpoint()
                     index_started = time.monotonic()
@@ -836,6 +843,7 @@ class Preparation:
                 generation_limit_bytes=self.disk, recovery_disk_limit_bytes=self.recovery_disk,
                 copy_tables=self.state['tables'],resumed=self.resumed,availability='PARTIAL' if report['gaps'] else 'HISTORY_OK')
             report['preparation_index_seconds'] = index_seconds
+            report['skipped_retention_indexes'] = skipped_retention_indexes
             report['preparation_checkpoint_commit_seconds'] = self.commit_seconds
             self.begin_operation('Finalize recovery projection and manifest')
             self.dst.execute('CREATE TABLE IF NOT EXISTS recovery_projection(id INTEGER PRIMARY KEY,lo REAL,hi REAL)')

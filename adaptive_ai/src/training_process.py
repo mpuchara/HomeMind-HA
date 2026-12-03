@@ -1536,6 +1536,10 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
         if return_code != 0 or not isinstance(result, dict) or not result.get("ok"):
             detail = (result or {}).get("error") if isinstance(result, dict) else None
             error_type = (result or {}).get("error_type") if isinstance(result, dict) else None
+            history.training_process_status["error_type"] = error_type
+            history.training_process_status["failure_reason"] = detail
+            if isinstance(result, dict) and isinstance(result.get("history_quality"), dict):
+                history.training_process_status["history_quality"] = result["history_quality"]
             if isinstance(result, dict) and result.get("trace"):
                 print("[training] Isolated worker failed:\n" + result["trace"], flush=True)
                 history.training_process_status["failure_trace"] = result["trace"]
@@ -1554,6 +1558,10 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
                 pressure = StoragePressure(detail or "isolated worker paused by storage protection")
                 pressure.reason = result.get("storage_pressure_reason")
                 raise pressure
+            if error_type == "RecoveryUnavailable":
+                from history_recovery import RecoveryUnavailable
+                reason = (detail or "History unavailable").removeprefix("RecoveryUnavailable: ")
+                raise RecoveryUnavailable(reason)
             raise RuntimeError(
                 detail or f"isolated training worker exited with code {return_code}"
             )
@@ -2318,6 +2326,11 @@ def _worker_main(job, transport):
             with STORE.conn() as conn:
                 experiences = conn.execute('SELECT COUNT(*) FROM historical_experiences WHERE agent_id=?', (aid,)).fetchone()[0]
             trained_agent = STORE.get_agent_config(aid)
+            result["history_quality"] = dict(
+                saved_model=bool(model), persisted_experiences=experiences,
+                replay_experiences=int(total_value or 0), rebuild=bool(job.get("generation_rebuild")),
+                benchmark_samples=int(trained_agent.get("benchmark_samples") or 0),
+            )
             if not model or experiences < 1 or (int(total_value or 0) < 1 and job.get('generation_rebuild')):
                 raise RecoveryUnavailable('History quality insufficient: no newly trained model with real experiences')
             if bool(chunks[-1]['train_kwargs'].get('qualify')) and int(trained_agent.get('benchmark_samples') or 0) < int(OPTIONS.get('candidate_benchmark_min_samples', 12)):
@@ -2330,6 +2343,7 @@ def _worker_main(job, transport):
             generation_report['quality'] = dict(experiences=experiences, benchmark_samples=trained_agent.get('benchmark_samples'),
                 segments=len(chunks), status='SUFFICIENT', skipped_records=None)
             generation_report['status'] = 'TRAINED'
+            result.pop("history_quality")
             with STORE.conn() as conn:
                 conn.execute('UPDATE recovery_manifest SET payload=?', (json.dumps(generation_report),))
             result.update(generation_path=generation_path, generation_model=model, history_recovery=generation_report)

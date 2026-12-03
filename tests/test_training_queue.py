@@ -186,6 +186,21 @@ class TrainingQueueTests(unittest.TestCase):
         self.assertTrue(any(event[2] == 'training_queue_interrupted' and event[0] == 'a'
                             for event in self.store.events))
 
+    def test_history_quality_rejection_releases_slot_without_storage_retry(self):
+        self.queue.enqueue('a', rebuild=True)
+        self.queue.enqueue('b', rebuild=True)
+        self.assertTrue(self.wait_for(lambda: self.history.started == [('a', True)]))
+        self.store.agents['a']['benchmark_detail'] = {'storage_pressure': True}
+        self.history.recent_training_profiles = {'a': {'completed': False, 'training_process': {
+            'error_type': 'RecoveryUnavailable', 'failure_reason': 'History quality insufficient',
+        }}}
+        self.history.complete('a', state='paused', progress=0.)
+        self.assertTrue(self.wait_for(lambda: self.history.started == [('a', True), ('b', True)]))
+        rejected = [event for event in self.store.events if event[2] == 'training_queue_history_rejected']
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0][4]['failure_reason'], 'History quality insufficient')
+        self.assertIsNone(self.queue.status_for('a'))
+
     def test_shadow_model_with_all_replay_done_can_still_be_paused_for_control(self):
         self.queue.enqueue('a')
         self.assertTrue(self.wait_for(lambda: self.history.started == [('a', False)]))

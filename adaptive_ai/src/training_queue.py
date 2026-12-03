@@ -853,6 +853,8 @@ class TrainingQueue(threading.Thread):
             else max(0.0, min(1.0, float(progress_raw)))
         )
         profile = (getattr(self.history, 'recent_training_profiles', {}) or {}).get(agent_id)
+        worker_result = (profile or {}).get("training_process") or {}
+        history_rejected = worker_result.get("error_type") == "RecoveryUnavailable"
         completed = (profile['completed'] if profile is not None
                      else state in ('qualified', 'paused') and progress is not None and progress >= 0.999)
         interrupted = not completed and state in ("paused", "needs_retrain", "waiting")
@@ -863,11 +865,11 @@ class TrainingQueue(threading.Thread):
             "completed": completed,
             "reason": job.get("reason"),
             "rebuild_reason": job.get("rebuild_reason"),
-            "failure_reason": pressure_detail.get("reason"),
+            "failure_reason": worker_result.get("failure_reason") or pressure_detail.get("reason"),
             "cancel_requested": bool(cancelled),
         }
         terminal_storage_reasons = ('wal_retry_exhausted', 'wal_wait_timeout', 'sqlite_busy_exhausted')
-        if (interrupted and pressure_detail.get('storage_pressure') and not cancelled
+        if (interrupted and not history_rejected and pressure_detail.get('storage_pressure') and not cancelled
                 and job.get('reason') != 'teach_rl' and not job.get('storage_retry')
                 and pressure_detail.get('storage_reason') not in terminal_storage_reasons):
             if (pressure_detail.get('storage_reason') == 'database_budget'
@@ -884,6 +886,9 @@ class TrainingQueue(threading.Thread):
                 "Active training cancelled; slot released for the next queued job",
                 detail,
             )
+        elif not completed and history_rejected:
+            self.store.event(agent_id, "warning", "training_queue_history_rejected",
+                             "Training result not published; previous model retained if present", detail)
         elif interrupted:
             cursor = f' (saved replay cursor {progress:.0%})' if progress is not None else ''
             self.store.event(agent_id, "info", "training_queue_interrupted",

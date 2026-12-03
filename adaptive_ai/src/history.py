@@ -860,8 +860,11 @@ class HistoryManager(threading.Thread):
                     "agent_storage_paused" if isinstance(exc, StoragePressure) else "agent_index_failed", str(exc),
                     {"trace": (getattr(session,'training_process_status',{}) or {}).get('failure_trace') or traceback.format_exc(limit=12)},
                 )
-                if not bool(getattr(exc, "preserve_training_state", False)):
-                    current = STORE.get_agent_config(agent_id) or agent
+                preserve = bool(getattr(exc, "preserve_training_state", False))
+                current = (STORE.get_agent_config(agent_id) or agent) if not preserve or not rebuild else None
+                if current is not None and (not preserve or current.get("training_state") == "training"):
+                    # Resume marks the live lifecycle as training on admission.
+                    # Release that temporary state even when publication was refused.
                     STORE.set_training_state(
                         agent_id, "paused", score=current.get("benchmark_score"),
                         samples=current.get("benchmark_samples") or 0,

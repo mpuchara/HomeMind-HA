@@ -77,6 +77,21 @@ class SevenDayGenerationTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT COUNT(*) FROM entity_history').fetchone()[0],10)
             self.assertEqual(c.execute('SELECT COUNT(*) FROM provenance_events').fetchone()[0],10)
 
+    def test_generation_skips_runtime_retention_indexes_but_keeps_replay_indexes(self):
+        index = 'idx_storage_retention_entity_history'
+        with self.store.conn() as c:
+            c.execute(f'CREATE INDEX {index} ON entity_history(ts)')
+        self.store.archive_batch([('switch.target', self.start+1, 'on', {}, None, 'live')])
+        report = self.prepare()
+        self.assertIn(index, report['skipped_retention_indexes'])
+        with closing(sqlite3.connect(self.dest)) as c:
+            indexes = {row[1] for row in c.execute('PRAGMA index_list(entity_history)')}
+            self.assertNotIn(index, indexes)
+            self.assertIn('idx_entity_history_received_ts', indexes)
+            self.assertEqual(c.execute('PRAGMA quick_check').fetchone()[0], 'ok')
+        with self.store.conn() as c:
+            self.assertIn(index, {row[1] for row in c.execute('PRAGMA index_list(entity_history)')})
+
     def test_corrupt_target_index_uses_physical_reads_without_losing_origin(self):
         stamps=[self.start+float(i+1) for i in range(500)]
         self.store.archive_batch([('switch.target',t,'on',{},None,'live') for t in stamps])

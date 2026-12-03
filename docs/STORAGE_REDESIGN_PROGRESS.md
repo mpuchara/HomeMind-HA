@@ -247,6 +247,41 @@ pozostaje otwarty.
 
 ## Kontynuacja
 
+### Obserwacja po naprawie Recorder, 3 grudnia 2026
+
+Raport naprawy potwierdził `FINAL_INTEGRITY=ok`, `FINAL_FK=ok` i wykonaną
+podmianę. W przekazanym logu dodatku nie wystąpiły nowe `history_http_error`
+ani `database disk image is malformed`. Pierwszy agent ukończył trening
+z 1250 doświadczeniami i 407 próbkami benchmarku. Drugi został odrzucony
+na bramce publikacji modelu. Poprzedni eksport statusu nie rozróżniał
+braku zapisanego modelu, braku wierszy doświadczeń i zerowego przyrostu
+nowych doświadczeń w sesji.
+
+Drugi worker skopiował 6 768 475 wierszy z 252 encji w 13 427 commitach.
+Przygotowanie zajęło 3 h 26 min, cały worker 3 h 36 min. Osobna baza
+osiągnęła około 1,63 GiB, a licznik zapisów procesu workera około 4,29 GiB.
+W eksporcie licznik runtime wyniósł około 7,7 GiB/h w ostatniej godzinie
+i odnotował 2 551 przypadków `SQLITE_BUSY`. Najdłuższy PASSIVE checkpoint
+trwał około 102 s. Liczniki mogą uwzględniać zakończonych potomków,
+więc nie sumuje się ich z licznikiem workera.
+
+Nowe zmiany pomijają wtórne indeksy retencji w prywatnej generacji.
+W odczytanym logu samo zbudowanie `idx_storage_retention_entity_history`
+trwało około 277 s. Indeks jest potrzebny bazie runtime i pozostaje
+w źródle. Eksport odrzuconego treningu pokazuje osobno zapis modelu,
+liczbę doświadczeń w bazie i w replay oraz próbki benchmarku. Kolejka
+raportuje odrzucenie publikacji i zwalnia slot bez automatycznego retry
+identyfikowanego jako presja zapisu. Kryteria publikacji są bez zmian.
+
+Przed ponowną wielogodzinną próbą zmierz koszt kopii przy użyciu
+selektywnej generacji i sprawdź na rzeczywistym workerze, czy można
+wcześniej ocenić dostępność etykiet urządzenia docelowego bez
+odrzucania istotnych źródeł doświadczeń. Ogólny cel write rate,
+wydajność rzeczywistej instalacji i wynik drugiego agenta pozostają
+otwarte.
+
+### Kolejne kroki
+
 1. Sprawdź HEAD gałęzi i aktualne wyniki CI oraz dalsze wpisy w tym pliku.
    Porównaj `f16bc60e` i testową gałąź na tym samym strumieniu wejść.
    Zacznij od identyfikacji liczby commitów, bajtów logicznych i wieku
