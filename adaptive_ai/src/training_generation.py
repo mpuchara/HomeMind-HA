@@ -149,6 +149,7 @@ class Preparation:
         self.pending_batches = 0
         self.pending_bytes = 0
         self.copy_commits = 0
+        self.durable_copy_progress = None
         # Spend a fraction of the existing worker cache allowance on a longer
         # private transaction. Keep source page and recovery budgets separate.
         self.cache_mb = max(2,min(256,int(self.options.get('training_worker_effective_sqlite_cache_mb',16))))
@@ -176,7 +177,8 @@ class Preparation:
         self.throttle += max(0.,sleep_total()-before)
         from storage_files import worker_storage_budget
         guard=worker_storage_budget()
-        if guard.check_operation('source_read',refresh=True)!='normal':
+        operation = 'generation_write' if self.operation is not None else 'source_read'
+        if guard.check_operation(operation,refresh=True)!='normal':
             raise guard.pressure()
         wal=Path(str(self.source)+'-wal')
         self.wal_peak_bytes=max(self.wal_peak_bytes,wal.stat().st_size if wal.exists() else 0)
@@ -330,10 +332,18 @@ class Preparation:
             metric['committed_batches'] = metric.get('committed_batches', 0)+pending
         self.dst.execute('INSERT OR REPLACE INTO __training_copy_state VALUES(1,?)',(json.dumps({k:v for k,v in self.state.items() if k!='source_schema'}),))
         self.dst.commit()
+        self.record_durable_copy_progress()
         self.copy_commits += 1
         self.commit_seconds += time.monotonic()-started
         self.last_commit = time.monotonic()
         self.pending_batches = self.pending_bytes = 0
+
+    def record_durable_copy_progress(self):
+        if self.state.get('bootstrap_complete'):
+            self.durable_copy_progress = (
+                sum(metric.get('rows_copied', 0) for metric in self.state['tables'].values()),
+                sum(query.get('done', False) for query in self.state['queries'].values()),
+            )
 
     def read_page(self, cursor, limit):
         """Consume a keyset page under a byte budget with bounded read-ahead.
@@ -646,7 +656,8 @@ class Preparation:
                         TRAINING_BUDGET.checkpoint('training_history_sql_vm')
                     self.throttle+=max(0.,sleep_total()-before)
                     guard=worker_storage_budget()
-                    if guard.check_operation('source_read',refresh=False)!='normal':
+                    operation = 'generation_write' if throttle and self.operation is not None else 'source_read'
+                    if guard.check_operation(operation,refresh=False)!='normal':
                         self.pressure=guard.pressure()
                         return 1
                 except StoragePressure as exc:
@@ -683,6 +694,7 @@ class Preparation:
                 tables={x['name']:x for x in self.schema if x['type']=='table' and not x['name'].startswith(('sqlite_','__training_'))}
                 if self.state['identity']!=self.identity:
                     raise RecoveryUnavailable('Preparation checkpoint source mismatch')
+                self.record_durable_copy_progress()
                 self.resumed = True
                 if self.dst.execute("SELECT 1 FROM sqlite_master WHERE name='recovery_manifest'").fetchone():
                     ready=json.loads(self.dst.execute('SELECT payload FROM recovery_manifest').fetchone()[0])
@@ -1195,6 +1207,10 @@ def prepare_generation(source,destination,entities,start,end,*,options=None,canc
             progress(message=message, phase_detail='restart_stale_history', progress=None, work_done=0,
                      preparation=dict(stage=message, rows_copied=0))
             print('[training] ' + message, flush=True)
+        except StoragePressure as exc:
+            if getattr(exc, 'reason', None) == 'wal_budget':
+                exc.durable_copy_progress = preparation.durable_copy_progress
+            raise
         except sqlite3.OperationalError as exc:
             if getattr(exc, 'sqlite_errorcode', 0) & 255 == sqlite3.SQLITE_FULL:
                 raise generation_pressure('sqlite_full', preparation.working,

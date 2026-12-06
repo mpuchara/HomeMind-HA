@@ -151,6 +151,9 @@ class TrainingWALTests(unittest.TestCase):
         self.assertEqual(budget.check_operation('generation_write',refresh=False),'normal')
         with budget.lock: budget.stats.update(reason='wal_budget')
         self.assertEqual(budget.check_operation('source_read',refresh=False),'paused')
+        self.assertEqual(budget.check_operation('generation_write',refresh=False),'normal')
+        with budget.lock: budget.stats.update(level='blocked')
+        self.assertEqual(budget.check_operation('generation_write',refresh=False),'blocked')
 
     def test_06_supervisor_retries_same_descriptor_after_real_wal_maintenance(self):
         import storage
@@ -209,6 +212,23 @@ class TrainingWALTests(unittest.TestCase):
                 self.assertTrue(process.resume_deferred_training(SimpleNamespace(),agent['id']))
                 self.assertEqual(supervise.call_args.args[3]['job_id'],'persisted')
                 self.assertEqual(supervise.call_args.args[-1]['attempts'],2)
+            job['options_fingerprint']=process.training_options_fingerprint(dict(process.OPTIONS))
+            process._atomic_json(marker,dict(source=str(Path(store.path).resolve()),job=job,
+                job_path=str(self.fixture.fixture.root/'persisted.job.json'),state='exhausted',attempts=5))
+            self.assertEqual(list(process.pending_training_agents(store)),[])
+            with patch.object(process,'_supervise_generation',return_value=42) as supervise:
+                self.assertTrue(process.resume_deferred_training(SimpleNamespace(),agent['id']))
+                self.assertEqual(supervise.call_args.args[-1]['attempts'],0)
+            job.update(app_version='0.15.27',training_generation=True,training_revision=process.TRAINING_REVISION)
+            job['checksum']=process.descriptor_checksum(job)
+            process._atomic_json(marker,dict(source=str(Path(store.path).resolve()),job=job,
+                job_path=str(self.fixture.fixture.root/'persisted.job.json'),state='exhausted',attempts=5))
+            with (
+                patch.object(process,'APP_VERSION','0.15.28'),
+                patch.object(process,'_supervise_generation',return_value=42) as supervise,
+            ):
+                self.assertTrue(process.resume_deferred_training(SimpleNamespace(),agent['id']))
+                self.assertEqual(supervise.call_args.args[3]['app_version'],'0.15.28')
 
     def test_08_killed_waiting_supervisor_recovers_durable_job(self):
         import storage
@@ -299,6 +319,57 @@ process._supervise_generation(history,900,77000,job,root/'kill-wait.job.json')
             self.assertEqual(attempt.call_count,5)
             self.assertEqual(list(process.pending_training_agents(store)),[])
         self.assertEqual(store.get_model(agent['id']),before)
+
+    def test_repeated_real_wal_pauses_with_committed_progress_finish_the_same_copy(self):
+        import storage
+        import training_process as process
+        store = self.store
+        store.start_wal_keeper()
+        self.addCleanup(store.stop_wal_keeper)
+        store.archive_batch([('switch.target',10000.25+i,'on',{},None,'live') for i in range(4000)])
+        self.fixture.prepare()
+        destination = self.fixture.fixture.destination
+        with closing(sqlite3.connect(destination)) as reference:
+            expected = reference.execute('SELECT * FROM entity_history ORDER BY id').fetchall()
+        destination.unlink()
+        with closing(sqlite3.connect(store.path,timeout=0)) as maintenance:
+            self.assertEqual(maintenance.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0],0)
+        store.storage_budget.wal_limit = 256*1024
+        history = SimpleNamespace(stop_event=SimpleNamespace(wait=lambda _:False,is_set=lambda:False),
+                                  job_cancel_event=None,training_process_status={})
+        job = dict(agent_id=self.fixture.agent['id'], job_id='progress-through-wal', training_generation=True)
+        durable_pauses = []
+        original_checkpoint = Preparation.checkpoint
+        def pressure_between_pages(preparation):
+            preparation.commit_batch_limit = 1
+            progress = preparation.durable_copy_progress
+            if len(durable_pauses)<6 and progress and progress[0] >= (len(durable_pauses)+1)*512:
+                durable_pauses.append(progress)
+                with closing(sqlite3.connect(store.path)) as writer:
+                    writer.execute('PRAGMA wal_autocheckpoint=0')
+                    writer.execute("INSERT INTO events(created_at,level,kind,message) VALUES('fixture','info','wal',?)",('w'*160000,))
+                    writer.commit()
+            return original_checkpoint(preparation)
+        def attempt(*args):
+            try:
+                return self.fixture.prepare()
+            except StoragePressure as exc:
+                self.assertEqual(exc.reason,'wal_budget')
+                self.assertEqual(exc.durable_copy_progress,durable_pauses[-1])
+                with closing(sqlite3.connect(store.path,timeout=0)) as maintenance:
+                    self.assertEqual(maintenance.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0],0)
+                raise
+        with patch.object(storage,'STORE',store), patch.object(process,'_job_dir',return_value=self.fixture.fixture.root), \
+             patch('storage_files.worker_storage_budget',return_value=store.storage_budget), \
+             patch.object(Preparation,'checkpoint',pressure_between_pages), \
+             patch.object(process,'_run_isolated_training_attempt',side_effect=attempt):
+            report = process._supervise_generation(history,900,77000,job,self.fixture.fixture.root/'progress.job.json')
+        self.assertEqual(len(durable_pauses),6)
+        self.assertEqual(report['status'],'READY')
+        self.assertTrue(report['resumed'])
+        with closing(sqlite3.connect(destination)) as actual:
+            self.assertEqual(actual.execute('SELECT * FROM entity_history ORDER BY id').fetchall(),expected)
+            self.assertEqual(actual.execute('PRAGMA quick_check').fetchone(),('ok',))
 
     def test_11_metadata_and_prefix_share_one_atomic_capture(self):
         import threading

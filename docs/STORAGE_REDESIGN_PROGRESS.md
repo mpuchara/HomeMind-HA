@@ -327,3 +327,9 @@ BUSY/LOCKED, ograniczony RAM, integralność po restartach oraz brak
 negatywnego wpływu na HA. Czystą instalację weryfikuj z osobnym, pustym
 katalogiem danych dodatku i zachowaną historią HA Recorder. Wydanie
 instalacyjne następuje po zamknięciu tych warunków.
+
+### Trzeci trening na 0.15.27, 6 grudnia 2026
+
+Panel pokazał pięć startów przygotowania izolowanej historii i zatrzymanie z powodu wyczerpania odroczeń WAL. Replay pozostał na 0%. Załączony log zawiera odpowiedzi HTTP panelu. Brakuje w nim danych pozwalających przypisać wzrost WAL do określonego writera lub czytelnika.
+
+0.15.28 TEST zeruje licznik zastoju po postępie w trwale zapisanej kopii, zachowuje limit pięciu odroczeń bez postępu i odróżnia presję podczas odczytu źródła od prywatnej finalizacji. Test z własną bazą SQLite wymusił sześć przerw i potwierdził identyczność wierszy oraz integralność gotowej kopii. Nadal potrzebna jest weryfikacja na trzecim agencie i pomiar tempa zapisu podczas tej próby.

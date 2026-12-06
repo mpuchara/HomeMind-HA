@@ -252,8 +252,8 @@ class StorageBudget:
         """Admission by affected file, without weakening source write protection.
 
         Reads cannot grow the DB. Isolated writes have their own page/directory
-        cap, but share the free-space reserve. A WAL pause is returned so the
-        supervisor can release all source readers and defer the same descriptor.
+        cap, but share the free-space reserve. Soft WAL pressure defers source
+        readers. Private finalization can continue until the hard WAL limit.
         """
         if operation not in ('source_read', 'generation_write', 'checkpoint'):
             raise ValueError('Unknown storage operation')
@@ -263,6 +263,8 @@ class StorageBudget:
             raise self.pressure(data.get('reason') or 'disk_reserve')
         if operation=='checkpoint':
             return data['level']
+        if operation=='generation_write' and data['level']!='blocked':
+            return 'normal'  # Private finalization holds no source read transaction.
         return data['level'] if data.get('reason')=='wal_budget' else 'normal'
 
     def check(self, parameters=(), *, refresh=True):

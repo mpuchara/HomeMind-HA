@@ -40,7 +40,8 @@ def training_timing_report(profile):
             'history_entities_done', 'history_entities_total', 'sqlite_busy_retries')),
         'worker': numbers(process, (
             'wall_seconds', 'cpu_seconds', 'peak_rss_mb', 'rss_mb', 'read_bytes',
-            'write_bytes', 'sqlite_busy_retries', 'storage_retry_attempt', 'memory_limit_mb')),
+            'write_bytes', 'sqlite_busy_retries', 'storage_retry_attempt', 'memory_limit_mb',
+            'wal_bytes', 'wal_limit_bytes', 'wal_committed_copy_rows', 'wal_completed_copy_queries')),
         'phases': numbers(profile.get('training_phase_timings') or {}, (
             'replay_seconds', 'replay_driver_rows_processed', 'rewarded_dwells',
             'feature_snapshot_build_seconds', 'tiny_mlp_finalization_seconds',

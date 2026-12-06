@@ -1,6 +1,6 @@
-# HomeMind-HA / Adaptive AI 0.15.27
+# HomeMind-HA / Adaptive AI 0.15.28 TEST
 
-Group private training writes within the worker RAM budget. See the [release notes](docs/RELEASE_0_15_27_PL.md) and [storage validation](docs/STORAGE_REDESIGN_PROGRESS.md).
+Resume the same training copy while WAL pressure recurs and durable progress advances. See the [release notes](docs/RELEASE_0_15_27_PL.md) and [storage validation](docs/STORAGE_REDESIGN_PROGRESS.md).
 
 Sensor receipts remain causal; eligible REST batches share one journal commit. Latest baseline is validated 0.15.24 (`codex/retention-vacuum-0.15.24`).
 

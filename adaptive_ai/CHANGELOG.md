@@ -1,3 +1,9 @@
+# 0.15.28 — Resume training after recurring source WAL pressure (test candidate)
+
+- Count consecutive WAL interruptions without durable copy progress. Preserve the frozen job and previously saved model. A matching explicit retry can recover a stopped 0.15.27 job.
+- Private finalization may proceed through soft source WAL pressure. Source reads still yield for maintenance and hard WAL and disk guards still apply.
+- Show incomplete training in History diagnostics and surface committed rows and WAL budget in the worker export.
+
 # 0.15.27 — Group training writes in RAM
 
 - High-memory workers group more private copy pages per atomic cursor commit. Low-memory and corruption recovery cadence remains conservative.

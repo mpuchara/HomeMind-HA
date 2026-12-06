@@ -1157,19 +1157,28 @@ def resume_deferred_training(history, agent_id):
             STORE.event(agent_id,'info','training_preparation_resumed',
                         'Resuming committed preparation from the original frozen history interval',
                         {'job_id':item['job']['job_id'],'previous_version':'0.15.10'})
-    if item.get('source')!=str(Path(STORE.path).resolve()) or item.get('state') not in ('running','waiting_wal','waiting_sqlite','retry_preparation'):
+    if item.get('source')!=str(Path(STORE.path).resolve()) or item.get('state') not in ('running','waiting_wal','waiting_sqlite','retry_preparation','exhausted'):
         return False
     job=item['job']
     from history_recovery import generation_already_published
     if generation_already_published(STORE, agent_id, job.get('job_id')):
         _resume_path(agent_id).unlink(missing_ok=True)
         return False
-    if item.get('state')=='retry_preparation':
+    if item.get('state') in ('retry_preparation','exhausted'):
         if bool(job.get('generation_rebuild'))!=bool(getattr(history,'training_generation_rebuild',False)):
             return False
         if job.get('options_fingerprint')!=training_options_fingerprint(dict(OPTIONS)):
             _resume_path(agent_id).unlink(missing_ok=True)
             return False
+        if item['state']=='exhausted':
+            item['attempts']=0  # An explicit retry starts a new stall budget.
+            if (job.get('app_version')=='0.15.27' and APP_VERSION=='0.15.28'
+                    and job.get('training_generation') is True
+                    and job.get('training_revision')==TRAINING_REVISION
+                    and job.get('checksum')==descriptor_checksum(job)):
+                # The WAL hotfix shares the exact v7 copy and model contracts.
+                # The normal child path still validates the frozen source prefix.
+                job['app_version']=APP_VERSION
     if item.get('state')=='running':
         item['attempts']=int(item.get('attempts',0))+1
     if job.get('app_version')!=APP_VERSION or job.get('agent_fingerprint')!=agent_config_fingerprint(STORE.get_agent_config(agent_id)):
@@ -1194,14 +1203,18 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
     marker=_resume_path(job['agent_id'])
     state=dict(saved or {},source=str(Path(STORE.path).resolve()),job=job,job_path=str(job_path))
     attempts=int(state.get('attempts',0))
+    best_progress=tuple(state.get('wal_copy_progress') or (0,0))
+    wal_stall_limit=5
     busy_attempts=int(state.get('busy_attempts',0))
     stop=getattr(history,'stop_event',threading.Event())
     cancel=getattr(history,'job_cancel_event',None)
     while True:
-        if attempts>=5:
+        if attempts>=wal_stall_limit:
             state.update(state='exhausted',attempts=attempts)
             _atomic_json(marker,state)
-            exc=StoragePressure('WAL deferral retry limit exhausted; previous model retained; explicit retry required')
+            history.training_process_status={**getattr(history,'training_process_status',{}),
+                'state':'paused','storage_pressure_reason':'wal_retry_exhausted'}
+            exc=StoragePressure('WAL deferral limit without committed copy progress exhausted; previous model retained; explicit retry required')
             exc.reason='wal_retry_exhausted'
             raise exc
         state.update(state='running',attempts=attempts)
@@ -1242,18 +1255,31 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
             if getattr(exc,'reason',None)!='wal_budget':
                 marker.unlink(missing_ok=True)
                 raise
-            attempts+=1
-            state.update(state='waiting_wal',attempts=attempts)
+            progress = getattr(exc,'durable_copy_progress',None)
+            if (isinstance(progress,(tuple,list)) and len(progress)==2
+                    and all(type(value) is int and value>=0 for value in progress)
+                    and tuple(progress)>best_progress):
+                best_progress=tuple(progress)
+                attempts=0
+            else:
+                attempts+=1
+            state.update(state='waiting_wal',attempts=attempts,wal_copy_progress=best_progress)
             _atomic_json(marker,state)
             worker=getattr(STORE,'_wal_checkpoint_worker',None)
             if worker is not None:
                 worker.request_recovery()
             def on_wait(data):
                 history.training_process_status={**getattr(history,'training_process_status',{}),
-                    'state':'waiting_wal','storage_retry_attempt':attempts,'storage_retry_limit':5,
+                    'state':'waiting_wal','storage_retry_attempt':attempts,'storage_retry_limit':wal_stall_limit,
                     'message':'Waiting for WAL maintenance; committed preparation retained',
-                    'wal_bytes':data.get('wal_bytes')}
+                    'wal_committed_copy_rows':best_progress[0],
+                    'wal_completed_copy_queries':best_progress[1],
+                    'storage_pressure_reason':'wal_budget',
+                    'wal_bytes':data.get('wal_bytes'),
+                    'wal_limit_bytes':data.get('wal_max_bytes',STORE.storage_budget.wal_limit)}
             on_wait(STORE.storage_budget.snapshot())
+            if attempts>=wal_stall_limit:
+                continue
             # No child, source reader or Store lock is alive while waiting.
             if stop.wait(min(8.,2.**attempts)) or (cancel is not None and cancel.is_set()):
                 marker.unlink(missing_ok=True)
@@ -1262,7 +1288,10 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
                 run_storage_write(STORE,lambda:require_storage_available(STORE),stop,cancel,
                                   timeout=90.,on_wait=on_wait)
             except StoragePressure as wait_error:
-                wait_error.reason='wal_wait_timeout'
+                if getattr(wait_error,'reason',None)=='wal_budget':
+                    wait_error.reason='wal_wait_timeout'
+                history.training_process_status={**history.training_process_status,
+                    'state':'paused','storage_pressure_reason':getattr(wait_error,'reason',None)}
                 state.update(state='exhausted')
                 _atomic_json(marker,state)
                 raise
@@ -1557,6 +1586,7 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
             if error_type == "StoragePressure":
                 pressure = StoragePressure(detail or "isolated worker paused by storage protection")
                 pressure.reason = result.get("storage_pressure_reason")
+                pressure.durable_copy_progress = result.get("durable_copy_progress")
                 raise pressure
             if error_type == "RecoveryUnavailable":
                 from history_recovery import RecoveryUnavailable
@@ -2063,6 +2093,7 @@ def _worker_main(job, transport):
             write_result(dict(format=RESULT_FORMAT, version=RESULT_VERSION,
                 job_id=job['job_id'], ok=False, error=f'{type(exc).__name__}: {exc}',
                 error_type=type(exc).__name__, storage_pressure_reason=getattr(exc,'reason',None),
+                durable_copy_progress=getattr(exc,'durable_copy_progress',None),
                 trace=traceback.format_exc(limit=12), **worker_sqlite_error(exc)))
             return 2
         # This is a fresh child: all subsequent Store, context, RAM index, temporal
