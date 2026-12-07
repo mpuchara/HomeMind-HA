@@ -288,8 +288,7 @@ def capture(connection, end_ts, entities=None, entity_scopes=None, *, start_ts=N
                     ((entity, owner, token, upper, lower_ts, float(end_ts))
                      for entity, lower_ts in zip(selected, lower)))
                 window = dict(owner=owner, token=token, count=len(selected))
-                if table == FEATURE_EVENTS:
-                    window['start_ts'] = floor
+                window['start_ts'] = floor
                 result[kind + '_window'] = window
                 continue
             connection.executemany(
@@ -336,6 +335,36 @@ def archive_entity_snapshot(connection, boundary, table, entity):
                     or row[1] < expected["upper"] or row[2] < boundary["end_ts"]):
                 raise TrainingInputChanged(table, f"entity={entity}")
         yield
+
+
+@contextmanager
+def shared_history_page(connection, boundary, entity, lo, hi, *, after=None, limit=512,
+                        causal_seed=False, execute=None):
+    """Read either an ordered window page or its single pre-window seed."""
+    if execute is None:
+        execute = connection.execute
+    upper = boundary["tables"][HISTORY_EVENTS]["upper"]
+    lo, hi = float(lo), float(hi)
+    scope_start = boundary.get("history_window", {}).get("start_ts")
+    if (scope_start is not None and lo < scope_start) or lo > min(hi, boundary["end_ts"]):
+        raise ValueError("Requested history range falls outside the frozen training window")
+    if causal_seed:
+        sql = (
+            "SELECT * FROM (SELECT * FROM entity_history WHERE entity_id=? AND ts<? AND id<=? "
+            "ORDER BY ts DESC,id DESC LIMIT 1) WHERE 1=1"
+        )
+        values = [entity, lo, upper]
+    else:
+        sql = "SELECT * FROM entity_history WHERE entity_id=? AND ts>=? AND ts<=? AND id<=?"
+        values = [entity, lo, min(hi, boundary["end_ts"]), upper]
+    if after is not None:
+        sql += " AND (ts,id)>(?,?)"
+        values.extend(after)
+    sql += " ORDER BY ts,id LIMIT ?"
+    values.append(max(1, int(limit)))
+    with archive_entity_snapshot(connection, boundary, HISTORY_EVENTS, entity):
+        with closing(execute(sql, values)) as cursor:
+            yield cursor
 
 
 def validate(connection, boundary):

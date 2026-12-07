@@ -39,3 +39,5 @@ Tracker łączy odczyty SQL archiwum i dziennika cech w jednej migawce dla odczy
 Przy segmentach po luce worker trzyma w RAM wyliczony wspólny czas synchronizacji i przekazuje go przy aktywacji segmentu. Aktywacja nadal używa dyskowej projekcji, ale pomija ponowny odczyt danych do wyliczenia tego czasu.
 
 Worker przechowuje aktywny segment po luce w RAM. Store i czytniki otwierają lokalne widoki TEMP z granicami czasu zdarzenia i odbioru. Widoki ukrywają checkpointy bieżącego domu i obecności przed replayem segmentu bez usuwania ich z pliku. Między segmentami zamykane są sesje i cache replayu. Nowe generacje nie tworzą tabeli recovery_projection.
+
+Wspólny czytnik archiwum pobiera porcję i pojedynczy causal seed bezpośrednio z zamrożonego źródła, sprawdzając granicę w tej samej migawce SQL. Bieżące przygotowanie prywatnej generacji korzysta z tego czytnika. Rebuild może odrzucić poprawnie odczytane puste okno urządzenia przed kopiowaniem danych replayu. Błąd uszkodzenia SQLite w tym sprawdzeniu pozostawia aktywną ścieżkę odzyskiwania. Późniejsze dopisanie do źródła nie zmienia odczytu zamrożonej porcji, co sprawdza porównanie z dotychczasową kopią.

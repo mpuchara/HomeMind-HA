@@ -18,7 +18,7 @@ import time
 from history_recovery import CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint, correct_predicate
 from sqlite_background import is_sqlite_corruption, is_sqlite_busy
 from training_budget import TRAINING_BUDGET
-from training_snapshot import HISTORY_EVENTS, TrainingInputChanged, archive_entity_snapshot
+from training_snapshot import HISTORY_EVENTS, TrainingInputChanged, archive_entity_snapshot, shared_history_page
 from storage_budget import StoragePressure
 
 CONTRACT = 'training-history-generation-v7'
@@ -374,7 +374,25 @@ class Preparation:
                 size += row_size
         return rows, size, fetched
 
-    def copy(self, table, predicate='', params=(), *, query_key=None, history=False, key='rowid', checkpoint=True, strategy='scoped_sql', physical=False, fence_entity=None):
+    def check_target_archive(self, entity):
+        # A healthy empty page can rule out a fresh dwell before copying replay inputs.
+        # Corruption still uses normal salvage, which can read through another index.
+        try:
+            with shared_history_page(
+                self.src, self.state['boundary'], entity, self.start, self.end,
+                limit=1, execute=lambda sql, params: self.sql(self.src, 'execute', sql, params),
+            ) as cursor:
+                row = self.sql(cursor, 'fetchone')
+        except sqlite3.DatabaseError as exc:
+            if not is_sqlite_corruption(exc):
+                raise
+            return
+        if row is None:
+            raise RecoveryUnavailable(
+                f'History quality insufficient: no target receipts for {entity} in the replay interval'
+            )
+
+    def copy(self, table, predicate='', params=(), *, query_key=None, history=False, key='rowid', checkpoint=True, strategy='scoped_sql', physical=False, fence_entity=None, history_range=None, causal_seed=False):
         """Keyset paging uses the source's entity/time or agent index, before decoding."""
         query_key = query_key or table
         self.failure_stage='copy:'+query_key
@@ -390,26 +408,34 @@ class Preparation:
         page_limit = 512 if history or strategy=='entity_time_keyset' else 128
         while True:
             self.checkpoint()
-            where = [f'({predicate})'] if predicate else []
-            if table in self.state.get('boundary',{}).get('tables',{}):
-                where.append('rowid<=?')
-                values_boundary=[self.state['boundary']['tables'][table]['upper']]
+            if history_range is not None:
+                with shared_history_page(
+                    self.src, self.state['boundary'], fence_entity, *history_range,
+                    after=last, limit=page_limit, causal_seed=causal_seed,
+                    execute=lambda sql, params: self.sql(self.src, 'execute', sql, params),
+                ) as cursor:
+                    batch, size, fetched = self.read_page(cursor, page_limit)
             else:
-                values_boundary=[]
-            values = list(params)+values_boundary
-            if last is not None:
-                if key in ('ts,id','event_time,rowid'):
-                    stamp, identity = key.split(',')
-                    # Tuple keyset lets SQLite seek the composite index rather
-                    # than rechecking the entire copied prefix for every batch.
-                    where.append(f'({stamp},{identity})>(?,?)'); values += [last[0],last[1]]
+                where = [f'({predicate})'] if predicate else []
+                if table in self.state.get('boundary',{}).get('tables',{}):
+                    where.append('rowid<=?')
+                    values_boundary=[self.state['boundary']['tables'][table]['upper']]
                 else:
-                    where.append('rowid>?'); values.append(last)
-            extra = '' if key == 'ts,id' else 'rowid AS __copy_rowid,'
-            sql = f'SELECT {extra}* FROM {quote(table)}'+(' NOT INDEXED' if physical else '')+(' WHERE '+' AND '.join(where) if where else '')+f' ORDER BY {key} LIMIT {page_limit}'
-            with archive_entity_snapshot(self.src, self.state.get('boundary', {}), table, fence_entity):
-                with closing(self.sql(self.src,'execute',sql,values)) as cursor:
-                    batch, size, fetched = self.read_page(cursor,page_limit)
+                    values_boundary=[]
+                values = list(params)+values_boundary
+                if last is not None:
+                    if key in ('ts,id','event_time,rowid'):
+                        stamp, identity = key.split(',')
+                        # Tuple keyset lets SQLite seek the composite index rather
+                        # than rechecking the entire copied prefix for every batch.
+                        where.append(f'({stamp},{identity})>(?,?)'); values += [last[0],last[1]]
+                    else:
+                        where.append('rowid>?'); values.append(last)
+                extra = '' if key == 'ts,id' else 'rowid AS __copy_rowid,'
+                sql = f'SELECT {extra}* FROM {quote(table)}'+(' NOT INDEXED' if physical else '')+(' WHERE '+' AND '.join(where) if where else '')+f' ORDER BY {key} LIMIT {page_limit}'
+                with archive_entity_snapshot(self.src, self.state.get('boundary', {}), table, fence_entity):
+                    with closing(self.sql(self.src,'execute',sql,values)) as cursor:
+                        batch, size, fetched = self.read_page(cursor,page_limit)
             if not batch:
                 if checkpoint:
                     self.state['queries'][query_key] = dict(done=True,last=last)
@@ -804,6 +830,8 @@ class Preparation:
                 if target is None:
                     raise RecoveryUnavailable('Selected agent is missing from frozen configuration')
                 self.target_entities=[target[0]]
+                if require_bootstrap and self.rebuild and target[0] in self.entities:
+                    self.check_target_archive(target[0])
             # Normal metadata copying has no corruption time budget; all work still
             # uses cooperative CPU throttling, bounded batches, disk quota and cancel.
             for name,item in tables.items():
@@ -843,8 +871,8 @@ class Preparation:
             for entity in ordered_entities:
                 query_key = 'history:' + entity
                 try:
-                    self.copy('entity_history','entity_id=? AND ts>=? AND ts<=?',(entity,self.start,self.end),query_key=query_key,
-                              history=True,key='ts,id',strategy='entity_time_keyset',fence_entity=entity)
+                    self.copy('entity_history', query_key=query_key, history=True, key='ts,id',
+                              strategy='entity_time_keyset', fence_entity=entity, history_range=(self.start, self.end))
                 except sqlite3.DatabaseError as exc:
                     if not is_sqlite_corruption(exc):
                         raise
@@ -866,13 +894,11 @@ class Preparation:
             # A single older row is a causal seed, never a replay sample.
             # An unreadable old seed is not evidence of any state; wait for
             # the first actual observation in the seven-day window instead.
-            upper=self.state['boundary']['tables']['entity_history']['upper']
             for entity in self.entities:
                 try:
-                    self.copy('entity_history',
-                        'entity_id=? AND id=(SELECT id FROM entity_history WHERE entity_id=? AND ts<? AND rowid<=? ORDER BY ts DESC,id DESC LIMIT 1)',
-                        (entity,entity,self.start,upper),query_key='seed:'+entity,
-                        history=True,key='ts,id',strategy='entity_time_keyset',fence_entity=entity)
+                    self.copy('entity_history', query_key='seed:'+entity, history=True, key='ts,id',
+                              strategy='entity_time_keyset', fence_entity=entity,
+                              history_range=(self.start, self.end), causal_seed=True)
                 except sqlite3.DatabaseError as exc:
                     if not is_sqlite_corruption(exc):
                         raise

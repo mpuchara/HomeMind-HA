@@ -38,3 +38,5 @@ Migawka granicy i porcji źródłowej: 66 testów i 3 podtesty Windows/Python 3.
 Migawki odczytów punktowych i synchronizacja segmentu: 80 testów i 2 podtesty Windows/Python 3.11. Po ujednoliceniu zarządzania migawką dodatkowe 4 przypadki sprawdziły wyścig archiwum/dziennik, mutację prefiksu przed następną porcją i ponowne użycie czasu synchronizacji segmentu.
 
 Projekcja bez zapisu zakresu segmentu: 97 testów i 5 podtestów Windows/Python 3.11. Rzeczywisty worker trenował z luką Recorder i opublikował Shadow bez tabeli recovery_projection. Regresje sprawdzają niezależne granice dwóch połączeń, filtr czasu odbioru historycznych i szybkich obserwacji oraz ukrycie checkpointów bez ich usuwania.
+
+Bezpośredni czytnik zakresu i causal seed: 71 testów i 3 podtesty Windows/Python 3.11 w zestawach WAL, odzyskiwania, selektywnego kopiowania i rzeczywistego workera. Porównanie relacyjne zachowuje identyczne rekordy po dopisaniu wiersza do głównej bazy po granicy. Ukierunkowane regresje sprawdziły też odmowę pustego Rebuild i publikację po luce Recorder.

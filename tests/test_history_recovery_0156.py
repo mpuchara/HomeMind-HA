@@ -122,7 +122,7 @@ class RealRecoveryTests(unittest.TestCase):
         with patch.object(Preparation, 'copy', watch):
             with self.assertRaisesRegex(RecoveryUnavailable, 'no target receipts for switch.unobserved'):
                 prepare_generation(*args, **options, require_bootstrap=True)
-        self.assertEqual(visited, ['history:switch.unobserved'])
+        self.assertEqual(visited, [])
         self.assertFalse(self.destination.exists())
 
     def test_segment_synchronization_can_be_reused_after_projection(self):

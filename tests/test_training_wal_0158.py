@@ -130,6 +130,46 @@ class TrainingWALTests(unittest.TestCase):
         with self.store.conn() as conn, self.assertRaisesRegex(RuntimeError,'prefix changed'):
             validate(conn,boundary)
 
+    def test_shared_source_window_and_seed_match_frozen_copy_after_live_append(self):
+        from archive_reads import open_archive_reader
+        from training_snapshot import shared_history_page
+
+        entity = "switch.target"
+        lo, hi = 4000, 77000
+        # The fixture's selective generation captures [900, 77000]. A point inside
+        # that interval can be checked against the exact materialized generation.
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        self.store.archive_batch([(entity, 76501.5, "late", {}, None, "live")])
+        with closing(open_archive_reader(self.store.path)) as source, closing(
+            open_archive_reader(self.fixture.fixture.destination)
+        ) as generation:
+            expected = generation.execute(
+                "SELECT * FROM entity_history WHERE entity_id=? AND ts BETWEEN ? AND ? ORDER BY ts,id",
+                (entity, lo, hi),
+            ).fetchall()
+            after = None
+            actual = []
+            while True:
+                with shared_history_page(source, boundary, entity, lo, hi, after=after, limit=73) as page:
+                    rows = page.fetchall()
+                if not rows:
+                    break
+                actual.extend(rows)
+                after = (rows[-1]["ts"], rows[-1]["id"])
+                self.assertFalse(source.in_transaction)
+            self.assertEqual([tuple(row) for row in actual], [tuple(row) for row in expected])
+            with shared_history_page(source, boundary, entity, lo, hi, causal_seed=True) as page:
+                seed = page.fetchone()
+            expected_seed = generation.execute(
+                "SELECT * FROM entity_history WHERE entity_id=? AND ts<? ORDER BY ts DESC,id DESC LIMIT 1",
+                (entity, lo),
+            ).fetchone()
+            self.assertEqual(tuple(seed), tuple(expected_seed))
+            with self.assertRaisesRegex(ValueError, "outside the frozen"):
+                with shared_history_page(source, boundary, entity, 0, hi):
+                    self.fail("uncaptured interval exposed")
+
     def test_page_uses_same_read_snapshot_as_entity_fence(self):
         from archive_reads import open_archive_reader
         from training_snapshot import TrainingInputChanged, archive_entity_snapshot, install
