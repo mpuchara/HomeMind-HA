@@ -903,11 +903,13 @@ def install(service):
             payload["fast_light_objective"] = benchmark_for(agent["id"])
         return payload
 
-    threading.Thread(
+    engine.fast_light_writer_event = persistence_event
+    engine.fast_light_writer_thread = threading.Thread(
         target=persistence_writer,
         name="adaptive-ai-fast-light-writer",
         daemon=True,
-    ).start()
+    )
+    engine.fast_light_writer_thread.start()
     service.fast_light_persistence_snapshot = persistence_snapshot
     service.observe_shadow = observe_with_fast_timing
     service.shadow_status = status_with_fast_timing

@@ -123,12 +123,14 @@ def _context_signature(engine, agent, state_map, timestamp):
 
 def _record_feedback(engine, agent, state_map, timestamp, *, source, rejected_action=None,
                      correct_action=None, error_kind="state", scope="similar_context",
-                     decision_id=None, episode_id=None, generation_id=None, feedback_id=None):
+                     decision_id=None, episode_id=None, generation_id=None, feedback_id=None,
+                     prepared_context=None):
     """Record feedback even when context is incomplete, without making it generalizable."""
     journal = getattr(engine, "manual_feedback_journal", None)
     if journal is None:
         return None
-    policy, stamp, sig = _context_signature(engine, agent, state_map, timestamp)
+    policy, stamp, sig = (prepared_context if prepared_context is not None
+                          else _context_signature(engine, agent, state_map, timestamp))
     complete = bool(sig)
     if sig:
         sig = dict(sig)
@@ -170,7 +172,8 @@ def _feedback_context_complete(feedback_row):
 
 
 def _queue_candidate_label(engine, agent, state_map, timestamp, *, desired, rejected,
-                           source, feedback_row, error_kind="state", scope="similar_context"):
+                           source, feedback_row, error_kind="state", scope="similar_context",
+                           prepared_context=None):
     journal = getattr(engine, "manual_feedback_journal", None)
     if feedback_row is None:
         return None
@@ -201,10 +204,17 @@ def _queue_candidate_label(engine, agent, state_map, timestamp, *, desired, reje
                 learning_effect={"rebuild_required": True, "candidate_queued": False},
             )
         return None
+    context_args = {}
+    if prepared_context is not None:
+        policy, _, signature = prepared_context
+        context_args.update(
+            policy=policy, signature=feedback_row.get("context_signature") or signature,
+        )
     result = service.add_feedback_label(
         agent, desired, timestamp, previous_desired=rejected, source=source,
         error_kind=error_kind, scope=scope, states=state_map,
         temporal=engine.temporal_history, feedback_id=feedback_row["feedback_id"],
+        **context_args,
     )
     if result.get("conflict"):
         return result

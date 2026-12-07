@@ -750,11 +750,12 @@ def shutdown_runtime():
         # event/training callback from refilling a deferred queue after we have drained it.
         if EVENT_STREAM is not None:
             EVENT_STREAM.stop_event.set()
-            # HAEventStream can be blocked in ws.recv(timeout=5). Wait through that
-            # bounded receive window so no last state_changed event can refill deferred
-            # provenance after the durability barrier starts.
+            # Receive can wait for five seconds. The stream then drains state and
+            # manual feedback in order, before their downstream writers stop.
             if EVENT_STREAM.is_alive():
-                EVENT_STREAM.join(timeout=6.0)
+                EVENT_STREAM.join(timeout=27.0)
+                if EVENT_STREAM.is_alive():
+                    print("[shutdown] HA state or manual feedback drain timed out", flush=True)
         if HISTORY is not None:
             HISTORY.stop_event.set()
         if ENGINE is not None:
@@ -792,6 +793,7 @@ def shutdown_runtime():
             for event_name in (
                 "provenance_writer_event",
                 "feature_journal_writer_event",
+                "fast_light_writer_event",
             ):
                 event = getattr(ENGINE, event_name, None)
                 if event is not None:
@@ -800,6 +802,7 @@ def shutdown_runtime():
             for thread_name in (
                 "provenance_writer_thread",
                 "feature_journal_writer_thread",
+                "fast_light_writer_thread",
             ):
                 thread = getattr(ENGINE, thread_name, None)
                 if thread is not None and thread.is_alive():

@@ -1,8 +1,9 @@
 """Exercise the shipped HA receive loop with a blocked state consumer."""
 
 import threading
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import pytest
 import support  # noqa: F401
 import engine as engine_module
 from engine import HAEventStream
@@ -164,12 +165,15 @@ def test_consumer_session_failure_is_visible_and_blocks_control():
     assert "database unavailable" in engine.ws_error
     with patch("executor.HA.service") as service:
         try:
-            executor._dispatch_service("light", "turn_on", {"entity_id": "light.test"})
+            executor._service("light", "turn_on", {"entity_id": "light.test"})
         except RuntimeError as exc:
             assert "until HA state reconciliation" in str(exc)
         else:
             raise AssertionError("Control dispatched during a transport failure")
         service.assert_not_called()
+        executor._service("automation", "turn_on", {"entity_id": "automation.restore"},
+                          restoring_ownership=True)
+        service.assert_called_once_with("automation", "turn_on", {"entity_id": "automation.restore"})
 
 def test_consumer_reopens_session_after_transient_failure():
     from contextlib import contextmanager
@@ -202,3 +206,149 @@ def test_consumer_reopens_session_after_transient_failure():
         assert engine.state_resync_urgent
     finally:
         stream.transport.close()
+
+@pytest.mark.parametrize("with_model, state_gap", [(False, False), (True, False), (True, True)])
+def test_blocked_manual_feedback_write_does_not_delay_next_state(tmp_path, with_model, state_gap):
+    from types import SimpleNamespace
+    from engine import Engine
+    import json
+    from context import context_scalar
+    from manual_context_learning import _ensure_table
+    from manual_feedback_lifecycle import install_runtime
+    from manual_feedback_rl import JournaledRLTeaching
+    from manual_feedback_unified import UnifiedManualFeedbackJournal
+    from provenance_runtime import install as install_provenance
+    from storage import Store
+
+    store = Store(tmp_path / "test.db")
+    sensor = "sensor.room_temperature"
+    agent = store.create_agent(support.agent(
+        mode="paused", training_state="waiting", input_entities=[sensor],
+    ))
+    target = agent["target_entity"]
+    change = support.state(target, "on") | {"context": {"user_id": "operator", "id": "manual"}}
+    sensor_after = support.state(sensor, "22", unit_of_measurement="°C", device_class="temperature")
+    sensor_before = dict(sensor_after, state="20")
+    entered = threading.Event()
+    release = threading.Event()
+    received = threading.Event()
+
+    def frame(state):
+        return {"id": 2, "type": "event", "event": {"data": {
+            "entity_id": state["entity_id"], "new_state": state,
+        }}}
+
+    class ManualSocket(FakeWebSocket):
+        def recv(self, timeout=None):
+            if timeout is not None and len(self.loop_messages) == 1:
+                assert entered.wait(5)
+            if timeout is not None and not self.loop_messages:
+                received.set()
+                stream.stop_event.wait(0.1)
+            return super().recv(timeout)
+
+    socket = ManualSocket()
+    socket.loop_messages = [frame(change), frame(sensor_after)]
+
+    with patch.object(engine_module, "STORE", store), \
+         patch.object(engine_module, "ws_connect", return_value=socket):
+        engine = Engine()
+        engine.state_map = {target: support.state(target), sensor: sensor_before}
+        engine.manual_feedback_journal = UnifiedManualFeedbackJournal(store)
+        engine.rl_teaching = JournaledRLTeaching(store, engine)
+        def enqueue(*_args):
+            entered.set()
+            assert release.wait(5)
+            return {"generation_id": "candidate"}
+
+        engine.agent_candidates = SimpleNamespace(enqueue=Mock(side_effect=enqueue))
+        if with_model:
+            engine.context.configure(engine.state_map)
+            store.save_model(agent["id"], engine.policy(agent).serialize())
+        core = SimpleNamespace(ENGINE=engine, STORE=store, runtime_available=lambda: True)
+        _ensure_table(store)
+        install_runtime(core)
+        install_provenance(core)
+        record = engine.manual_feedback_journal.record
+
+        expect_candidate = with_model and not state_gap
+
+        def slow_record(**kwargs):
+            if not expect_candidate:
+                entered.set()
+                assert release.wait(5)
+            return record(**kwargs)
+
+        stream = HAEventStream(engine)
+        if state_gap:
+            engine.state_resync_urgent = True
+        with patch.object(engine.manual_feedback_journal, "record", side_effect=slow_record):
+            stream.start()
+            try:
+                assert received.wait(5)
+                sequence, _ = stream.transport.checkpoint()
+                assert stream.transport.wait_through(sequence, 5)
+                assert engine.state_map[sensor] == sensor_after
+                assert engine.runtime[agent["id"]]["manual_override_until"] > engine_module.now_ts()
+                if expect_candidate:
+                    assert len(engine.rl_teaching.labels(agent["id"])) == 1
+                else:
+                    assert engine.manual_feedback_journal.latest(agent["id"]) is None
+            finally:
+                release.set()
+                stream.stop_event.set()
+                stream.join(timeout=5)
+                engine.stop_event.set()
+                engine.provenance_writer_event.set()
+                engine.provenance_writer_thread.join(timeout=5)
+        assert not stream.is_alive()
+        assert not engine.provenance_writer_thread.is_alive()
+
+    transport = stream.manual_feedback_transport.snapshot()
+    assert transport["lost"] == 0, transport["last_gap"]
+    row = engine.manual_feedback_journal.latest(agent["id"])
+    assert row["correct_action"] == 1
+    if expect_candidate:
+        engine.agent_candidates.enqueue.assert_called_once_with(agent["id"], "manual_feedback")
+        assert len(engine.rl_teaching.labels(agent["id"])) == 1
+    else:
+        engine.agent_candidates.enqueue.assert_not_called()
+    with store.conn() as connection:
+        snapshot = connection.execute(
+            "SELECT snapshot_json FROM manual_context_feedback WHERE agent_id = ?", (agent["id"],)
+        ).fetchone()
+        if state_gap:
+            assert snapshot is None
+            assert row["context_signature"]["meta:context_complete"] == 0.0
+        else:
+            assert snapshot is not None
+            stored_value = json.loads(snapshot["snapshot_json"])[sensor]["v"]
+            assert stored_value == round(context_scalar(sensor, sensor_before, agent), 8)
+            assert stored_value != round(context_scalar(sensor, sensor_after, agent), 8)
+
+def test_gap_persists_receipt_bounds_to_diagnostic_events(tmp_path):
+    from storage import Store
+
+    store = Store(tmp_path / "test.db")
+    engine = FakeEngine()
+    stream = HAEventStream(engine)
+    transport = stream.transport
+    transport.records = 1
+    assert transport.offer("connection", (True, 1.0), 1, received_at=1.0)
+    assert not transport.offer("state", None, 1, received_at=10.0)
+    assert not transport.offer("state", None, 1, received_at=12.0)
+
+    with patch.object(engine_module, "STORE", store):
+        transport.worker.start()
+        try:
+            assert transport.wait_through(1, timeout=5)
+        finally:
+            transport.close()
+
+    assert engine.state_resync_urgent
+    store.flush_events()
+    reopened = Store(store.path)
+    gap = next(event["data"] for event in reopened.list_events()
+               if event["kind"] == "ha_event_transport_gap")
+    assert gap == {"reason": "state_event_queue_overflow", "first_received": 10.0,
+                   "last_received": 12.0, "count": 2, "lost_total": 2, "lane": "state"}

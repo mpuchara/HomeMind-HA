@@ -9,3 +9,9 @@ Przepełnienie sygnalizuje lukę i wymusza ponowne połączenie oraz REST resync
 Konsument nadal wykonuje złożony łańcuch obsługi. Luka transportu nie jest jeszcze trwałym dowodem o zasięgu używanym przez wszystkie ścieżki treningu i kwalifikacji. [Bramy](GATES.md) · [Ścieżki zapisu](WRITE_PATHS.md) · [Punkt wznowienia](REMAINING_WORK.md)
 
 Podstawowe podsumowanie silnika czyta liczbę agentów i confidence z opublikowanego indeksu RAM. Indeks jest inicjalizowany przez silnik i odświeżany także bez migawki HA. Licznik przed pierwszym odświeżeniem pokazuje 0.
+
+Trwały zapis ręcznej obserwacji dla agenta przed kwalifikacją oraz zlecenie powiązanej etykiety Candidate odbywają się w osobnym konsumencie FIFO (128 rekordów, 4 MiB). Stan, rewizja, identyfikator provenance, czas odbioru i przygotowany kontekst są ustalone przed przekazaniem pozycji. Runtime publikuje blokadę ręczną w RAM przed zakończeniem zapisu. ACK powiązany z rozpoznanym poleceniem trafia do kolejki provenance przed opcjonalnymi konsumentami. Ścieżka główna nadal wykonuje odczyt konfiguracji i modelu przy przygotowaniu ręcznej obserwacji.
+
+Diagnostyka `ha_event_transport_gap` przechowuje pierwszy i ostatni znany czas odbioru pominiętych pozycji, liczbę pozycji i kanał. Wznowienie odbioru nie odtwarza ramek, których HA nie wysłał podczas rozłączenia. Okna utraty dowodów nadal wymagają podłączenia do kwalifikacji i publikacji.
+
+Gdy uzgodnienie po luce jeszcze trwa, manual feedback zapisuje potwierdzoną zmianę użytkownika bez kontekstowej etykiety Candidate. Regresja aktywnego WebSocket sprawdza również tę ścieżkę.

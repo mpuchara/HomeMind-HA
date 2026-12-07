@@ -18,6 +18,7 @@ from rewards import RewardEngine
 from control_handoff import ControlHandoff
 from qualification import assess_control_qualification
 from device_agents import DeviceAgentService
+from state_event_pipeline import state_evidence_available
 
 
 class Executor:
@@ -37,7 +38,7 @@ class Executor:
             ),
             AUTOMATION_KNOWLEDGE,
             lambda eid: self._service('automation', 'turn_off', {'entity_id': eid, 'stop_actions': True}),
-            lambda eid: self._service('automation', 'turn_on', {'entity_id': eid}),
+            lambda eid: self._service('automation', 'turn_on', {'entity_id': eid}, restoring_ownership=True),
         )
 
     def target_lock(self, entity):
@@ -48,17 +49,10 @@ class Executor:
         with self.locks_guard:
             return self.locks.setdefault(key, threading.RLock())
 
-    def _service(self, domain, action, data):
-        return HA.service(domain, action, data)
-
-    def _dispatch_service(self, domain, action, data):
-        transport = getattr(self.engine, "state_event_transport", None)
-        if transport is not None and (
-            self.engine.state_resync_urgent
-            or transport.checkpoint()[1] != getattr(self.engine, "state_event_reconciled_gaps", 0)
-        ):
+    def _service(self, domain, action, data, *, restoring_ownership=False):
+        if not restoring_ownership and not state_evidence_available(self.engine):
             raise RuntimeError("Control is paused until HA state reconciliation")
-        return self._service(domain, action, data)
+        return HA.service(domain, action, data)
 
     def take_control(self, agent, refresh=False):
         """Explicit Control transition or incumbent ownership enforcement.
@@ -361,7 +355,7 @@ class Executor:
             request_started = service_started(engine, rt, started)
             request_ok = False
             try:
-                response = self._dispatch_service(domain, service, data)
+                response = self._service(domain, service, data)
                 request_ok = True
             finally:
                 service_returned(rt, request_started, request_ok)
@@ -443,7 +437,7 @@ class Executor:
                 self.engine.record_command(agent, value)
                 if is_quarantined(STORE):
                     raise StorageQuarantined('Control is paused because persistence is unavailable')
-                response = self._dispatch_service(plan['domain'], plan['service'], plan['data'])
+                response = self._service(plan['domain'], plan['service'], plan['data'])
                 self.engine.record_command(agent, value, response)
             except Exception:
                 self.device_agents.finish_dispatch(reservation, success=False)

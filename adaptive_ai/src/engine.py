@@ -48,6 +48,27 @@ class HAEventStream(threading.Thread):
             self._consume, self._report_gap, lambda: STORE.connection_session(),
         )
         self.engine.state_event_transport = self.transport
+        persist = getattr(engine, "persist_manual_state_feedback", None)
+        self.manual_feedback_transport = None
+        if persist is not None:
+            self.manual_feedback_transport = StateEventTransport(
+                lambda _kind, payload: persist(**json.loads(payload)),
+                self._report_manual_feedback_gap,
+                lambda: STORE.connection_session(),
+                records=128, bytes_limit=4 * 1024 * 1024,
+                worker_name="adaptive-ai-manual-feedback",
+            )
+            engine.manual_feedback_transport = self.manual_feedback_transport
+
+    def _submit_manual_feedback(self, job):
+        payload = json.dumps(job, ensure_ascii=False, separators=(",", ":"))
+        if not self.manual_feedback_transport.offer(
+            "feedback", payload, sys.getsizeof(payload), received_at=job["receipt"]["received_time"],
+        ):
+            self._request_resync("manual_feedback_queue_overflow")
+
+    def _report_manual_feedback_gap(self, interval):
+        self._report_gap(interval, lane="manual_feedback")
 
     def _consume(self, kind, payload):
         collector = getattr(self.engine, "universal_training_collector", None)
@@ -76,6 +97,8 @@ class HAEventStream(threading.Thread):
         data['_hm_ws_received_ts'] = receipt
         data['_hm_ws_received_perf'] = receipt_perf
         data['_hm_state_event_timing'] = timing
+        if self.manual_feedback_transport is not None:
+            data['_hm_submit_manual_feedback'] = self._submit_manual_feedback
         self.engine.on_state_changed(data)
         if collector is not None:
             eid = data.get("entity_id")
@@ -87,12 +110,16 @@ class HAEventStream(threading.Thread):
                     collector.notify("connection", True, at=receipt)
                 collector.notify("barrier", receipt)
 
-    def _report_gap(self, reason):
+    def _report_gap(self, interval, *, lane="state"):
+        reason = interval["reason"]
         collector = getattr(self.engine, "universal_training_collector", None)
         if collector is not None:
             collector.notify("gap", reason)
-            collector.notify("connection", False)
+            if lane == "state":
+                collector.notify("connection", False)
         self._request_resync(reason)
+        STORE.event(None, "warning", "ha_event_transport_gap", "An HA event transport lost records",
+                    {**interval, "lane": lane})
 
     def _request_resync(self, reason):
         with self.engine.lock:
@@ -105,19 +132,23 @@ class HAEventStream(threading.Thread):
             stats["urgent_requested"] = int(stats.get("urgent_requested") or 0) + 1
         self.engine.wake_event.set()
 
-    def _offer(self, kind, payload, size=1):
-        if not self.transport.offer(kind, payload, size):
+    def _offer(self, kind, payload, size=1, *, received_at=None):
+        if not self.transport.offer(kind, payload, size, received_at=received_at):
             raise RuntimeError("state_event_queue_overflow")
 
     def run(self):
         if ws_connect is None:
             self.engine.ws_error = "websockets package unavailable; REST fallback active"
             return
+        if self.manual_feedback_transport is not None:
+            self.manual_feedback_transport.worker.start()
         self.transport.worker.start()
         try:
             self._receive()
         finally:
             self.transport.close()
+            if self.manual_feedback_transport is not None:
+                self.manual_feedback_transport.close()
             with self.engine.lock:
                 self.engine.ws_connected = False
                 self.engine.ws_subscription_confirmed = False
@@ -262,6 +293,7 @@ class HAEventStream(threading.Thread):
                                 self._offer(
                                     "registry", (raw, name, callback, websocket_received_ts,
                                                  name not in registry_dirty), sys.getsizeof(raw),
+                                    received_at=websocket_received_ts,
                                 )
                             flush_registry_due()
                             continue
@@ -300,7 +332,7 @@ class HAEventStream(threading.Thread):
                             self.engine.ws_error = None
                         self._offer(
                             "state", (raw, websocket_received_ts, websocket_received_perf, timing),
-                            sys.getsizeof(raw),
+                            sys.getsizeof(raw), received_at=websocket_received_ts,
                         )
                         flush_registry_due()
             except Exception as exc:
@@ -574,6 +606,8 @@ class Engine(threading.Thread):
                 "last_event": last_ws_event,
                 "transport": self.state_event_transport.snapshot()
                 if getattr(self, "state_event_transport", None) is not None else None,
+                "manual_feedback_transport": self.manual_feedback_transport.snapshot()
+                if getattr(self, "manual_feedback_transport", None) is not None else None,
             },
             "state_resync": {
                 **state_resync_stats,
@@ -772,6 +806,8 @@ class Engine(threading.Thread):
                 entity_id, new_state, event_ts=event_ts,
                 received_ts=source_received_ts, accepted_ts=received_ts,
             )
+            data['_hm_state_revision'] = self.entity_revisions[entity_id]
+            data['_hm_state_accepted_ts'] = received_ts
         observer = getattr(self, "universal_observer", None)
         if observer is not None:
             try:
@@ -2037,7 +2073,10 @@ class Engine(threading.Thread):
                        for r in self.command_echoes.get(agent["target_entity"], [])[-1:])
 
     def set_manual_hold(self, agent, rt, timestamp):
-        rt["manual_override_until"] = timestamp + timing_for(agent).manual_hold
+        with self.lock:
+            rt["manual_override_until"] = max(
+                rt.get("manual_override_until", 0), timestamp + timing_for(agent).manual_hold,
+            )
         STORE.meta_set("manual_hold:" + agent["id"], str(rt["manual_override_until"]))
         STORE.meta_set("manual_hold_source:" + agent["id"], "explicit_user_v8")
 

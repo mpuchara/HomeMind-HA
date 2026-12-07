@@ -9,10 +9,11 @@ Stage 06 records the immediate user fact and broad context, then queues Candidat
 when a compatible model exists.  It never updates Live policy weights in place.
 """
 import math
+from types import SimpleNamespace
 import time
 
 from manual_feedback_unified import observe_linked_context
-from state_event_pipeline import install_state_event_wrapper
+from state_event_pipeline import install_state_event_wrapper, state_evidence_available
 from telemetry import RUNTIME_DEBUG, TELEMETRY
 
 
@@ -63,10 +64,88 @@ def install_runtime(core):
         return
     import manual_feedback as feedback
     from context import target_value
+    from control import timing_for
+    from manual_context_learning import _candidate_snapshot
+    from teaching import fingerprint as agent_fingerprint
 
     engine = core.ENGINE
     if getattr(engine, "_manual_lifecycle_events_installed", False):
         return
+
+    def persist(agent, state_map, timestamp, before, after, origin, user_id, predicted,
+                has_model, context, broad_context, receipt, model_revision=None):
+        prepared_context = None
+        if context is not None:
+            policy_version, schema_version, fingerprint, signature = context
+            policy = SimpleNamespace(VERSION=policy_version, schema=SimpleNamespace(VERSION=schema_version))
+            prepared_context = (policy, fingerprint, signature)
+        feedback_row = None
+        if has_model:
+            try:
+                feedback_row = feedback._record_feedback(
+                    engine, agent, state_map, timestamp,
+                    source=origin, rejected_action=predicted,
+                    correct_action=after, error_kind="state", scope="similar_context",
+                    prepared_context=prepared_context,
+                )
+            except ValueError:
+                feedback_row = None
+        if feedback_row is None:
+            feedback_row = _record_without_policy(
+                engine, agent, timestamp, before, after, origin
+            )
+
+        journal = getattr(engine, "manual_feedback_journal", None)
+        if feedback_row is not None and journal is not None:
+            feedback_row = journal.set_status(
+                feedback_row["feedback_id"], "applied",
+                immediate_effect={"physical_change": True, "runtime_override": False,
+                                  "manual_hold": True, "observed_external_user_action": True},
+                learning_effect={"live_model_updated": False},
+            )
+
+        context_learning = observe_linked_context(
+            core, agent, state_map, after, rejected=predicted,
+            source=origin, user_id=user_id,
+            feedback_id=(feedback_row or {}).get("feedback_id"),
+            prepared_snapshot=broad_context, observed_at=timestamp,
+        )
+        learning = None
+        may_learn = has_model and feedback_row is not None
+        if may_learn and receipt:
+            current = core.STORE.get_agent_config(agent["id"])
+            current_model = core.STORE.get_model(agent["id"])
+            may_learn = (
+                current is not None and current["enabled"] and _trainable_now(current)
+                and agent_fingerprint(current) == agent_fingerprint(agent)
+                and current_model is not None and current_model.get("model_revision") == model_revision
+            )
+        if may_learn:
+            learning = feedback._queue_candidate_label(
+                engine, agent, state_map, timestamp, desired=after, rejected=predicted,
+                source=origin, feedback_row=feedback_row,
+                error_kind="state", scope="similar_context", prepared_context=prepared_context,
+            )
+            if learning and learning.get("feedback"):
+                feedback_row = learning["feedback"]
+
+        rt = engine.runtime.setdefault(agent["id"], {})
+        engine.set_manual_hold(agent, rt, timestamp)
+        rt["last_change_origin"] = "manual_user"
+        rt["last_manual_correction_source"] = origin
+        core.STORE.event(
+            agent["id"], "info", "manual_lifecycle_demo",
+            f"Manual preference {before} → {after} recorded ({origin})",
+            {
+                "before": before, "after": after, "user_id": user_id, "origin": origin,
+                "feedback_id": (feedback_row or {}).get("feedback_id"),
+                "context_learning": context_learning,
+                "candidate_learning": bool(learning),
+                "live_model_updated": False,
+                "training_state": agent.get("training_state"),
+                **receipt,
+            },
+        )
 
     def on_state_changed(next_handler, data):
         entity_id = data.get("entity_id") if isinstance(data, dict) else None
@@ -118,61 +197,44 @@ def install_runtime(core):
                 state_map = dict(engine.state_map)
             rt = engine.runtime.setdefault(agent["id"], {})
             predicted = rt.get("last_prediction")
-            timestamp = time.time()
-            feedback_row = None
-            if core.STORE.get_model(agent["id"]) is not None:
+            timestamp = data.get("_hm_state_accepted_ts") or time.time()
+            submit = data.get("_hm_submit_manual_feedback")
+            evidence_available = submit is None or state_evidence_available(engine)
+            model = core.STORE.get_model(agent["id"]) if evidence_available else None
+            has_model = model is not None
+            if submit is None:
+                persist(agent, state_map, timestamp, before, after, origin, user_id, predicted,
+                        has_model, None, None, {})
+                continue
+            with engine.lock:
+                registry = dict(engine.entity_registry)
+            receipt = {
+                "state_revision": data.get("_hm_state_revision"),
+                "event_id": data.get("_hm_provenance_event_id"),
+                "received_time": data["_hm_ws_received_ts"],
+                "context_evidence_available": evidence_available,
+            }
+            broad_context = (_candidate_snapshot(agent, state_map, registry, now=timestamp)
+                             if evidence_available else {})
+            context = None
+            if has_model:
                 try:
-                    feedback_row = feedback._record_feedback(
-                        engine, agent, state_map, timestamp,
-                        source=origin, rejected_action=predicted,
-                        correct_action=after, error_kind="state", scope="similar_context",
-                    )
+                    policy, fingerprint, signature = feedback._context_signature(engine, agent, state_map, timestamp)
                 except ValueError:
-                    feedback_row = None
-            if feedback_row is None:
-                feedback_row = _record_without_policy(
-                    engine, agent, timestamp, before, after, origin
+                    has_model = False
+                else:
+                    context = (policy.VERSION, policy.schema.VERSION, fingerprint, signature)
+            with engine.lock:
+                rt["manual_override_until"] = max(
+                    rt.get("manual_override_until", 0), timestamp + timing_for(agent).manual_hold,
                 )
-
-            journal = getattr(engine, "manual_feedback_journal", None)
-            if feedback_row is not None and journal is not None:
-                feedback_row = journal.set_status(
-                    feedback_row["feedback_id"], "applied",
-                    immediate_effect={"physical_change": True, "runtime_override": False,
-                                      "manual_hold": True, "observed_external_user_action": True},
-                    learning_effect={"live_model_updated": False},
-                )
-
-            context_learning = observe_linked_context(
-                core, agent, state_map, after, rejected=predicted,
-                source=origin, user_id=user_id,
-                feedback_id=(feedback_row or {}).get("feedback_id"),
-            )
-            learning = None
-            if core.STORE.get_model(agent["id"]) is not None and feedback_row is not None:
-                learning = feedback._queue_candidate_label(
-                    engine, agent, state_map, timestamp, desired=after, rejected=predicted,
-                    source=origin, feedback_row=feedback_row,
-                    error_kind="state", scope="similar_context",
-                )
-                if learning and learning.get("feedback"):
-                    feedback_row = learning["feedback"]
-
-            engine.set_manual_hold(agent, rt, timestamp)
-            rt["last_change_origin"] = "manual_user"
-            rt["last_manual_correction_source"] = origin
-            core.STORE.event(
-                agent["id"], "info", "manual_lifecycle_demo",
-                f"Manual preference {before} → {after} recorded ({origin})",
-                {
-                    "before": before, "after": after, "user_id": user_id, "origin": origin,
-                    "feedback_id": (feedback_row or {}).get("feedback_id"),
-                    "context_learning": context_learning,
-                    "candidate_learning": bool(learning),
-                    "live_model_updated": False,
-                    "training_state": agent.get("training_state"),
-                },
-            )
+            submit({
+                "agent": agent, "state_map": {entity_id: new_state}, "timestamp": timestamp,
+                "before": before, "after": after, "origin": origin, "user_id": user_id,
+                "predicted": predicted, "has_model": has_model, "context": context,
+                "model_revision": model.get("model_revision") if has_model else None,
+                "broad_context": broad_context, "receipt": receipt,
+            })
         return result
 
     def build_state_changed(next_handler):
@@ -181,6 +243,7 @@ def install_runtime(core):
     install_state_event_wrapper(
         engine, "manual_feedback_lifecycle", build_state_changed
     )
+    engine.persist_manual_state_feedback = persist
     engine._manual_lifecycle_events_installed = True
     core.STORE.event(
         None, "info", "manual_lifecycle_ready",

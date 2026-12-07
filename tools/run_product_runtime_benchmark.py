@@ -134,8 +134,32 @@ def _close_shipped_runtime(engine):
                 manager.join(timeout=2.0)
         except Exception:
             pass
+    engine.stop_event.set()
     engine.control_workers.shutdown(wait=True)
     engine.poll_worker.shutdown(wait=True)
+    engine.registry_worker.shutdown(wait=True)
+    engine.housekeeping_worker.shutdown(wait=True)
+    candidate_writer = getattr(manager, "candidate_shadow_persistence_writer", None)
+    if candidate_writer is not None:
+        candidate_writer.close()
+    workers = [
+        (getattr(engine, name + "_event", None), getattr(engine, name + "_thread", None))
+        for name in ("provenance_writer", "feature_journal_writer", "fast_light_writer")
+    ]
+    tournament = getattr(engine, "context_tournament", None)
+    if tournament is not None:
+        deferred = getattr(tournament, "_deferred_observations", None)
+        if deferred is not None:
+            deferred.close(timeout=5.0)
+        workers.append((tournament._shadow_flush_event, tournament._shadow_writer_thread))
+    for event, _ in workers:
+        if event is not None:
+            event.set()
+    for _, thread in workers:
+        if thread is not None:
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                raise RuntimeError(f"Benchmark worker did not stop: {thread.name}")
 
 
 def _worker_run_seed(seed, replicas=1):

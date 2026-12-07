@@ -230,7 +230,7 @@ def install(core):
         # explicit_user_v8 evidence are preserved exactly like every other target.
         result = original_manual_hold(agent, rt, timestamp)
         if is_fast_target(agent):
-            rt["manual_feedback_ts"] = float(timestamp)
+            rt["manual_feedback_ts"] = max(rt.get("manual_feedback_ts", 0), float(timestamp))
         return result
 
     def default_action_interval(entity_id, target_property):

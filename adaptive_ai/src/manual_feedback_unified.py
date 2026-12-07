@@ -124,7 +124,8 @@ class UnifiedManualFeedbackJournal(ManualFeedbackJournal):
 
 
 def observe_linked_context(core, agent, state_map, desired, rejected=None, *,
-                           source="manual", user_id=None, feedback_id=None):
+                           source="manual", user_id=None, feedback_id=None,
+                           prepared_snapshot=None, observed_at=None):
     """Persist broad context and bind the exact inserted row to one feedback fact.
 
     ``manual_context_learning.observe`` predates the journal and returns aggregate
@@ -145,6 +146,7 @@ def observe_linked_context(core, agent, state_map, desired, rejected=None, *,
         result = context_learning.observe(
             core, agent, state_map, desired, rejected=rejected,
             source=source, user_id=user_id, refresh_policy=False,
+            prepared_snapshot=prepared_snapshot, observed_at=observed_at,
         )
         observation_id = None
         if result.get("recorded"):

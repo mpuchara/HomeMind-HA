@@ -1,4 +1,5 @@
 """Regression coverage for decoupled Correct collection and Candidate creation."""
+from contextlib import contextmanager, closing
 import sqlite3
 import tempfile
 import threading
@@ -7,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import support  # noqa: F401
 from agent_workflow_actions import _correct_label_counts, ensure_workflow_tables
 
 
@@ -19,10 +21,11 @@ class Store:
         self.path = path
         self.lock = threading.RLock()
 
+    @contextmanager
     def conn(self):
-        connection = sqlite3.connect(self.path)
-        connection.row_factory = sqlite3.Row
-        return connection
+        with closing(sqlite3.connect(self.path)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            yield connection
 
 
 class CorrectDeferredCandidateTests(unittest.TestCase):

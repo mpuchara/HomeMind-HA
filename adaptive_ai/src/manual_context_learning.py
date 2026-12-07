@@ -417,7 +417,8 @@ def refresh_schema(core, agent, state_map):
     return _refresh_policy(core, agent, state_map, scores)
 
 
-def observe(core, agent, state_map, desired, rejected=None, source="manual", user_id=None, refresh_policy=False):
+def observe(core, agent, state_map, desired, rejected=None, source="manual", user_id=None,
+            refresh_policy=False, *, prepared_snapshot=None, observed_at=None):
     """Persist broad correction context without changing the live feature schema.
 
     ``refresh_policy`` is retained as a compatibility argument for older callers, but is
@@ -428,10 +429,13 @@ def observe(core, agent, state_map, desired, rejected=None, source="manual", use
     """
     if core is None or core.STORE is None or core.ENGINE is None:
         return {"recorded": False, "reason": "runtime unavailable"}
-    snapshot = _candidate_snapshot(agent, state_map, dict(core.ENGINE.entity_registry))
+    snapshot = prepared_snapshot
+    if snapshot is None:
+        snapshot = _candidate_snapshot(agent, state_map, dict(core.ENGINE.entity_registry))
     if not snapshot:
         return {"recorded": False, "reason": "no eligible context"}
-    _insert_snapshot(core.STORE, agent["id"], desired, rejected, source, user_id, snapshot)
+    _insert_snapshot(core.STORE, agent["id"], desired, rejected, source, user_id, snapshot,
+                     created_ts=observed_at)
     scores = manual_scores(core.STORE, agent["id"])
     return {
         "recorded": True,

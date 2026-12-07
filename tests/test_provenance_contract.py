@@ -192,6 +192,11 @@ class ProvenanceRuntimeIntegrationTests(unittest.TestCase):
         install_provenance(self.core)
 
     def tearDown(self):
+        engine = self.fixture.e
+        engine.stop_event.set()
+        engine.provenance_writer_event.set()
+        engine.provenance_writer_thread.join(timeout=5)
+        self.assertFalse(engine.provenance_writer_thread.is_alive())
         self.fixture.tearDown()
 
     @staticmethod

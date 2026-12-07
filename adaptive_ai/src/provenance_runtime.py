@@ -491,16 +491,14 @@ def install(core):
         previous_event = getattr(_TLS, "event_id", None)
         previous_origin = getattr(_TLS, "event_origin", None)
         _TLS.event_id, _TLS.event_origin = event_id, origin
+        data["_hm_provenance_event_id"] = event_id
         try:
-            result = next_handler(data)
+            # Command attribution is known from the receipt, before optional consumers.
             if command and command.get("decision_id"):
-                # ACK provenance is audit metadata. Queue it for the existing provenance
-                # writer so the websocket receive thread never waits behind Store.lock.
-                # Runtime acknowledgement/reward state is still updated synchronously by
-                # the established Engine path; physical dispatch safety is unchanged.
                 queue_deferred_ack(
                     command["decision_id"], event_id=event_id, ack_time=event_time
                 )
+            result = next_handler(data)
             journal.mark_event_processed(event_id, processed_time=now_ts())
             return result
         finally:
@@ -565,9 +563,9 @@ def install(core):
 
     original_service = engine.executor._service
 
-    def service(domain, action, data):
+    def service(domain, action, data, **kwargs):
         try:
-            return original_service(domain, action, data)
+            return original_service(domain, action, data, **kwargs)
         except Exception:
             journal.fail_command(getattr(_TLS, "command_id", None))
             _TLS.command_id = None
