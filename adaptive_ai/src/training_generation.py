@@ -598,11 +598,14 @@ class Preparation:
             guard=worker_storage_budget()
             if guard.check(refresh=True)!='normal':
                 raise guard.pressure()
-            with closing(sqlite3.connect(self.source,timeout=2.)) as fence:
+            with closing(sqlite3.connect(self.source,timeout=2.)) as fence, \
+                    closing(sqlite3.connect(self.source.as_uri()+'?mode=ro',uri=True,timeout=.2)) as metadata:
                 fence.execute('PRAGMA synchronous=NORMAL')
                 page_size=fence.execute('PRAGMA page_size').fetchone()[0]
                 fence.execute(f'PRAGMA max_page_count={max(1,guard.db_limit//page_size)}')
                 fence.row_factory=sqlite3.Row
+                metadata.row_factory=sqlite3.Row
+                wal_mode=fence.execute('PRAGMA journal_mode').fetchone()[0]=='wal'
                 # Acquire the writer slot before any reads/ledger writes, avoiding
                 # a deferred read->write upgrade (SQLITE_BUSY_SNAPSHOT).
                 # Install and capture must use one transaction, not two acquisitions.
@@ -622,12 +625,24 @@ class Preparation:
                         start_ts=self.start, owner=self.agent_id)
                     self.state['source_schema']=[dict(row) for row in fence.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB '__training_*'").fetchall()]
                     self.agent_ids=[row[0] for row in fence.execute('SELECT id FROM agents WHERE target_entity=(SELECT target_entity FROM agents WHERE id=?)',(self.agent_id,))] if self.agent_id else []
-                    self.initial_metadata=self.read_initial_metadata(fence)
+                    if wal_mode:
+                        # Establish the committed reader snapshot while the writer
+                        # slot still excludes concurrent mutations. Only internal
+                        # fence metadata differs between the two views.
+                        metadata.execute('BEGIN')
+                        with closing(metadata.execute('SELECT 1 FROM sqlite_master LIMIT 1')) as cursor:
+                            cursor.fetchone()
+                    else:
+                        self.initial_metadata=self.read_initial_metadata(fence)
                     fence.commit()
                     self.snapshot_max_seconds=max(self.snapshot_max_seconds,time.perf_counter()-snapshot_started)
                 except Exception:
                     fence.rollback()
                     raise
+                if wal_mode:
+                    self.failure_stage='initial_metadata_snapshot'
+                    # Close the pinned reader before opening or copying scratch.
+                    self.initial_metadata=self.read_initial_metadata(metadata)
         self.failure_stage='open_generation'
         self.source_signature=signature(self.source)
         with closing(sqlite3.connect(self.source.as_uri()+'?mode=ro',uri=True,timeout=5)) as self.src, \

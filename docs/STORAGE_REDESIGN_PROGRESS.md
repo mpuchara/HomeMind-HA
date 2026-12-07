@@ -337,3 +337,22 @@ Panel pokazał pięć startów przygotowania izolowanej historii i zatrzymanie z
 ### 0.16.0 TEST
 
 Punkt wznowienia, zakres pomiaru i instrukcja dla trzeciego treningu są w [notach 0.16.0 TEST](RELEASE_0_16_0_PL.md). Przed kolejnym etapem domknąć macierz persystencji, porównanie runtime i akceptację na Pi.
+
+### Dalsza przebudowa po pomiarze 0.16.0 na Pi
+
+Eksport z 7 grudnia 2026 potwierdza uruchomienie 0.16.0 i SQLite 3.53.4. Pełny trening trzeciego agenta zakończył proces potomny kodem 2 w `Preparation.read_initial_metadata`: `Initial controller/context snapshot exceeded bounded admission time`. Replay nie ruszył. Stan 100% w kolejce opisuje zwolnienie zadania, a nie zapis modelu. Po próbie plik WAL miał 72 573 832 B przy limicie 389 192 731 B; ten pomiar nie określa presji w chwili awarii.
+
+W trybie WAL worker przypina spójną migawkę odczytu, gdy transakcja rejestracji granic nadal posiada slot zapisu. Następnie zatwierdza granice i odczytuje konfigurację, kontekst oraz odciski modeli w oddzielnej sesji read-only. Obie transakcje widzą te same dane wejściowe w momencie przejęcia migawki. Zamknięcie sesji przed kopiowaniem ogranicza czas życia czytelnika. Zgodność potwierdza test równoległego zapisu kontekstu: zapis kończy się podczas odczytu metadanych, a kopia zawiera wcześniejszą wartość. Limit odczytu i kontrola publikacji nadal obowiązują. Weryfikacja końca pełnego treningu na Pi pozostaje otwarta.
+
+#### Właściciele przepływu do migracji
+
+| Obszar | Aktualne wejście i zasób | Kolejny krok |
+| --- | --- | --- |
+| Strumień HA i synchronizacja REST | `ha.py` i `Engine.on_state_changed` / `Engine.refresh_states` aktualizują `state_map`, rewizje, kontekst i historię. | Jeden kontrakt zdarzeń zachowujący czas zdarzenia i odbioru, rewizje REST i kolejność skutków. |
+| Archiwum żywe | `Engine._queue_archive_state` i `flush_archive` zbierają porcje; `Store.archive_batch` zapisuje SQLite. Odczyty uwzględniają porcję w trakcie commitu. | Przenieść zachowanie kolejki i nakładkę odczytu, zachowując widoczność podczas commit i retry. |
+| Dowody i okna | `provenance_runtime.py`, `observation_contract.py`, `candidate_shadow_persistence.py` i `candidate_shadow_deferred.py` mają osobne porcje. | Przenieść kolejno do wspólnego właściciela zapisu z osobnymi zasadami retencji i priorytetu. |
+| Kontrola, Correct, Candidate | `manual_feedback_*.py`, `candidate_http_routes.py`, metody Store oraz potwierdzenie HA. | Zachować trwały intent przed dispatch i sprawdzić atomową aktywację modelu oraz korekt. |
+| Trening i replay | `training_queue.py`, `training_process.py`, `training_generation.py`, `training_snapshot.py`, `history_recovery.py`, `replay.py`. | Przenieść rejestrację granic do nadrzędnego writera, zachować migawkę odczytu i zastąpić prywatną kopię dyskową z zachowaniem replay. |
+| Konserwacja i odzyskiwanie | `wal_checkpoint.py`, `storage_retention.py`, `storage_budget.py` i `storage_recovery.py`. | Oddzielić read-only diagnostykę i operacje utrzymania koordynować z właścicielem zapisu. |
+
+Następny punkt wejścia to ujednolicenie WS/REST przy istniejącej ścieżce efektów ubocznych. Następnie pozostają migracja konsumentów, koordynator zapisów, pełny trening RAM i aktywacja generacji. Porównanie całego runtime z etapu 0 było krótkim testem syntetycznym; pomiar wolumenu i pełna macierz transakcji pozostają otwarte.

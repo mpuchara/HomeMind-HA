@@ -403,7 +403,7 @@ process._supervise_generation(history,900,77000,job,root/'kill-wait.job.json')
             threads.append(thread)
             thread.start()
             self.assertTrue(attempted.wait(2))
-            self.assertFalse(done.wait(.02),'writer crossed initial metadata/boundary capture')
+            self.assertTrue(done.wait(5),'writer blocked by the pinned metadata reader')
             return original(preparation,connection)
         with patch.object(Preparation,'read_initial_metadata',read_initial):
             self.fixture.prepare()
