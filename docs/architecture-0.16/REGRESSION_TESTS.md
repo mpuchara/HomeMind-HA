@@ -36,3 +36,5 @@ Porcjowany replay, tracker i RAM: 79 testów i 2 podtesty Windows/Python 3.11. R
 Migawka granicy i porcji źródłowej: 66 testów i 3 podtesty Windows/Python 3.11 w zestawach WAL, odzyskiwania, selektywnego kopiowania i rzeczywistego workera. Osobna regresja zmienia zakres bieżącej historii po pobraniu pierwszej strony i sprawdza przerwanie przed odczytem kolejnej strony oraz brak opublikowanej generacji.
 
 Migawki odczytów punktowych i synchronizacja segmentu: 80 testów i 2 podtesty Windows/Python 3.11. Po ujednoliceniu zarządzania migawką dodatkowe 4 przypadki sprawdziły wyścig archiwum/dziennik, mutację prefiksu przed następną porcją i ponowne użycie czasu synchronizacji segmentu.
+
+Projekcja bez zapisu zakresu segmentu: 97 testów i 5 podtestów Windows/Python 3.11. Rzeczywisty worker trenował z luką Recorder i opublikował Shadow bez tabeli recovery_projection. Regresje sprawdzają niezależne granice dwóch połączeń, filtr czasu odbioru historycznych i szybkich obserwacji oraz ukrycie checkpointów bez ich usuwania.

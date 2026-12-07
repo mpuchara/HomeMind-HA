@@ -1,6 +1,7 @@
 """Read the same archive rows through a table scan if an index is corrupt."""
 from contextlib import closing, contextmanager
 from pathlib import Path
+import math
 import re
 import sqlite3
 import sys
@@ -136,11 +137,43 @@ def archive_read_snapshot(connection):
             connection.rollback()
 
 
-def open_archive_reader(path):
+def install_replay_segment(connection, segment):
+    """Expose the worker's segment through connection-local views."""
+    lo, hi = map(float, segment)
+    if not math.isfinite(lo) or not math.isfinite(hi) or hi < lo:
+        raise ValueError("Invalid replay segment bounds")
+    connection.execute("PRAGMA temp_store=MEMORY")
+    catalog = {row[0]: row[1] for row in connection.execute(
+        "SELECT name,type FROM main.sqlite_master WHERE name IN "
+        "('recovery_rows','recovery_observation_rows','home_checkpoints','adaptive_presence_checkpoints')"
+    )}
+    if catalog.get("recovery_rows") != "table":
+        raise RuntimeError("Replay segment requires a recovered archive")
+    connection.execute(
+        f"CREATE TEMP VIEW entity_history AS SELECT * FROM main.recovery_rows "
+        f"WHERE ts BETWEEN {lo!r} AND {hi!r} AND (received_ts IS NULL OR received_ts<={hi!r})"
+    )
+    if catalog.get("recovery_observation_rows") == "table":
+        connection.execute(
+            f"CREATE TEMP VIEW feature_observation_events AS SELECT * FROM main.recovery_observation_rows "
+            f"WHERE event_time BETWEEN {lo!r} AND {hi!r} AND received_time<={hi!r}"
+        )
+    for table in ("home_checkpoints", "adaptive_presence_checkpoints"):
+        if table in catalog:
+            connection.execute(f"CREATE TEMP VIEW {table} AS SELECT * FROM main.{table} WHERE 0")
+
+
+def open_archive_reader(path, *, segment=None):
     connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
                                  uri=True, timeout=30)
     connection.row_factory = sqlite3.Row
-    return connection
+    try:
+        if segment is not None:
+            install_replay_segment(connection, segment)
+        return connection
+    except BaseException:
+        connection.close()
+        raise
 
 
 def archive_page(connection, sql, parameters, max_bytes):

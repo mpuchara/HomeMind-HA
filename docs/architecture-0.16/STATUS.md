@@ -37,3 +37,5 @@ Porcje przygotowania generacji walidują granicę encji i czytają rekordy w tej
 Tracker łączy odczyty SQL archiwum i dziennika cech w jednej migawce dla odczytu as-of, porcji przyrostowej i aktualizacji causal seed. Odczyt przejść z archiwum obejmuje stan początkowy i przedział w jednej migawce. Migawki kończą się przed interpretacją wyników. Regresja wykonuje commit między odczytem archiwum i dziennika oraz sprawdza widoczność dopiero przy następnej operacji.
 
 Przy segmentach po luce worker trzyma w RAM wyliczony wspólny czas synchronizacji i przekazuje go przy aktywacji segmentu. Aktywacja nadal używa dyskowej projekcji, ale pomija ponowny odczyt danych do wyliczenia tego czasu.
+
+Worker przechowuje aktywny segment po luce w RAM. Store i czytniki otwierają lokalne widoki TEMP z granicami czasu zdarzenia i odbioru. Widoki ukrywają checkpointy bieżącego domu i obecności przed replayem segmentu bez usuwania ich z pliku. Między segmentami zamykane są sesje i cache replayu. Nowe generacje nie tworzą tabeli recovery_projection.

@@ -1036,7 +1036,10 @@ class SQLiteTemporalTracker:
                  connection=None, ram_replay_index=None,
                  transition_edge_index=None, home_statistics=None):
         self._owns_connection = connection is None
-        self.conn = connection if connection is not None else open_archive_reader(store.path)
+        reader = getattr(store, "open_archive_reader", None)
+        self.conn = connection if connection is not None else (
+            reader() if reader is not None else open_archive_reader(store.path)
+        )
         self.conn.row_factory = sqlite3.Row
         self._archive_received_index = bool(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' "

@@ -736,6 +736,13 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(result["history_recovery"]["boundary_owner"], "parent")
         self.assertEqual(result["agent_mode"], "shadow")
 
+    def test_generation_worker_projects_recorder_gap_without_writing_projection(self):
+        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
+                                         inherit_storage_budget=True, http_gap=True)
+        self.assertEqual(result["history_recovery"]["segment_projection"], "worker_connection_local")
+        self.assertTrue(result["history_recovery"]["gaps"])
+        self.assertEqual(result["agent_mode"], "shadow")
+
     def test_worker_with_corrupt_archive_indexes_keeps_the_same_learned_model(self):
         reference = self.run_worker_fixture(samples=120)
         recovered = self.run_worker_fixture(samples=120, corrupt_archive_indexes=True)
@@ -1233,6 +1240,11 @@ runpy.run_path(args[0],run_name='__main__')
                 self.assertTrue((result.get('history_recovery') or {}).get('resumed'),result)
             if corruption_recovery:
                 from history_recovery import publish_generation
+                if http_gap:
+                    with closing(sqlite3.connect(result['generation_path'])) as generation:
+                        self.assertIsNone(generation.execute(
+                            "SELECT name FROM sqlite_master WHERE name='recovery_projection'"
+                        ).fetchone())
                 publish_generation(store,result['generation_path'],agent['id'],job['agent_fingerprint'],agent_config_fingerprint)
                 if two_agents:
                     self.assertEqual(store.get_model(healthy['id']),healthy_model)

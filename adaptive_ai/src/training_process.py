@@ -2306,6 +2306,7 @@ def _worker_main(job, transport):
                     if first is not None and first < right:
                         synchronized_segments.append((left, right, first))
             segments = synchronized_segments
+            generation_report["segment_projection"] = "worker_connection_local"
             if not segments:
                 raise RecoveryUnavailable('History quality insufficient: no trustworthy replay interval')
             base = dict(chunks[-1]['train_kwargs'])
@@ -2342,16 +2343,9 @@ def _worker_main(job, transport):
                 raise InterruptedError("Persistent training worker cancelled")
             chunk_kwargs = dict(chunk.get("train_kwargs") or {})
             if chunk.get('recovery_segment'):
-                from history_recovery import project_segment
                 history.close_persistent_training_resources()
-                synchronized = project_segment(
-                    STORE.path, chunk['start_ts'], chunk['end_ts'],
-                    synchronized_start=chunk['synchronized_start'],
-                )
-                if synchronized is None or synchronized >= chunk['end_ts']:
-                    # This segment has no trustworthy common context. No decisions,
-                    # zero rewards, benchmark rows or cursor checkpoint are emitted.
-                    continue
+                STORE.set_replay_segment(chunk['start_ts'], chunk['end_ts'])
+                synchronized = chunk['synchronized_start']
                 chunk['start_ts'] = synchronized
             history.set_status(
                 phase='training',

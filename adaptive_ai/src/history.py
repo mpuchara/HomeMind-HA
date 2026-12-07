@@ -13,7 +13,6 @@ import time
 import traceback
 from settings import (OPTIONS, TRAINING_REVISION, clamp, iso_from_ts, now_ts, parse_ts)
 from storage import STORE
-from archive_reads import open_archive_reader
 from storage_budget import StoragePressure, require_storage_available, run_storage_write, _payload_bytes
 from sqlite_background import is_sqlite_corruption
 from ha import HA, AUTOMATION_KNOWLEDGE
@@ -3944,7 +3943,7 @@ class HistoryManager(threading.Thread):
         if persistent_cache:
             replay_connection = self._persistent_replay_sqlite_connection
             if replay_connection is None:
-                replay_connection = open_archive_reader(STORE.path)
+                replay_connection = STORE.open_archive_reader()
                 sqlite_cache_mb = max(2, min(128, int(OPTIONS.get(
                     "training_worker_effective_sqlite_cache_mb",
                     OPTIONS.get("training_sqlite_cache_mb", 32),
@@ -4008,7 +4007,7 @@ class HistoryManager(threading.Thread):
             index_connection = replay_connection
             owns_index_connection = False
             if index_connection is None:
-                index_connection = open_archive_reader(STORE.path)
+                index_connection = STORE.open_archive_reader()
                 owns_index_connection = True
             try:
                 ram_replay_index = RAMReplayIndex.build(

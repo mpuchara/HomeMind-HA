@@ -4,13 +4,9 @@ No repair SQL is ever run on the source. SQLite's read transaction includes WAL.
 Missing physical keys are mapped to time ONLY using a separately readable covering
 index; physical row order is never interpreted as chronological order.
 """
-from contextlib import closing
 import json
 import hashlib
 import math
-import sqlite3
-
-from sqlite_background import is_sqlite_corruption
 
 CONTRACT = "training-history-generation-v2"
 CORRECT_TABLES = ('rl_feedback', 'teaching_labels', 'teaching_rl_labels',
@@ -89,31 +85,6 @@ def trusted_segment_start(connection, entities, lo, hi):
         first = float(row[0])
         common = first if common is None else max(common, first)
     return common
-
-
-_UNCHECKED_SEGMENT = object()
-
-
-def project_segment(path, lo, hi, *, synchronized_start=_UNCHECKED_SEGMENT):
-    """No seed, context checkpoint, late receipt or dwell can cross a gap."""
-    with closing(sqlite3.connect(path)) as conn, conn:
-        is_view = conn.execute("SELECT type FROM sqlite_master WHERE name='entity_history'").fetchone()[0] == 'view'
-        if is_view:
-            conn.execute('UPDATE recovery_projection SET lo=?,hi=? WHERE id=1',(lo,hi))
-        else:
-            # Compatibility for a v1 generation prepared by an older worker.
-            conn.execute("DELETE FROM entity_history")
-            conn.execute("INSERT INTO entity_history SELECT * FROM recovery_rows WHERE ts>=? AND ts<=? AND (received_ts IS NULL OR received_ts<=?)", (lo, hi, hi))
-        for table in ('home_checkpoints', 'adaptive_presence_checkpoints'):
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
-                conn.execute(f"DELETE FROM {quote(table)}")
-        # Context remains unknown until each historically present entity has an
-        # actual causal synchronization point in this segment. Never interpret
-        # a missing seed as a verified absence/comfort observation.
-        if synchronized_start is not _UNCHECKED_SEGMENT:
-            return synchronized_start
-        entities = [row[0] for row in conn.execute('SELECT DISTINCT entity_id FROM recovery_rows')]
-        return trusted_segment_start(conn, entities, lo, hi)
 
 
 LIFECYCLE_COLUMNS = ('training_state', 'mode', 'benchmark_score', 'benchmark_samples',

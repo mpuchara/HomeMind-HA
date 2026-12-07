@@ -10,8 +10,9 @@ import unittest
 from unittest.mock import patch
 
 import support
+from archive_reads import open_archive_reader
 from storage import Store
-from history_recovery import prepare_generation, safe_segments, project_segment, publish_generation, RecoveryUnavailable
+from history_recovery import prepare_generation, safe_segments, publish_generation, RecoveryUnavailable
 from replay import RAMReplayIndex, SQLiteTemporalTracker
 from context_engine import ContextEngine
 from settings import DEFAULT_OPTIONS
@@ -130,12 +131,6 @@ class RealRecoveryTests(unittest.TestCase):
         with closing(sqlite3.connect(self.destination)) as connection, connection:
             connection.executescript("""
                 CREATE TABLE recovery_rows(entity_id TEXT, ts REAL, received_ts REAL);
-                CREATE TABLE recovery_projection(id INTEGER PRIMARY KEY, lo REAL, hi REAL);
-                INSERT INTO recovery_projection VALUES (1, NULL, NULL);
-                CREATE VIEW entity_history AS SELECT * FROM recovery_rows
-                  WHERE ts BETWEEN (SELECT lo FROM recovery_projection)
-                               AND (SELECT hi FROM recovery_projection)
-                    AND (received_ts IS NULL OR received_ts <= (SELECT hi FROM recovery_projection));
                 INSERT INTO recovery_rows VALUES
                     ('a', 1, 9), ('a', 3, 5), ('b', 4, NULL), ('b', 6, 12);
             """)
@@ -143,8 +138,54 @@ class RealRecoveryTests(unittest.TestCase):
             self.assertIsNone(trusted_segment_start(connection, ["a", "b"], 6, 10))
             first = trusted_segment_start(connection, ["a", "b"], 1, 10)
             self.assertEqual(first, 5)
-        self.assertEqual(project_segment(self.destination, 1, 10, synchronized_start=first), 5)
-        self.assertEqual(project_segment(self.destination, 1, 10), first)
+        with closing(open_archive_reader(self.destination, segment=(1, 10))) as reader:
+            self.assertEqual(reader.execute("SELECT COUNT(*) FROM entity_history").fetchone()[0], 3)
+
+    def test_connection_local_projection_keeps_receipt_bounds_and_checkpoints(self):
+        from observation_contract import FeatureJournal
+
+        journal = FeatureJournal(self.store)
+        for event, receipt in ((1000, 1000), (1030, 5000), (1125, 1125)):
+            journal.record(self.entities[1], support.state(self.entities[1], "on"),
+                           event_time=event, received_time=receipt, source="ha_state_changed")
+        # A known source gap forces the real recovery views to be built.
+        self.recover(http_gaps=[{"entity_id": self.entities[0], "start": 900, "end": 950}])
+        with closing(sqlite3.connect(self.destination)) as connection, connection:
+            connection.execute(
+                "UPDATE recovery_rows SET received_ts=5000 WHERE entity_id=? AND ts=1000",
+                (self.entities[0],),
+            )
+            connection.execute("CREATE TABLE IF NOT EXISTS home_checkpoints(ts REAL, model TEXT)")
+            connection.execute("INSERT INTO home_checkpoints(ts,model) VALUES(1000,'{}')")
+        # The worker retargets its initialized Store to the private generation.
+        self.store.path = str(self.destination)
+        self.store.recovery_generation = True
+        self.store.checkpointed_archive_reads = True
+        self.store.set_replay_segment(990, 1070)
+        rows = list(self.store.archive_iter())
+        self.assertTrue(rows)
+        self.assertTrue(all(990 <= row["ts"] <= 1070 for row in rows))
+        self.assertFalse(any(row["received_ts"] == 5000 for row in rows))
+        with self.store.conn() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM home_checkpoints").fetchone()[0], 0)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM main.home_checkpoints").fetchone()[0], 1)
+            self.assertEqual(connection.execute("PRAGMA temp_store").fetchone()[0], 2)
+            self.assertEqual([row[0] for row in connection.execute(
+                "SELECT event_time FROM feature_observation_events ORDER BY event_time"
+            )], [1000])
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM main.feature_observation_events"
+            ).fetchone()[0], 3)
+        with closing(self.store.open_archive_reader()) as first:
+            self.store.set_replay_segment(1120, 1150)
+            self.assertLessEqual(first.execute("SELECT MAX(ts) FROM entity_history").fetchone()[0], 1070)
+            later = list(self.store.archive_iter())
+            self.assertTrue(later)
+            self.assertTrue(all(1120 <= row["ts"] <= 1150 for row in later))
+        with closing(sqlite3.connect(self.destination)) as original:
+            self.assertIsNone(original.execute(
+                "SELECT name FROM sqlite_master WHERE name='recovery_projection'"
+            ).fetchone())
 
     def test_A_corrupt_index_exact_row_parity(self):
         with self.store.conn() as conn:
@@ -181,10 +222,10 @@ class RealRecoveryTests(unittest.TestCase):
         segments = safe_segments(report, 900, 77000)
         self.assertGreater(len(segments), 0)
         lo, hi = max(segments, key=lambda x:x[1]-x[0])
-        project_segment(self.destination, lo, hi)
         context = ContextEngine(DEFAULT_OPTIONS)
         context.configure({e:support.state(e, 'off') for e in self.entities}, entities={})
-        tracker = SQLiteTemporalTracker(type('S', (), dict(path=str(self.destination)))(), self.entities, context, lo, hi)
+        reader = open_archive_reader(self.destination, segment=(lo, hi))
+        tracker = SQLiteTemporalTracker(None, self.entities, context, lo, hi, connection=reader)
         try:
             from datetime import datetime, timezone
             with patch('context.iso_from_ts', side_effect=lambda ts: datetime.fromtimestamp(float(ts),timezone.utc).isoformat()):
@@ -192,6 +233,7 @@ class RealRecoveryTests(unittest.TestCase):
             self.assertTrue(tracker.state_map)
         finally:
             tracker.close()
+            reader.close()
 
     def test_C_three_fragments_and_no_seed_across_gap(self):
         gaps = [dict(entity_id=self.entities[1], start=10000., end=12000.),
@@ -200,8 +242,7 @@ class RealRecoveryTests(unittest.TestCase):
         segments = safe_segments(report, 900., 77000.)
         self.assertEqual(len(segments), 3)
         lo, hi = segments[1]
-        project_segment(self.destination, lo, hi)
-        with closing(sqlite3.connect(self.destination)) as conn:
+        with closing(open_archive_reader(self.destination, segment=(lo, hi))) as conn:
             self.assertIsNone(conn.execute('SELECT id FROM entity_history WHERE ts<?', (lo,)).fetchone())
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM entity_history').fetchone()[0],
                              conn.execute('SELECT COUNT(DISTINCT id) FROM entity_history').fetchone()[0])

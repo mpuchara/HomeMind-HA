@@ -25,7 +25,7 @@ from functools import lru_cache
 from itertools import islice
 import history as history_module
 import policy as policy_module
-from archive_reads import archive_read_snapshot
+from archive_reads import archive_read_snapshot, open_archive_reader
 import replay as replay_module
 import teaching as teaching_module
 from context import (
@@ -1716,9 +1716,8 @@ class ObservationTransitionEdgeIndex:
         owns_connection = connection is None
         conn = connection
         if conn is None:
-            conn = sqlite3.connect(store.path, timeout=30)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only=ON")
+            reader = getattr(store, "open_archive_reader", None)
+            conn = reader() if reader is not None else open_archive_reader(store.path)
         try:
             for entity_id in index.requested_entities:
                 base_rows, base_queries = cls._base_rows(

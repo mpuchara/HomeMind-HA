@@ -14,7 +14,7 @@ import time
 import uuid
 from settings import (DATA_DIR, DB_PATH, OPTIONS, clamp, iso_now, now_ts)
 from storage_budget import BudgetConnection, StorageBudget, StoragePressure
-from archive_reads import archive_page, archive_query, open_archive_reader
+from archive_reads import archive_page, archive_query, install_replay_segment, open_archive_reader
 from sqlite_background import is_sqlite_busy
 from sqlite_health import SQLiteHealth
 
@@ -73,6 +73,7 @@ class Store:
         # realtime process keeps the ordinary Store contract unchanged.
         self.training_publish_guard = None
         self.checkpointed_archive_reads = False
+        self.replay_segment = None
         # Isolated historical workers attach to an already-initialized parent database.
         # Re-running schema DDL/migrations for every 6 h replay chunk competes with the
         # realtime writer across processes and can turn normal WAL contention into
@@ -469,6 +470,8 @@ class Store:
                     c.execute("PRAGMA mmap_size=67108864")
                 except sqlite3.DatabaseError:
                     pass
+                if self.replay_segment is not None:
+                    install_replay_segment(c, self.replay_segment)
                 if isinstance(c, BudgetConnection):
                     self.storage_budget.install(c)
                     c.storage_write_admission = self.admit_background_write
@@ -1573,6 +1576,14 @@ class Store:
         with self.conn() as c:
             return int(archive_query(c, sql, vals, snapshot=True).fetchall()[0][0] or 0)
 
+    def set_replay_segment(self, lo, hi):
+        if getattr(self._connection_session, "connection", None) is not None:
+            raise RuntimeError("Close the current Store session before changing replay segments")
+        self.replay_segment = (lo, hi)
+
+    def open_archive_reader(self):
+        return open_archive_reader(self.path, segment=self.replay_segment)
+
     def archive_iter(self, start_ts=None, end_ts=None, entity_ids=None, chunk_size=2000):
         """Stream history rows without materializing the archive.
 
@@ -1604,7 +1615,7 @@ class Store:
             return
 
         previous = None
-        with closing(open_archive_reader(self.path)) as reader:
+        with closing(self.open_archive_reader()) as reader:
             while True:
                 page_where = list(where)
                 page_vals = list(vals)

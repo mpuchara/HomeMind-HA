@@ -1,11 +1,13 @@
 import itertools
 import json
 import sqlite3
+from contextlib import closing
+from archive_reads import open_archive_reader
 import unittest
 from unittest.mock import patch
 
 import support
-from history_recovery import prepare_generation, RecoveryUnavailable, project_segment, safe_segments
+from history_recovery import prepare_generation, RecoveryUnavailable, safe_segments
 import test_history_recovery_0156 as recovery_fixture
 
 
@@ -79,7 +81,10 @@ class SelectivePreparationTests(unittest.TestCase):
             before=conn.execute('SELECT COUNT(*) FROM recovery_rows').fetchone()[0]
             self.assertEqual(conn.execute("SELECT type FROM sqlite_master WHERE name='entity_history'").fetchone()[0],'view')
         for lo,hi in safe_segments(report,900,77000)[:2]:
-            project_segment(self.fixture.destination,lo,hi)
+            with closing(open_archive_reader(self.fixture.destination, segment=(lo, hi))) as reader:
+                self.assertIsNone(reader.execute(
+                    "SELECT 1 FROM entity_history WHERE ts<? OR ts>? LIMIT 1", (lo, hi),
+                ).fetchone())
         with sqlite3.connect(self.fixture.destination) as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM recovery_rows').fetchone()[0],before)
 

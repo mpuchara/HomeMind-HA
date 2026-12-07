@@ -936,14 +936,12 @@ class Preparation:
             report['copy_commits'] = self.copy_commits
             report['copy_commit_payload_bytes'] = self.commit_payload_bytes
             self.begin_operation('Finalize recovery projection and manifest')
-            self.dst.execute('CREATE TABLE IF NOT EXISTS recovery_projection(id INTEGER PRIMARY KEY,lo REAL,hi REAL)')
-            self.dst.execute('INSERT OR REPLACE INTO recovery_projection VALUES(1,NULL,NULL)')
             if report['gaps']:
                 self.dst.execute('ALTER TABLE entity_history RENAME TO recovery_rows')
-                self.dst.execute('CREATE VIEW entity_history AS SELECT * FROM recovery_rows WHERE (SELECT lo FROM recovery_projection) IS NULL OR (ts>=(SELECT lo FROM recovery_projection) AND ts<=(SELECT hi FROM recovery_projection) AND (received_ts IS NULL OR received_ts<=(SELECT hi FROM recovery_projection)))')
+                self.dst.execute('CREATE VIEW entity_history AS SELECT * FROM recovery_rows')
                 if 'feature_observation_events' in tables:
                     self.dst.execute('ALTER TABLE feature_observation_events RENAME TO recovery_observation_rows')
-                    self.dst.execute('CREATE VIEW feature_observation_events AS SELECT * FROM recovery_observation_rows WHERE (SELECT lo FROM recovery_projection) IS NULL OR (event_time>=(SELECT lo FROM recovery_projection) AND event_time<=(SELECT hi FROM recovery_projection) AND received_time<=(SELECT hi FROM recovery_projection))')
+                    self.dst.execute('CREATE VIEW feature_observation_events AS SELECT * FROM recovery_observation_rows')
             else:
                 self.dst.execute('CREATE VIEW recovery_rows AS SELECT * FROM entity_history')
             validate(self.src,self.state['boundary'])
