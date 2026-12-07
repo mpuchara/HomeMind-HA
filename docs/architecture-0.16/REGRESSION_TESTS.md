@@ -22,3 +22,5 @@ Po przeniesieniu podstawowego statusu do indeksu RAM wspólny zestaw transportu,
 Rozdzielenie manual feedback i ACK: rozszerzony zestaw Windows/Python 3.11 zaliczył 216 testów i 9 podtestów po domknięciu połączeń testowych SQLite i zatrzymaniu writerów kompozycji. Dodatkowy zestaw ze scenariuszem nieuzgodnionej luki zaliczył 58 testów i 5 podtestów. Zestawy częściowo się pokrywają. Aktywny test wstrzymuje zapis ręcznej obserwacji albo enqueue Candidate i weryfikuje przyjęcie następnej ramki, trwałą etykietę oraz kontekst zdarzenia. Osobny test odczytuje diagnostyczny przedział luki po ponownym otwarciu bazy.
 
 Granice subskrypcji, Candidate i aktywny runtime: Windows/Python 3.11, 157 testów i 4 podtesty. Osobne zestawy obejmują leniwą dzierżawę sesji, zgodność SQLite i rollback pary metadanych. Test z focusem na nowe zachowania zaliczył 7 przypadków, w tym zablokowaną persystencję, zwolnienie ręcznej blokady i publikację metadanych po commicie Correct.
+
+Tryb odczytu bazy głównej workera: 6 zaliczonych przypadków, w tym rzeczywisty proces potomny przygotowujący generację z odziedziczonym budżetem produkcyjnym oraz próba niedozwolonego zapisu przez Store.

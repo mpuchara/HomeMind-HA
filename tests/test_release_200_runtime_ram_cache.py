@@ -82,6 +82,31 @@ class RuntimeRAMCache200Tests(unittest.TestCase):
         self.assertEqual(self.store.meta_get("hold"), "initial")
         self.assertEqual(self.store.meta_get("source"), "new")
 
+    def test_training_store_reads_source_but_only_writes_attached_generation(self):
+        generation = Store(Path(self.directory.name) / "generation.db")
+        self.store.meta_set("source_marker", "source")
+        with patch.dict("os.environ", ADAPTIVE_AI_TRAINING_WORKER="1",
+                        ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY="1"):
+            worker = Store(self.store.path)
+
+        self.assertEqual(worker.meta_get("source_marker"), "source")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"), worker.conn() as connection:
+            connection.execute("UPDATE app_meta SET value='changed' WHERE key='source_marker'")
+
+        worker.path = generation.path
+        worker.storage_budget = generation.storage_budget
+        worker._load_meta_cache()
+        worker.meta_set("source_marker", "generation")
+        self.assertEqual(generation.meta_get("source_marker"), None)
+        with generation.conn() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT value FROM app_meta WHERE key='source_marker'"
+            ).fetchone()[0], "generation")
+        with self.store.conn() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT value FROM app_meta WHERE key='source_marker'"
+            ).fetchone()[0], "source")
+
     def test_warm_inference_reuses_pages_and_prepared_statements_with_fresh_sql(self):
         with self.session() as first:
             self.assertEqual(first.execute('PRAGMA cache_size').fetchone()[0], -65536)

@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from collections import deque
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 import sys
@@ -77,6 +78,10 @@ class Store:
         # read-only: the authoritative realtime parent owns schema/migration startup.
         self.training_worker_process = (
             str(os.environ.get("ADAPTIVE_AI_TRAINING_WORKER", "")).strip() == "1"
+        )
+        self._readonly_training_source = (
+            self.path if self.training_worker_process
+            and os.environ.get("ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY") == "1" else None
         )
         self.startup_timings = {}
         if self.training_worker_process:
@@ -384,6 +389,17 @@ class Store:
 
     @contextmanager
     def conn(self, *, durable=False):
+        if self.path == self._readonly_training_source:
+            # The worker may inspect configuration and metadata before attaching its
+            # generation. SQLite itself rejects accidental source writes in this phase.
+            source_uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+            connection = sqlite3.connect(source_uri, uri=True, timeout=5.0)
+            connection.row_factory = sqlite3.Row
+            try:
+                yield connection
+            finally:
+                connection.close()
+            return
         correct_label = getattr(self._connection_session, "correct_label", None)
         if correct_label is not None:
             yield correct_label[0]
