@@ -7,7 +7,7 @@ import os
 import time
 from functools import lru_cache
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from pathlib import Path
 
@@ -449,7 +449,7 @@ def _parse_aware_ts(text):
         return None
 
 def iso_from_ts(ts):
-    return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+    return datetime.fromtimestamp(float(ts), timezone.utc).astimezone().isoformat(timespec="seconds")
 
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))

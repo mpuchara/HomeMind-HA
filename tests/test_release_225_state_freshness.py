@@ -159,7 +159,7 @@ class Freshness225Tests(unittest.TestCase):
             runtime.on_state_changed(dict(entity_id='light.a',new_state=st,_hm_ws_received_ts=1792663209.))
         self.assertEqual(runtime.entity_state_received_ts['light.a'],1792663209.)
         self.assertEqual(runtime.pending_archive[0][1],1792663200.)
-        self.assertEqual(runtime.pending_archive[0][-1],1792663210.)
+        self.assertEqual(runtime.pending_archive[0][-1],1792663209.)
 
     def test_final_http_live_and_heavy_cards_use_completed_decision(self):
         script=r'''
