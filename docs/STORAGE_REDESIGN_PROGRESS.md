@@ -356,3 +356,9 @@ W trybie WAL worker przypina spójną migawkę odczytu, gdy transakcja rejestrac
 | Konserwacja i odzyskiwanie | `wal_checkpoint.py`, `storage_retention.py`, `storage_budget.py` i `storage_recovery.py`. | Oddzielić read-only diagnostykę i operacje utrzymania koordynować z właścicielem zapisu. |
 
 Następny punkt wejścia to ujednolicenie WS/REST przy istniejącej ścieżce efektów ubocznych. Następnie pozostają migracja konsumentów, koordynator zapisów, pełny trening RAM i aktywacja generacji. Porównanie całego runtime z etapu 0 było krótkim testem syntetycznym; pomiar wolumenu i pełna macierz transakcji pozostają otwarte.
+
+#### Założenie wdrożenia
+
+Użytkownik wybrał czystą instalację nowego dodatku. Docelowy format bazy i modeli można zdefiniować od początku. Ścieżki migracji i obsługa dawnych wersji nie są warunkami wydania nowej architektury. Weryfikacja obejmuje start z pustych danych dodatku, z dostępem do HA Recorder jako źródła historii. Wcześniejsze instalacje i ich dane pozostają poza zakresem operacji.
+
+Pierwsza zmiana ingress łączy rejestrowanie rewizji, czasu odbioru i obserwacji kontekstu dla WS i REST w Engine. WS zachowuje czas odebrania ramki, a REST czas ukończenia odczytu. Warunki deduplikacji, odrzucania starszych zmian i kolejność wywołań warstw wymagających danych z dotychczasowego routingu są zachowane. Testy ukierunkowane obejmują resync i dostępność ingress podczas kwarantanny bazy. Kolejny krok to zastąpienie zagnieżdżonych wrapperów jednym przekazaniem zaakceptowanej zmiany do konsumentów i usunięcie synchronicznego odczytu/zapisu z normalnego wejścia WS.

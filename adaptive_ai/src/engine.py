@@ -665,33 +665,40 @@ class Engine(threading.Thread):
         with self.lock:
             return self.entity_registry.get(entity_id)
 
+    def _accept_context_state(self, entity_id, state, *, event_ts, received_ts, accepted_ts, learn=True):
+        # The caller owns Engine.lock and has resolved WS/REST ordering.
+        self.state_revision += 1
+        self.entity_revisions[entity_id] = self.state_revision
+        self.entity_state_received_ts[entity_id] = received_ts
+        self.context.observe(
+            entity_id, state, accepted_ts, learn=learn,
+            event_ts=event_ts, received_ts=accepted_ts,
+        )
+
     def on_state_changed(self, data):
         entity_id = data.get("entity_id")
         new_state = data.get("new_state")
         if not entity_id:
             return
         received_ts = now_ts()
-        collector=getattr(self,'universal_training_collector',None)
+        payload = new_state or {}
+        updated_ts = parse_ts(payload.get("last_updated"))
+        event_ts = updated_ts if payload.get("last_updated") else parse_ts(payload.get("last_changed"))
+        receipt = data.get('_hm_ws_received_ts')
+        source_received_ts = (float(receipt)
+            if type(receipt) in (int, float) and math.isfinite(receipt) and 0 < receipt <= received_ts
+            else received_ts)
+        collector = getattr(self, 'universal_training_collector', None)
         if collector is not None:
-            original_event_ts=parse_ts((new_state or {}).get('last_updated') or (new_state or {}).get('last_changed'))
-            original_received=data.get('_hm_ws_received_ts',received_ts)
-            if type(original_received) not in (int,float) or not math.isfinite(original_received) or not 0<original_received<=received_ts:
-                original_received=received_ts
-            collector.notify('event',entity_id,new_state,event_ts=original_event_ts,received_ts=original_received)
+            collector.notify('event', entity_id, new_state, event_ts=event_ts, received_ts=source_received_ts)
+        event_ts = event_ts or received_ts
         with self.lock:
             old_state = self.state_map.get(entity_id)
             if old_state == new_state:
                 return
-            incoming_ts = parse_ts((new_state or {}).get("last_updated"))
             old_ts = parse_ts((old_state or {}).get("last_updated"))
-            if incoming_ts and old_ts and incoming_ts < old_ts:
+            if updated_ts and old_ts and updated_ts < old_ts:
                 return
-            self.state_revision += 1
-            self.entity_revisions[entity_id] = self.state_revision
-            receipt = data.get('_hm_ws_received_ts')
-            self.entity_state_received_ts[entity_id] = (float(receipt)
-                if type(receipt) in (int, float) and math.isfinite(receipt) and 0 < receipt <= received_ts
-                else received_ts)
             if new_state is None:
                 self.state_map.pop(entity_id, None)
             else:
@@ -720,13 +727,9 @@ class Engine(threading.Thread):
                 float(OPTIONS.get("training_realtime_event_priority_seconds", 0.30)),
                 reason="ha_state_changed",
             )
-            event_ts = parse_ts(
-                (new_state or {}).get("last_updated") or
-                (new_state or {}).get("last_changed")
-            ) or received_ts
-            self.context.observe(
-                entity_id, new_state, received_ts,
-                event_ts=event_ts, received_ts=received_ts,
+            self._accept_context_state(
+                entity_id, new_state, event_ts=event_ts,
+                received_ts=source_received_ts, accepted_ts=received_ts,
             )
         observer = getattr(self, "universal_observer", None)
         if observer is not None:
@@ -739,8 +742,7 @@ class Engine(threading.Thread):
                 pass  # Observer must never affect ingress or existing Control.
         HA.last_ok = now_ts(); HA.last_error = None
         if new_state is not None:
-            ts = parse_ts(new_state.get("last_updated") or new_state.get("last_changed")) or received_ts
-            self.temporal_history.add(entity_id, ts, self._temporal_state(new_state))
+            self.temporal_history.add(entity_id, event_ts, self._temporal_state(new_state))
             self._queue_archive_state(new_state, received_ts=received_ts)
         # A state transition can be the precursor to an action; wake inference now instead
         # of waiting for a whole-state REST poll.
@@ -888,17 +890,14 @@ class Engine(threading.Thread):
             if not hasattr(self, 'entity_state_received_ts'):
                 self.entity_state_received_ts = {}
             for eid in changed_eids:
-                self.state_revision += 1
-                self.entity_revisions[eid] = self.state_revision
-                self.entity_state_received_ts[eid] = poll_received_ts
                 current_state = state_map.get(eid)
                 event_ts = parse_ts(
                     (current_state or {}).get("last_updated") or
                     (current_state or {}).get("last_changed")
                 ) or poll_received_ts
-                self.context.observe(
-                    eid, current_state, poll_received_ts, learn=not initial,
-                    event_ts=event_ts, received_ts=poll_received_ts,
+                self._accept_context_state(
+                    eid, current_state, event_ts=event_ts, received_ts=poll_received_ts,
+                    accepted_ts=poll_received_ts, learn=not initial,
                 )
                 # The initial REST snapshot is not a realtime transition. Marking
                 # thousands of startup entities dirty causes an immediate all-agent
