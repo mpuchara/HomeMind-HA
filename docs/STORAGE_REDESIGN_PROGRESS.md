@@ -366,3 +366,5 @@ Pierwsza zmiana ingress łączy rejestrowanie rewizji, czasu odbioru i obserwacj
 #### Wspólne wejście WebSocket
 
 `state_event_pipeline.py` utrzymuje stały punkt wejścia WebSocket. Każdy z czterech konsumentów dostaje dalszy handler bezpośrednio od kompozycji runtime, a końcowa asercja sprawdza kolejność i wykrywa obce nadpisanie. Stan zaakceptowany przez Engine jest sygnalizowany konsumentom jawnie. Duplikaty i starsze stany nie uruchamiają dodatkowego uczenia z ręcznych zmian, obserwacji Candidate ani nadpisania czasu próbki. Provenance nadal może rejestrować przyjęcie zdarzenia do audytu i obsługiwać potwierdzenia wykonania zgodnie z istniejącym kontraktem. To nadal transport synchroniczny w ramach jednego wywołania. Następny krok to ograniczone kolejki i rozdzielenie zapisów ręcznego uczenia od wejścia WS. REST nadal wchodzi przez istniejącą ścieżkę uzgadniania migawki.
+
+Aktualny punkt wznowienia i kontrakty są opisane w [dokumentacji przebudowy 0.16](architecture-0.16/STATUS.md).

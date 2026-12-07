@@ -131,6 +131,25 @@ class IngressIntegration227Tests(unittest.TestCase):
         self.assertTrue(f.store.sqlite_health.quarantined.is_set())
         f.service.assert_not_called()
 
+    def test_socket_receipt_is_preserved_in_live_state_archive_and_provenance(self):
+        f = self.fixture
+        entity = 'light.kitchen'
+        state = support.state(entity, 'on')
+        receipt = 1_767_312_000.0
+
+        with patch.object(f.e.provenance, 'record_event', wraps=f.e.provenance.record_event) as record:
+            accepted = f.e.on_state_changed({
+                'entity_id': entity,
+                'new_state': state,
+                '_hm_ws_received_ts': receipt,
+            })
+
+        self.assertTrue(accepted)
+        self.assertEqual(f.e.entity_state_received_ts[entity], receipt)
+        self.assertEqual(record.call_args.kwargs['received_time'], receipt)
+        archive_row = next(row for row in f.e.pending_archive if row[0] == entity)
+        self.assertEqual(archive_row[-1], receipt)
+
     def test_dispatch_reports_duplicate_and_out_of_order_states_as_rejected(self):
         engine = self.fixture.e
         entity = 'light.kitchen'

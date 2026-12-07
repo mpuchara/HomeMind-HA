@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+
+from settings import now_ts, parse_ts
 
 
 CONTRACT_VERSION = 2
@@ -11,6 +14,31 @@ EXPECTED_INSTALL_ORDER = (
     "provenance",
     "observation",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class StateEventTiming:
+    updated_time: float | None
+    reported_event_time: float | None
+    received_time: float
+
+    @property
+    def event_time(self):
+        return self.reported_event_time or self.received_time
+
+
+def state_event_timing(data, observed_time):
+    """Reuse the normalized socket receipt throughout the synchronous pipeline."""
+    timing = data.get('_hm_state_event_timing')
+    if isinstance(timing, StateEventTiming):
+        return timing
+    receipt = data.get('_hm_ws_received_ts')
+    if type(receipt) not in (int, float) or not math.isfinite(receipt) or not 0 < receipt <= observed_time:
+        receipt = observed_time
+    state = data.get('new_state') or {}
+    updated = parse_ts(state.get('last_updated'))
+    reported = updated if state.get('last_updated') else parse_ts(state.get('last_changed'))
+    return StateEventTiming(updated, reported, float(receipt))
 
 
 class StateEventPipelineError(RuntimeError):
@@ -84,6 +112,8 @@ def install_state_event_wrapper(engine, name, factory):
 
     if not state["layers"]:
         def dispatch(data):
+            if isinstance(data, dict) and not isinstance(data.get('_hm_state_event_timing'), StateEventTiming):
+                data = {**data, '_hm_state_event_timing': state_event_timing(data, now_ts())}
             return state["top_handler"](data)
 
         state["entry"] = engine.on_state_changed = dispatch

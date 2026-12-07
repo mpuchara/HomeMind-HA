@@ -36,7 +36,7 @@ from provenance import stable_event_id
 from settings import OPTIONS, clamp, iso_now, now_ts, parse_ts
 from shared_observation_features import entity_observation_cache, MAX_ENTRIES
 from training_budget import TRAINING_BUDGET
-from state_event_pipeline import install_state_event_wrapper
+from state_event_pipeline import install_state_event_wrapper, state_event_timing
 from process_agent_pipeline import install_process_agent_wrapper
 
 SCHEMA_VERSION = 12
@@ -2646,8 +2646,9 @@ def install(core):
     def on_state_changed(next_handler, data):
         entity_id = (data or {}).get("entity_id")
         state = (data or {}).get("new_state")
-        received = now_ts()
-        event_time = parse_ts((state or {}).get("last_updated") or (state or {}).get("last_changed")) or received
+        timing = state_event_timing(data or {}, now_ts())
+        received = timing.received_time
+        event_time = timing.event_time
         # Engine.on_state_changed owns the live temporal acceptance rule, including its
         # monotonic last_updated guard. Persist high-resolution evidence only when that
         # exact event made it into the live temporal buffer; otherwise replay would learn

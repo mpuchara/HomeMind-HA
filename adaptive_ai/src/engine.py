@@ -11,6 +11,7 @@ import threading
 import time
 from control import timing_for
 import traceback
+from state_event_pipeline import state_event_timing
 from settings import (APP_VERSION, HA_BASE_URL, HA_TOKEN, NUMERIC_ATTRS, OPTIONS, clamp, now_ts, parse_ts, ws_connect)
 from storage import STORE
 from ha import HA, AUTOMATION_KNOWLEDGE
@@ -215,7 +216,9 @@ class HAEventStream(threading.Thread):
                         data = dict(event.get("data") or {})
                         data['_hm_ws_received_perf'] = websocket_received_perf
                         data['_hm_ws_received_ts'] = websocket_received_ts
-                        state_ts = parse_ts((data.get('new_state') or {}).get('last_updated'))
+                        timing = state_event_timing(data, websocket_received_ts)
+                        data['_hm_state_event_timing'] = timing
+                        state_ts = timing.updated_time
                         if state_ts is not None:
                             if state_ts <= websocket_received_ts:
                                 TELEMETRY.observe('ha_state_to_ws_receive', (websocket_received_ts-state_ts)*1000)
@@ -681,17 +684,14 @@ class Engine(threading.Thread):
         if not entity_id:
             return False
         received_ts = now_ts()
-        payload = new_state or {}
-        updated_ts = parse_ts(payload.get("last_updated"))
-        event_ts = updated_ts if payload.get("last_updated") else parse_ts(payload.get("last_changed"))
-        receipt = data.get('_hm_ws_received_ts')
-        source_received_ts = (float(receipt)
-            if type(receipt) in (int, float) and math.isfinite(receipt) and 0 < receipt <= received_ts
-            else received_ts)
+        timing = state_event_timing(data, received_ts)
+        updated_ts = timing.updated_time
+        source_received_ts = timing.received_time
         collector = getattr(self, 'universal_training_collector', None)
         if collector is not None:
-            collector.notify('event', entity_id, new_state, event_ts=event_ts, received_ts=source_received_ts)
-        event_ts = event_ts or received_ts
+            collector.notify('event', entity_id, new_state, event_ts=timing.reported_event_time,
+                             received_ts=source_received_ts)
+        event_ts = timing.event_time
         with self.lock:
             old_state = self.state_map.get(entity_id)
             if old_state == new_state:
@@ -736,14 +736,14 @@ class Engine(threading.Thread):
             try:
                 observer.submit_event(
                     entity_id, new_state, event_ts=event_ts,
-                    received_ts=received_ts,
+                    received_ts=source_received_ts,
                 )
             except Exception:
                 pass  # Observer must never affect ingress or existing Control.
         HA.last_ok = now_ts(); HA.last_error = None
         if new_state is not None:
             self.temporal_history.add(entity_id, event_ts, self._temporal_state(new_state))
-            self._queue_archive_state(new_state, received_ts=received_ts)
+            self._queue_archive_state(new_state, received_ts=source_received_ts)
         # A state transition can be the precursor to an action; wake inference now instead
         # of waiting for a whole-state REST poll.
         self.wake_event.set()

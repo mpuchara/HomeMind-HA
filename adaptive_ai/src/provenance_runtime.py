@@ -13,7 +13,7 @@ from contextlib import contextmanager
 import threading
 import time
 
-from state_event_pipeline import install_state_event_wrapper
+from state_event_pipeline import install_state_event_wrapper, state_event_timing
 from process_agent_pipeline import install_process_agent_wrapper
 from provenance import ProvenanceJournal, UNKNOWN
 from rewards import RewardEngine
@@ -472,8 +472,9 @@ def install(core):
         state = (data or {}).get("new_state")
         if not entity_id:
             return next_handler(data)
-        received = now_ts()
-        event_time = _event_time(state, received)
+        timing = state_event_timing(data, now_ts())
+        received = timing.received_time
+        event_time = timing.event_time
         origin, command = _origin(journal, state)
         event_id, _inserted = journal.record_event(
             entity_id, state, event_time=event_time, received_time=received,
