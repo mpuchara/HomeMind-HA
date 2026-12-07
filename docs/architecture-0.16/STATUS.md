@@ -27,3 +27,5 @@ Proces nadrzędny rejestruje granicę poprzez `Store.conn`, zapisuje ograniczony
 Region `history_generations` nadal zawiera dyskową bazę roboczą z kopią historii. Usunięcie tej kopii i współdzielone wejście treningu pozostają osobnym etapem.
 
 Przygotowanie historii kopiuje najpierw rekordy urządzenia docelowego. W Rebuild brak rekordów w poprawnie odczytanym, zamrożonym oknie zatrzymuje próbę przed kopiowaniem historii kontekstu. Pojedynczy causal seed sprzed okna nie jest dowodem nowej obserwacji. Resume i ścieżka odzyskiwania uszkodzonych danych zachowują dotychczasowe zasady.
+
+Przyjęcie pasywnego zdarzenia Candidate korzysta z osobnej krótkiej blokady kolejki RAM. Test przytrzymuje blokadę cyklu życia Candidate i potwierdza przyjęcie dwóch kolejnych zmian przed jej zwolnieniem oraz późniejsze zapisanie obserwacji Candidate.

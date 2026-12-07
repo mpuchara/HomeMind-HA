@@ -628,6 +628,7 @@ def install(manager):
     active_candidate_parents = set()
     candidate_dependency_roots = {}
     passive_pending = {}
+    passive_lock = threading.Lock()
     latest_generation_runtime = {}
     active_edge_cache = {}
 
@@ -722,8 +723,9 @@ def install(manager):
             deps.discard("")
             for entity_id in deps:
                 mapping.setdefault(entity_id, set()).add(str(root_id))
-        candidate_dependency_roots.clear()
-        candidate_dependency_roots.update(mapping)
+        with passive_lock:
+            candidate_dependency_roots.clear()
+            candidate_dependency_roots.update(mapping)
         return sum(len(v) for v in mapping.values())
 
     def candidate_hot_active(agent_id):
@@ -1574,7 +1576,7 @@ def install(manager):
         event_received_perf=None,
     ):
         root_id = str(root_id)
-        with manager.lock:
+        with passive_lock:
             previous = passive_pending.get(root_id) or {}
             trigger_perf = previous.get("event_received_perf")
             if event_received_perf is not None:
@@ -1663,7 +1665,7 @@ def install(manager):
         # This only reads bounded RAM queues; heartbeat and storage admission
         # remain in the normal worker drain.
         now = time.monotonic()
-        with manager.lock:
+        with passive_lock:
             due = min((float(row.get("due") or now) for row in passive_pending.values()),
                       default=None)
         if due is None:
@@ -1715,7 +1717,7 @@ def install(manager):
                 )
 
         ready = []
-        with manager.lock:
+        with passive_lock:
             for root_id, pending in list(passive_pending.items()):
                 if force or float(pending.get("due") or 0.0) <= now:
                     ready.append((
@@ -1745,7 +1747,9 @@ def install(manager):
         with manager.engine.lock:
             revision = int(getattr(manager.engine, "state_revision", 0) or 0)
             event_received_perf = getattr(manager.engine, "last_event_received", None)
-        for root_id in tuple(candidate_dependency_roots.get(entity_id, ())):
+        with passive_lock:
+            roots = tuple(candidate_dependency_roots.get(entity_id, ()))
+        for root_id in roots:
             _queue_passive_root(
                 root_id, revision, event_received_perf=event_received_perf
             )

@@ -442,6 +442,29 @@ class CandidateShadowRuntimeTests(unittest.TestCase):
         self.executor.service.assert_not_called()
         self.executor.release_control.assert_not_called()
 
+    def test_passive_state_admission_never_waits_for_candidate_lifecycle_lock(self):
+        _, generation = self._g1(prediction=1.0)
+        accepted = threading.Event()
+        changes = [
+            {"entity_id": "light.shadow", "state": state, "attributes": {}, "context": {}}
+            for state in ("off", "on")
+        ]
+
+        def receive():
+            for new_state in changes:
+                self.engine.on_state_changed({"entity_id": "light.shadow", "new_state": new_state})
+            accepted.set()
+
+        thread = threading.Thread(target=receive)
+        with self.manager.lock:
+            thread.start()
+            ready = accepted.wait(3)
+        thread.join(timeout=3)
+        self.assertTrue(ready, "Candidate lifecycle lock blocked the state event consumer")
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.manager.drain_candidate_shadow_events(force=True), 1)
+        self.assertEqual(self.manager.candidate_latest_runtime(generation["generation_id"])["current"], 1.0)
+
     def test_passive_candidate_publishes_inference_and_event_reaction_latency(self):
         _, generation = self._g1(prediction=1.0, confidence=.93)
         self.store.update_agent(self.root["id"], {"mode": "paused"})

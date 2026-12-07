@@ -2,7 +2,7 @@
 
 | Brama | Status | Stan dowodów |
 | --- | --- | --- |
-| G01 Asynchroniczny transport WS/REST | IN_PROGRESS | Aktywny odbiór WS i ochrona rewizji REST w testach z zablokowanym konsumentem i opóźnioną ramką. Wolny zapis ręcznej obserwacji i wolne zlecenie Candidate nie zatrzymują następnej zmiany stanu w aktywnym teście. Pozostały rozdział pozostałych konsumentów i pełny cykl REST/WS. |
+| G01 Asynchroniczny transport WS/REST | IN_PROGRESS | Aktywny odbiór WS i ochrona rewizji REST w testach z zablokowanym konsumentem i opóźnioną ramką. Wolny zapis ręcznej obserwacji i wolne zlecenie Candidate nie zatrzymują następnej zmiany stanu w aktywnym teście. Producent pasywnych zdarzeń Candidate nie czeka na blokadę cyklu życia. Pozostały rozdział pozostałych konsumentów i pełny cykl REST/WS. |
 | G02 Ograniczone kolejki i luki | IN_PROGRESS | Testy limitów liczby i bajtów oraz jawnej luki. Przedział znanych pominiętych ramek utrwala się w diagnostyce, zweryfikowanej po ponownym otwarciu bazy. Utrwalone są też obserwowane granice rozłączenia i wznowienia. Candidate odrzuca próbki z nieuzgodnionego stanu i starej epoki. Brakuje powiązania okien trwałych z kwalifikacją i publikacją. |
 | G03 RAM State Store | IN_PROGRESS | Podstawowy status silnika korzysta z istniejącego indeksu konfiguracji RAM. Brakuje spójnego stanu modeli, konfiguracji i generacji. |
 | G04 Zero SQL podczas inferencji | IN_PROGRESS | Leniwa sesja eliminuje samo otwarcie SQLite w ścieżkach bez SQL. Test aktywnego wejścia process_target. Odczyty i zapisy produkcyjnej inferencji nadal wymagają migracji. |
