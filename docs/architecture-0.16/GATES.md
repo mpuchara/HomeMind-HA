@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | G01 Asynchroniczny transport WS/REST | IN_PROGRESS | Aktywny odbiór WS i ochrona rewizji REST w testach z zablokowanym konsumentem i opóźnioną ramką. Pozostał rozdział konsumentów i dowód pełnego cyklu REST/WS. |
 | G02 Ograniczone kolejki i luki | IN_PROGRESS | Testy limitów liczby i bajtów oraz jawnej luki. Brakuje trwałego zasięgu luk i weryfikacji wszystkich ścieżek kwalifikacji. |
-| G03 RAM State Store | OPEN | |
+| G03 RAM State Store | IN_PROGRESS | Podstawowy status silnika korzysta z istniejącego indeksu konfiguracji RAM. Brakuje spójnego stanu modeli, konfiguracji i generacji. |
 | G04 Zero SQL podczas inferencji | OPEN | |
 | G05 Jeden właściciel SQLite | OPEN | |
 | G06 Worker bez zapisu bazy głównej | OPEN | |

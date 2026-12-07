@@ -7,3 +7,5 @@ Aktywna pętla HA przekazuje ramki stanu i komunikaty połączenia do konsumenta
 Przepełnienie sygnalizuje lukę i wymusza ponowne połączenie oraz REST resync. Po błędzie transportu wysyłka Control do urządzenia jest blokowana do uzgodnienia stanu. Statystyki transportu i ostatnia luka są dostępne w statusie runtime. Opcjonalny kolektor uniwersalny otrzymuje sygnał luki w kolejności względem ramek.
 
 Konsument nadal wykonuje złożony łańcuch obsługi. Luka transportu nie jest jeszcze trwałym dowodem o zasięgu używanym przez wszystkie ścieżki treningu i kwalifikacji. [Bramy](GATES.md) · [Ścieżki zapisu](WRITE_PATHS.md) · [Punkt wznowienia](REMAINING_WORK.md)
+
+Podstawowe podsumowanie silnika czyta liczbę agentów i confidence z opublikowanego indeksu RAM. Indeks jest inicjalizowany przez silnik i odświeżany także bez migawki HA. Licznik przed pierwszym odświeżeniem pokazuje 0.

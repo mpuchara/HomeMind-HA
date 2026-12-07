@@ -513,10 +513,12 @@ class Engine(threading.Thread):
         return 0
 
     def status(self):
-        # Never hold the engine lock while waiting on SQLite. This keeps Ingress/UI
-        # responsive during large history imports and avoids lock-order stalls.
         with self.lock:
-            runtime_conf = {aid: rt.get("last_confidence") for aid, rt in self.runtime.items()}
+            agent_count = len(self.all_agent_configs)
+            confidences = [
+                confidence for aid in self.all_agent_configs
+                if (confidence := self.runtime.get(aid, {}).get("last_confidence")) is not None
+            ]
             engine_error = self.error
             last_poll = self.last_poll
             state_count = self.last_state_count
@@ -536,12 +538,6 @@ class Engine(threading.Thread):
             inference_scheduler = dict(self.inference_scheduler)
         universal_observer = getattr(self, "universal_observer", None)
         universal_collector = getattr(self,'universal_training_collector',None)
-        # Status is polled before/through startup and must never aggregate the complete
-        # feedback/experience tables from cold microSD. Detailed per-agent counters are
-        # loaded by /api/agents after readiness; status needs only lightweight configs.
-        agents = STORE.list_agent_configs()
-        confidences = [runtime_conf.get(a["id"]) for a in agents]
-        confidences = [x for x in confidences if x is not None]
         history = self.history_manager.status() if self.history_manager is not None else {"phase": "starting", "archive": {"n": 0, "days": 0, "entities": 0}}
         telemetry = TELEMETRY.snapshot()
         return {
@@ -562,7 +558,7 @@ class Engine(threading.Thread):
             "options": OPTIONS,
             "storage": storage_status(STORE),
             "ha_base_url": HA_BASE_URL,
-            "agent_count": len(agents),
+            "agent_count": agent_count,
             "average_confidence": sum(confidences) / len(confidences) if confidences else 0.0,
             "feedback_count": None,
             "historical_experience_count": None,
@@ -1400,6 +1396,10 @@ class Engine(threading.Thread):
         print(f"Adaptive AI {APP_VERSION} starting; HA={HA_BASE_URL}", flush=True)
         STORE.event(None, "info", "startup", f"Adaptive AI {APP_VERSION} started", None)
         try:
+            self._refresh_agent_index()
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+        try:
             self.refresh_states()
         except Exception as exc:
             self.error = f"{type(exc).__name__}: {exc}"
@@ -1466,6 +1466,10 @@ class Engine(threading.Thread):
                         else:
                             with self.lock:
                                 self.inference_scheduler["idle_skips"] += 1
+
+                else:
+                    # Keep status current even while HA has no state snapshot.
+                    self._refresh_agent_index()
 
                 self._schedule_housekeeping()
                 self._maybe_schedule_state_resync()

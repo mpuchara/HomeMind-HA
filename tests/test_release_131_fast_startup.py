@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import support  # noqa: F401
 import engine as engine_module
 from engine import Engine
 from storage import Store
@@ -100,26 +101,26 @@ class LightweightStatusTests(unittest.TestCase):
         )
         return runtime
 
-    def test_status_never_calls_full_agent_history_aggregates(self):
+    def test_status_reads_prepared_agent_index_without_refreshing_or_accessing_sqlite(self):
         runtime = self.make_engine()
+        runtime.all_agent_configs = {"agent-a": {"id": "agent-a"}}
+        runtime.runtime = {
+            "agent-a": {"last_confidence": 0.8},
+            "deleted-agent": {"last_confidence": 0.2},
+        }
 
-        class FakeStore:
-            def list_agent_configs(self):
-                return [
-                    {
-                        "id": "agent-a",
-                        "enabled": True,
-                        "mode": "shadow",
-                        "training_state": "qualified",
-                    }
-                ]
+        class NoDatabase:
+            def __getattr__(self, attr):
+                if attr == "storage_budget":
+                    return None
+                raise AssertionError(f"status accessed Store.{attr}")
 
-            def list_agents(self):
-                raise AssertionError("status must not run full agent aggregates")
-
-        with patch.object(engine_module, "STORE", FakeStore()):
+        with patch.object(engine_module, "STORE", NoDatabase()), patch.object(
+            runtime, "_refresh_agent_index", side_effect=AssertionError("status refreshed the index")
+        ):
             status = runtime.status()
 
+        self.assertEqual(status["average_confidence"], 0.8)
         self.assertEqual(status["agent_count"], 1)
         self.assertIsNone(status["historical_experience_count"])
         self.assertTrue(status["agent_metrics_deferred"])
