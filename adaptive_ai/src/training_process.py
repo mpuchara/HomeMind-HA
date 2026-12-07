@@ -29,6 +29,10 @@ from training_status_transport import (
     STATUS_ENV, StatusWriter, volatile_status_path, worker_status_path, latest_status,
 )
 
+class WorkerBootstrapRequired(RuntimeError):
+    """Request one fresh parent bootstrap after a retained checkpoint changed."""
+
+
 class WorkerSQLiteBusy(RuntimeError):
     """Native transient lock failure in an isolated, unpublished child."""
     pass
@@ -1213,6 +1217,7 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
     best_progress=tuple(state.get('wal_copy_progress') or (0,0))
     wal_stall_limit=5
     busy_attempts=int(state.get('busy_attempts',0))
+    bootstrap_retried = False
     stop=getattr(history,'stop_event',threading.Event())
     cancel=getattr(history,'job_cancel_event',None)
     def trace_pressure(reason):
@@ -1241,6 +1246,12 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
             result=_run_isolated_training_attempt(history,start_ts,end_ts,job,job_path)
             marker.unlink(missing_ok=True)
             return result
+        except WorkerBootstrapRequired as exc:
+            if bootstrap_retried:
+                from history_recovery import RecoveryUnavailable
+                marker.unlink(missing_ok=True)
+                raise RecoveryUnavailable(str(exc)) from exc
+            bootstrap_retried = True
         except WorkerSQLiteBusy as exc:
             # The failed child has exited; no source connection or publication
             # remains active. Retry the original frozen descriptor, not Recorder.
@@ -1353,6 +1364,42 @@ def _run_isolated_training_attempt_impl(history,start_ts,end_ts,job,job_path):
             history, start_ts, end_ts, job, job_path, live_status_path)
 
 
+def _prepare_parent_generation(history, job, store):
+    from training_generation import prepare_generation
+
+    stop = getattr(history, "stop_event", None)
+    cancel = getattr(history, "job_cancel_event", None)
+
+    def cancelled():
+        return (stop is not None and stop.is_set()) or (cancel is not None and cancel.is_set())
+
+    if cancelled():
+        raise InterruptedError("Parent source boundary preparation cancelled")
+    entities = sorted(training_history_scope(job, store))
+    resource_profile = job.get("resource_profile", {})
+    preparation_options = {**job["options"], **resource_profile.get("worker_options", {})}
+    history.training_process_status = {
+        "state": "starting", "message": "Preparing source boundary in the parent",
+        "training_preparation_active": True,
+    }
+    def progress(**fields):
+        history.training_process_status.update(
+            message=fields.get("message"), preparation=fields.get("preparation"),
+        )
+
+    result = prepare_generation(
+        store.path, _generation_path(job), entities,
+        float(job.get("sequence_start_ts", job["start_ts"])),
+        float(job.get("sequence_target_end_ts", job["end_ts"])),
+        options=preparation_options, cancelled=cancelled, progress=progress,
+        agent_id=str(job["agent_id"]), rebuild=bool(job.get("generation_rebuild")),
+        bootstrap_only=True, restart_stale_history=True, source_store=store,
+    )
+    job["generation_entities"] = entities
+    job["generation_bootstrap_retries"] = int(result["sqlite_busy_retries"])
+    return result
+
+
 def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_path,live_status_path):
     from storage import STORE
     sequence_chunks=job.get('sequence_chunks')
@@ -1365,6 +1412,9 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
     resource_profile["parallel_slots"] = int(parallel_slots)
     resource_profile["parallel_memory_cap_applied"] = bool(parallel_slots > 1)
     job["resource_profile"] = resource_profile
+    job["checksum"] = descriptor_checksum(job)
+    if job.get("training_generation"):
+        _prepare_parent_generation(history, job, STORE)
     # _build_job checksums the semantic descriptor before transport metadata is added.
     # Recompute after adding the non-semantic resource profile so the worker also verifies
     # that its RAM/SQLite limits were not corrupted in transit.
@@ -1597,6 +1647,8 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
                 history.training_process_status["failure_trace"] = result["trace"]
             if (result or {}).get('sqlite_busy') and job.get('training_generation'):
                 raise WorkerSQLiteBusy(detail or 'Isolated worker SQLite contention')
+            if error_type == "TrainingBootstrapRequired":
+                raise WorkerBootstrapRequired(detail or "Training source boundary required")
             if error_type == "StaleTrainingJob":
                 raise StaleTrainingJob(
                     detail or "isolated worker rejected stale training job",
@@ -2030,7 +2082,18 @@ def worker_main(job_path):
 
     transport = StatusWriter(job["status_path"], worker_status_path(),
                              _atomic_json, _canonical)
-    return _worker_main(job, transport)
+    if not job.get("training_generation"):
+        return _worker_main(job, transport)
+    key = "ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY"
+    previous = os.environ.get(key)
+    os.environ[key] = "1"
+    try:
+        return _worker_main(job, transport)
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
 
 
 def _worker_main(job, transport):
@@ -2089,10 +2152,10 @@ def _worker_main(job, transport):
     if job.get('training_generation'):
         _worker_configure_budget().begin(thread_name='adaptive-ai-index-process')
         from history_recovery import prepare_generation, RecoveryUnavailable
+        from training_generation import TrainingBootstrapRequired
         generation_path = str(_generation_path(job))
         boot_status('Preparing consistent training generation', stage='history_recovery')
-        agent = STORE.get_agent_config(str(job['agent_id']))
-        entities = training_history_scope(job, STORE)
+        entities = job.get("generation_entities")
         def recovery_progress(**fields):
             boot_status(fields.get('message', 'Recovering history'), stage='history_recovery',
                                 progress=fields.get('progress'),phase_detail=fields.get('phase_detail'),
@@ -2100,18 +2163,22 @@ def _worker_main(job, transport):
                                 work_unit='selected records',preparation=fields.get('preparation'))
         parent = int(job.get('parent_pid') or 0)
         try:
+            if not isinstance(entities, list):
+                raise TrainingBootstrapRequired('Training worker descriptor has no parent source boundary')
             generation_report = prepare_generation(
                 STORE.path, generation_path, entities,
                 float(job.get('sequence_start_ts', job['start_ts'])),
                 float(job.get('sequence_target_end_ts', job['end_ts'])), options=OPTIONS,
                 agent_id=str(job['agent_id']),
                 rebuild=bool(job.get('generation_rebuild')),
-                restart_stale_history=True,
+                require_bootstrap=True,
                 cancelled=lambda: bool(parent and not _same_process_alive(parent, job.get('parent_start_token'))),
                 progress=recovery_progress,
                 http_gaps=json.loads(STORE.meta_get('training_history_gaps_v1', '[]'))
                     + json.loads(STORE.meta_get('discovery_recorder_gaps_v1', '[]')),
             )
+            generation_report["boundary_owner"] = "parent"
+            generation_report["parent_sqlite_busy_retries"] = int(job.get("generation_bootstrap_retries", 0))
         except Exception as exc:
             write_result(dict(format=RESULT_FORMAT, version=RESULT_VERSION,
                 job_id=job['job_id'], ok=False, error=f'{type(exc).__name__}: {exc}',

@@ -60,6 +60,43 @@ class RealRecoveryTests(unittest.TestCase):
     def recover(self, **kw):
         return prepare_generation(self.source, self.destination, self.entities, 900, 77000, **kw)
 
+    def test_worker_must_use_parent_bootstrap_and_cannot_recreate_stale_fence(self):
+        from training_generation import TrainingBootstrapRequired
+
+        first_source = self.source.read_bytes()
+        with self.assertRaises(TrainingBootstrapRequired):
+            self.recover(require_bootstrap=True)
+        with patch.dict("os.environ", ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY="1"):
+            with self.assertRaises(TrainingBootstrapRequired):
+                self.recover()
+        self.assertEqual(self.source.read_bytes(), first_source)
+        self.assertFalse(self.destination.exists())
+
+        with patch("storage.STORE", self.store):
+            self.assertFalse(self.recover(bootstrap_only=True)["reused"])
+            self.assertTrue(self.recover(bootstrap_only=True)["reused"])
+        with self.store.conn() as connection:
+            connection.execute(
+                "UPDATE entity_history SET state='changed' WHERE entity_id=? AND ts=?",
+                (self.entities[0], 1000),
+            )
+        with self.assertRaisesRegex(TrainingBootstrapRequired, "prefix changed"):
+            self.recover(require_bootstrap=True)
+        self.assertFalse(self.destination.exists())
+
+        with patch("storage.STORE", self.store):
+            restarted = self.recover(bootstrap_only=True, restart_stale_history=True)
+        self.assertFalse(restarted["reused"])
+        self.assertTrue(restarted["stale_history_checkpoint_restarted"])
+        result = self.recover(require_bootstrap=True)
+        self.assertFalse(result["resumed"], "Parent bootstrap does not imply a resumed archive copy")
+        with closing(sqlite3.connect(self.destination)) as connection:
+            row = connection.execute(
+                "SELECT state FROM entity_history WHERE entity_id=? AND ts=?",
+                (self.entities[0], 1000),
+            ).fetchone()
+            self.assertEqual(row, ("changed",))
+
     def test_A_corrupt_index_exact_row_parity(self):
         with self.store.conn() as conn:
             page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='idx_entity_history_ts'").fetchone()[0]

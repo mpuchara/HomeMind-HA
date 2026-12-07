@@ -381,6 +381,31 @@ process._supervise_generation(history,900,77000,job,root/'kill-wait.job.json')
             self.assertEqual(actual.execute('SELECT * FROM entity_history ORDER BY id').fetchall(),expected)
             self.assertEqual(actual.execute('PRAGMA quick_check').fetchone(),('ok',))
 
+    def test_worker_bootstrap_rejection_retries_once_under_parent_supervision(self):
+        import storage
+        import training_process as process
+        from history_recovery import RecoveryUnavailable
+
+        job = {"agent_id": self.fixture.agent["id"], "training_generation": True}
+        root = self.fixture.fixture.root
+        marker = root / "resume.json"
+        history = SimpleNamespace(training_process_status={})
+        invalid = process.WorkerBootstrapRequired("parent prefix changed")
+        with patch.object(storage, "STORE", self.store), patch.object(
+            process, "_resume_path", return_value=marker
+        ):
+            with patch.object(process, "_run_isolated_training_attempt",
+                              side_effect=[invalid, "ok"]) as run:
+                self.assertEqual(process._supervise_generation(history, 900, 77000, job, root / "job.json"), "ok")
+                self.assertEqual(run.call_count, 2)
+                self.assertFalse(marker.exists())
+            with patch.object(process, "_run_isolated_training_attempt",
+                              side_effect=[invalid, invalid]) as run:
+                with self.assertRaisesRegex(RecoveryUnavailable, "parent prefix changed"):
+                    process._supervise_generation(history, 900, 77000, job, root / "job.json")
+                self.assertEqual(run.call_count, 2)
+                self.assertFalse(marker.exists())
+
     def test_11_metadata_and_prefix_share_one_atomic_capture(self):
         import threading
         with self.store.conn() as connection:
@@ -406,12 +431,13 @@ process._supervise_generation(history,900,77000,job,root/'kill-wait.job.json')
             self.assertTrue(done.wait(5),'writer blocked by the pinned metadata reader')
             return original(preparation,connection)
         with patch.object(Preparation,'read_initial_metadata',read_initial):
-            self.fixture.prepare()
+            self.fixture.prepare(bootstrap_only=True, source_store=self.store)
+        self.fixture.prepare(require_bootstrap=True)
         for thread in threads: thread.join(5)
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(errors,[])
         self.assertTrue(done.is_set())
-        with sqlite3.connect(self.fixture.fixture.destination) as connection:
+        with closing(sqlite3.connect(self.fixture.fixture.destination)) as connection:
             self.assertEqual(json.loads(connection.execute("SELECT value FROM app_meta WHERE key='shared_home_model_v1'").fetchone()[0]),dict(version=1))
 
     def test_12_unrelated_model_updates_do_not_invalidate_buffered_models(self):

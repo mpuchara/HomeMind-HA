@@ -21,3 +21,7 @@ Konsument zapisuje moment wykrycia rozłączenia potwierdzonej subskrypcji oraz 
 Wejście inferencji otwiera sesję SQLite dopiero przy pierwszym zwykłym żądaniu SQL. Test aktywnego wejścia `process_target` potwierdza brak otwierania SQLite dla konsumenta pracującego wyłącznie w RAM. Zwykła inferencja produkcyjna nadal zawiera ścieżki SQL. Ręczna blokada i jej źródło zapisują się w jednej transakcji; starszy odroczony zapis nie przywraca zwolnionej blokady.
 
 Dla zadań korzystających z generacji historii worker otwiera bazę źródłową przez `Store.conn` z natywnym SQLite `mode=ro`, aż do podłączenia generacji. Nadal istnieje osobna surowa ścieżka `BEGIN IMMEDIATE` do rejestrowania granicy treningowej w `training_generation.py`.
+
+Proces nadrzędny rejestruje granicę poprzez `Store.conn`, zapisuje ograniczony zestaw metadanych w dotychczasowym checkpoincie, a następnie uruchamia workera. Przypięty odczyt widzi tę samą wersję metadanych po zwolnieniu writera. Worker weryfikuje zachowany prefiks w trybie read-only i nie odtwarza brakującej lub przestarzałej granicy. Przy zmianie między przygotowaniem a startem nadrzędny supervisor może ponowić przygotowanie jeden raz. Sam zapis metadanych nie jest raportowany jako wznowienie kopiowania historii.
+
+Region `history_generations` nadal zawiera dyskową bazę roboczą z kopią historii. Usunięcie tej kopii i współdzielone wejście treningu pozostają osobnym etapem.

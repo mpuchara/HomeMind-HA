@@ -1,4 +1,5 @@
 """0.14.80 contracts for process-isolated historical training."""
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -670,7 +671,7 @@ class ActualWorkerSmoke(unittest.TestCase):
 
     def test_generation_child_completes_with_production_inherited_budget(self):
         result=self.run_worker_fixture(samples=480,corruption_recovery=True,
-                                       qualify=True,inherit_storage_budget=True)
+                                       qualify=True,inherit_storage_budget=True, parent_boundary=True)
         self.assertTrue(result['inherited_storage_budget'])
         self.assertEqual(result['agent_mode'],'shadow')
         self.assertEqual(result['agent_progress'],1.)
@@ -689,7 +690,15 @@ class ActualWorkerSmoke(unittest.TestCase):
             qualify=True,inherit_storage_budget=True,hold_source_writer=True)
         self.assertEqual(result['agent_mode'],'shadow')
         self.assertEqual(result['agent_progress'],1.)
-        self.assertGreater(result['history_recovery']['sqlite_busy_retries'],0)
+        self.assertGreater(result['history_recovery']['parent_sqlite_busy_retries'],0)
+
+    def test_generation_worker_restart_reuses_parent_boundary_and_committed_prefix(self):
+        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
+                                         inherit_storage_budget=True, two_agents=True,
+                                         kill_and_restart=True)
+        self.assertTrue(result["history_recovery"]["resumed"])
+        self.assertEqual(result["history_recovery"]["boundary_owner"], "parent")
+        self.assertEqual(result["agent_mode"], "shadow")
 
     def test_worker_with_corrupt_archive_indexes_keeps_the_same_learned_model(self):
         reference = self.run_worker_fixture(samples=120)
@@ -715,7 +724,8 @@ class ActualWorkerSmoke(unittest.TestCase):
                            corruption_recovery=False, corrupt_table_page=False,
                            two_agents=False, http_gap=False, kill_and_restart=False,
                              expect_unavailable=False, large_noise_rows=0, inherit_storage_budget=False, rich_checkpoints=False,
-                             corrupt_context_provenance=False,hold_source_writer=False):
+                             corrupt_context_provenance=False,hold_source_writer=False,
+                             parent_boundary=False):
         with tempfile.TemporaryDirectory(prefix="hm-worker-smoke-") as root:
             db = Path(root) / "adaptive_ai.db"
             store = Store(db)
@@ -872,6 +882,19 @@ class ActualWorkerSmoke(unittest.TestCase):
             job_path = Path(root) / "job.json"
             job_path.write_text(json.dumps(job), encoding="utf-8")
 
+            def prepare_parent_boundary(descriptor, path, *, status=None, verify_resume=False):
+                import storage
+                import training_process
+                status = status if status is not None else SimpleNamespace()
+                with patch.object(storage, "STORE", store):
+                    first = training_process._prepare_parent_generation(status, descriptor, store)
+                    if verify_resume:
+                        resumed = training_process._prepare_parent_generation(status, descriptor, store)
+                        self.assertFalse(first["reused"])
+                        self.assertTrue(resumed["reused"])
+                descriptor["checksum"] = training_process.descriptor_checksum(descriptor)
+                path.write_text(json.dumps(descriptor), encoding="utf-8")
+
             if corruption_recovery:
                 job['training_generation'] = True
                 job['generation_rebuild'] = True
@@ -893,8 +916,9 @@ class ActualWorkerSmoke(unittest.TestCase):
                     first_job['state_map'] = dict(state_map, **{'switch.healthy': dict(state_map['switch.target'],entity_id='switch.healthy')})
                     first_job['checksum'] = descriptor_checksum(first_job)
                     first_path = Path(root)/'first.job.json'
-                    first_path.write_text(json.dumps(first_job),encoding='utf-8')
-                    env = dict(os.environ, ADAPTIVE_AI_DATA=root, ADAPTIVE_AI_TRAINING_WORKER='1')
+                    prepare_parent_boundary(first_job, first_path)
+                    env = dict(os.environ, ADAPTIVE_AI_DATA=root, ADAPTIVE_AI_TRAINING_WORKER='1',
+                               ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY='1')
                     if inherit_storage_budget:
                         env.update(store.storage_budget.worker_environment())
                     proc = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1]/'adaptive_ai/src/training_process.py'), '--worker',str(first_path)],
@@ -927,7 +951,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                 previous_agent = store.get_agent_config(agent['id'])
 
             if corrupt_table_page:
-                with sqlite3.connect(db) as conn:
+                with closing(sqlite3.connect(db)) as conn, conn:
                     conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
                     size = conn.execute('PRAGMA page_size').fetchone()[0]
                     page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='entity_history'").fetchone()[0]
@@ -953,7 +977,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                     # Target event is intentionally in a separate later payload page.
                     conn.execute("INSERT INTO provenance_events(event_id,contract_version,event_time,received_time,entity_id,source,origin) VALUES('target:0',1,?,?,'switch.target','fixture','user')",(base,base))
                     conn.execute("INSERT INTO provenance_history_links VALUES('switch.target',?,'target:0')",(base,))
-                with sqlite3.connect(db) as conn:
+                with closing(sqlite3.connect(db)) as conn, conn:
                     conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
                     size=conn.execute('PRAGMA page_size').fetchone()[0]
                     page=conn.execute("SELECT rootpage FROM sqlite_master WHERE name='provenance_events'").fetchone()[0]
@@ -965,14 +989,14 @@ class ActualWorkerSmoke(unittest.TestCase):
                 with db.open('r+b') as stream:
                     stream.seek((page-1)*size)
                     stream.write(b'\xff')
-                with sqlite3.connect(db) as conn:
+                with closing(sqlite3.connect(db)) as conn, conn:
                     with self.assertRaises(sqlite3.DatabaseError):
                         conn.execute("SELECT state_json FROM provenance_events WHERE entity_id='binary_sensor.motion'").fetchall()
                     self.assertEqual(conn.execute("SELECT origin FROM provenance_events WHERE entity_id='switch.target'").fetchall(),[('user',)])
 
             if corrupt_archive_indexes:
                 # Modify only disposable index pages after closing SQLite readers.
-                with sqlite3.connect(db) as connection:
+                with closing(sqlite3.connect(db)) as connection, connection:
                     page_size = connection.execute("PRAGMA page_size").fetchone()[0]
                     pages = [row[0] for row in connection.execute(
                         "SELECT rootpage FROM sqlite_master "
@@ -990,6 +1014,10 @@ class ActualWorkerSmoke(unittest.TestCase):
             env["ADAPTIVE_AI_TRAINING_WORKER"] = "1"
             if inherit_storage_budget:
                 env.update(store.storage_budget.worker_environment())
+            if corruption_recovery:
+                env["ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY"] = "1"
+                if not hold_source_writer and not kill_and_restart:
+                    prepare_parent_boundary(job, job_path, verify_resume=parent_boundary)
             worker_args = [training_process.__file__, "--worker", str(job_path)]
             command = [sys.executable, *worker_args]
             if samples > 24:
@@ -1014,6 +1042,8 @@ class ActualWorkerSmoke(unittest.TestCase):
                 store.save_model(agent['id'],healthy_model)
                 previous_model = store.get_model(agent['id'])
                 previous_agent = store.get_agent_config(agent['id'])
+                if corruption_recovery:
+                    prepare_parent_boundary(job, job_path)
                 probe_log = Path(root)/'kill-probe.log'
                 probe_stream = probe_log.open('w',encoding='utf-8')
                 checkpoint_ready=Path(root)/'committed-history-checkpoint'
@@ -1075,7 +1105,8 @@ runpy.run_path(args[0],run_name='__main__')
 
             def write_metadata():
                 try:
-                    with sqlite3.connect(db, timeout=10) as connection, sqlite3.connect(db,timeout=1) as ui:
+                    with closing(sqlite3.connect(db, timeout=10)) as connection, connection, \
+                         closing(sqlite3.connect(db, timeout=1)) as ui, ui:
                         while not writer_stop.wait(.01):
                             began=time.perf_counter()
                             connection.execute(
@@ -1100,21 +1131,18 @@ runpy.run_path(args[0],run_name='__main__')
 
             lock_ready=threading.Event()
             lock_observed=[]
+            parent_status = SimpleNamespace(training_process_status={})
             def hold_writer():
                 try:
-                    with sqlite3.connect(db,timeout=5) as connection:
+                    with closing(sqlite3.connect(db, timeout=5)) as connection, connection:
                         connection.execute('BEGIN IMMEDIATE')
                         connection.execute("INSERT OR REPLACE INTO app_meta VALUES('lock_probe','retained')")
                         lock_ready.set()
                         until=time.monotonic()+30.
                         while not writer_stop.is_set() and time.monotonic()<until:
-                            try:
-                                status=json.loads(Path(job['status_path']).read_text())
-                                if (status.get('preparation') or {}).get('stage')=='Waiting for SQLite':
-                                    lock_observed.append(True)
-                                    break
-                            except (OSError,ValueError):
-                                pass
+                            if (parent_status.training_process_status.get('preparation') or {}).get('stage')=='Waiting for SQLite':
+                                lock_observed.append(True)
+                                break
                             writer_stop.wait(.05)
                 except Exception as exc:
                     writer_errors.append(exc)
@@ -1126,6 +1154,8 @@ runpy.run_path(args[0],run_name='__main__')
             if hold_source_writer:
                 self.assertTrue(lock_ready.wait(5))
             try:
+                if hold_source_writer:
+                    prepare_parent_boundary(job, job_path, status=parent_status)
                 completed = subprocess.run(
                     command,
                     env=env,
@@ -1142,7 +1172,7 @@ runpy.run_path(args[0],run_name='__main__')
                     self.assertFalse(writer.is_alive())
             self.assertEqual(writer_errors, [])
             if hold_source_writer:
-                self.assertTrue(lock_observed,'worker never reported waiting for real SQLite lock')
+                self.assertTrue(lock_observed,'parent never reported waiting for real SQLite lock')
             if realtime_rows:
                 with store.conn() as conn:
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM entity_history WHERE entity_id='sensor.realtime_probe'").fetchone()[0],len(realtime_rows))

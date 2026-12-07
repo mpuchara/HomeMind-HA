@@ -24,3 +24,5 @@ Rozdzielenie manual feedback i ACK: rozszerzony zestaw Windows/Python 3.11 zalic
 Granice subskrypcji, Candidate i aktywny runtime: Windows/Python 3.11, 157 testów i 4 podtesty. Osobne zestawy obejmują leniwą dzierżawę sesji, zgodność SQLite i rollback pary metadanych. Test z focusem na nowe zachowania zaliczył 7 przypadków, w tym zablokowaną persystencję, zwolnienie ręcznej blokady i publikację metadanych po commicie Correct.
 
 Tryb odczytu bazy głównej workera: 6 zaliczonych przypadków, w tym rzeczywisty proces potomny przygotowujący generację z odziedziczonym budżetem produkcyjnym oraz próba niedozwolonego zapisu przez Store.
+
+Granica treningowa w procesie nadrzędnym: 63 testy i 3 podtesty na Windows/Python 3.11 (history_recovery_0156, training_generation_0157, training_wal_0158, release_080). Zestaw obejmuje odmowę odtworzenia granicy przez workera, równoległy zapis Store podczas przypiętego odczytu metadanych, proces potomny pod rzeczywistą kontencją SQLite i wznowienie po przerwaniu po zatwierdzonym prefiksie.

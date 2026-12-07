@@ -5,7 +5,7 @@ All source tables retain their schema in the worker,
 but only documented training dependencies receive rows. Copy checkpoints are
 committed with their rows; they can be reused only for the same source version.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import math
@@ -103,6 +103,11 @@ def advancing_cursor(previous, current, *, table, strategy, rows, job_id, query_
             error='TrainingPreparationNoProgress', table_name=table,
             copy_strategy=strategy, previous_cursor=previous, current_cursor=current,
             payload_rows_fetched=rows, job_id=job_id, query_key=query_key)))
+
+
+class TrainingBootstrapRequired(RecoveryUnavailable):
+    """The supervised worker needs a fresh parent-owned source boundary."""
+
 
 
 class Preparation:
@@ -554,7 +559,29 @@ class Preparation:
         for suffix in ('', '-journal', '-wal', '-shm'):
             Path(str(self.working)+suffix).unlink(missing_ok=True)
 
-    def run(self, http_gaps):
+    @contextmanager
+    def source_writer(self, guard, store):
+        if store is None:
+            # Standalone archive preparation is also used by isolated recovery fixtures.
+            with closing(sqlite3.connect(self.source, timeout=2.0)) as connection:
+                connection.execute('PRAGMA synchronous=NORMAL')
+                page_size = connection.execute('PRAGMA page_size').fetchone()[0]
+                connection.execute(f'PRAGMA max_page_count={max(1, guard.db_limit // page_size)}')
+                connection.row_factory = sqlite3.Row
+                yield connection
+            return
+        if Path(store.path).resolve() != self.source:
+            raise RecoveryUnavailable('Parent Store does not own the training source path')
+        if not store.lock.acquire(timeout=.25):
+            raise sqlite3.OperationalError('database is locked')
+        try:
+            with store.background_sqlite(retryable=False, timeout_ms=2000), store.conn() as connection:
+                yield connection
+        finally:
+            store.lock.release()
+
+    def run(self, http_gaps, *, bootstrap_only=False, require_bootstrap=False, source_store=None):
+        require_bootstrap = require_bootstrap or os.environ.get("ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY") == "1"
         self.destination.parent.mkdir(parents=True,exist_ok=True)
         if self.destination.exists():
             raise RecoveryUnavailable('Training generation already exists')
@@ -573,7 +600,11 @@ class Preparation:
             except ValueError:
                 reusable=False
             if not reusable:
+                if require_bootstrap:
+                    raise TrainingBootstrapRequired('Parent training checkpoint is incomplete')
                 self.discard_checkpoint()
+        if require_bootstrap and not self.working.exists():
+            raise TrainingBootstrapRequired('Parent training checkpoint is missing')
         from training_snapshot import install, capture, validate
         from storage_files import worker_storage_budget
         guard = worker_storage_budget()
@@ -591,6 +622,8 @@ class Preparation:
                 validate(fence,saved['boundary'])
             self.state['boundary']=saved['boundary']
             self.state['source_schema']=saved['source_schema']
+            if bootstrap_only:
+                return {'reused': True, 'boundary_owner': 'parent'}
         else:
             # Registering the bounded fence IS a source metadata write. It uses
             # ordinary source admission/page limits; read-only resume does not.
@@ -598,50 +631,47 @@ class Preparation:
             guard=worker_storage_budget()
             if guard.check(refresh=True)!='normal':
                 raise guard.pressure()
-            with closing(sqlite3.connect(self.source,timeout=2.)) as fence, \
-                    closing(sqlite3.connect(self.source.as_uri()+'?mode=ro',uri=True,timeout=.2)) as metadata:
-                fence.execute('PRAGMA synchronous=NORMAL')
-                page_size=fence.execute('PRAGMA page_size').fetchone()[0]
-                fence.execute(f'PRAGMA max_page_count={max(1,guard.db_limit//page_size)}')
-                fence.row_factory=sqlite3.Row
+            with closing(sqlite3.connect(self.source.as_uri()+'?mode=ro',uri=True,timeout=.2)) as metadata:
                 metadata.row_factory=sqlite3.Row
-                wal_mode=fence.execute('PRAGMA journal_mode').fetchone()[0]=='wal'
-                # Acquire the writer slot before any reads/ledger writes, avoiding
-                # a deferred read->write upgrade (SQLITE_BUSY_SNAPSHOT).
-                # Install and capture must use one transaction, not two acquisitions.
-                fence.execute('BEGIN IMMEDIATE')
-                snapshot_started=time.perf_counter()
-                try:
-                    install(fence)
-                    self.src=fence
-                    if self.agent_id:
-                        target=fence.execute('SELECT target_entity FROM agents WHERE id=?',(self.agent_id,)).fetchone()
-                        if target is None:
-                            raise RecoveryUnavailable('Selected agent is missing')
-                        self.target_entities=[target[0]]
-                    self.state['boundary']=capture(fence,self.end,self.entities,
-                        entity_scopes={'provenance_events':self.target_entities,
-                                       'provenance_history_links':self.target_entities},
-                        start_ts=self.start, owner=self.agent_id)
-                    self.state['source_schema']=[dict(row) for row in fence.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB '__training_*'").fetchall()]
-                    self.agent_ids=[row[0] for row in fence.execute('SELECT id FROM agents WHERE target_entity=(SELECT target_entity FROM agents WHERE id=?)',(self.agent_id,))] if self.agent_id else []
-                    if wal_mode:
-                        # Establish the committed reader snapshot while the writer
-                        # slot still excludes concurrent mutations. Only internal
-                        # fence metadata differs between the two views.
-                        metadata.execute('BEGIN')
-                        with closing(metadata.execute('SELECT 1 FROM sqlite_master LIMIT 1')) as cursor:
-                            cursor.fetchone()
-                    else:
-                        self.initial_metadata=self.read_initial_metadata(fence)
-                    fence.commit()
-                    self.snapshot_max_seconds=max(self.snapshot_max_seconds,time.perf_counter()-snapshot_started)
-                except Exception:
-                    fence.rollback()
-                    raise
+                with self.source_writer(guard, source_store) as fence:
+                    wal_mode=fence.execute('PRAGMA journal_mode').fetchone()[0]=='wal'
+                    # Acquire the writer slot before any reads/ledger writes, avoiding
+                    # a deferred read->write upgrade (SQLITE_BUSY_SNAPSHOT).
+                    # Install and capture must use one transaction, not two acquisitions.
+                    fence.execute('BEGIN IMMEDIATE')
+                    snapshot_started=time.perf_counter()
+                    try:
+                        install(fence)
+                        self.src=fence
+                        if self.agent_id:
+                            target=fence.execute('SELECT target_entity FROM agents WHERE id=?',(self.agent_id,)).fetchone()
+                            if target is None:
+                                raise RecoveryUnavailable('Selected agent is missing')
+                            self.target_entities=[target[0]]
+                        self.state['boundary']=capture(fence,self.end,self.entities,
+                            entity_scopes={'provenance_events':self.target_entities,
+                                           'provenance_history_links':self.target_entities},
+                            start_ts=self.start, owner=self.agent_id)
+                        self.state['source_schema']=[dict(row) for row in fence.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB '__training_*'").fetchall()]
+                        self.agent_ids=[row[0] for row in fence.execute('SELECT id FROM agents WHERE target_entity=(SELECT target_entity FROM agents WHERE id=?)',(self.agent_id,))] if self.agent_id else []
+                        if wal_mode:
+                            # Establish the committed reader snapshot while the writer
+                            # slot still excludes concurrent mutations. Only internal
+                            # fence metadata differs between the two views.
+                            metadata.execute('BEGIN')
+                            with closing(metadata.execute('SELECT 1 FROM sqlite_master LIMIT 1')) as cursor:
+                                cursor.fetchone()
+                        else:
+                            self.initial_metadata=self.read_initial_metadata(fence)
+                        fence.commit()
+                        self.snapshot_max_seconds=max(self.snapshot_max_seconds,time.perf_counter()-snapshot_started)
+                    except Exception:
+                        fence.rollback()
+                        raise
                 if wal_mode:
                     self.failure_stage='initial_metadata_snapshot'
-                    # Close the pinned reader before opening or copying scratch.
+                    # Resolve table plans against the same pinned reader as the rows.
+                    self.src = metadata
                     self.initial_metadata=self.read_initial_metadata(metadata)
         self.failure_stage='open_generation'
         self.source_signature=signature(self.source)
@@ -710,7 +740,8 @@ class Preparation:
                 if self.state['identity']!=self.identity:
                     raise RecoveryUnavailable('Preparation checkpoint source mismatch')
                 self.record_durable_copy_progress()
-                self.resumed = True
+                self.resumed = not self.state.pop("parent_bootstrap_pending", False)
+                self.snapshot_max_seconds = float(self.state.get("snapshot_max_seconds", 0))
                 if self.dst.execute("SELECT 1 FROM sqlite_master WHERE name='recovery_manifest'").fetchone():
                     ready=json.loads(self.dst.execute('SELECT payload FROM recovery_manifest').fetchone()[0])
                     self.begin_operation('Validate retained generation (quick_check)')
@@ -757,10 +788,15 @@ class Preparation:
                     self.save()
                     self.emit(name,strategy,True)
                 self.state['bootstrap_complete']=True
+                self.state['snapshot_max_seconds'] = self.snapshot_max_seconds
+                if bootstrap_only:
+                    self.state['parent_bootstrap_pending'] = True
                 self.save()
                 self.initial_metadata=None
                 initial.clear()
                 rows=batch=None
+            if bootstrap_only:
+                return {'reused': False, 'boundary_owner': 'parent'}
             if self.agent_id:
                 self.agent_ids=[r[0] for r in self.dst.execute('SELECT id FROM agents WHERE target_entity=(SELECT target_entity FROM agents WHERE id=?)',(self.agent_id,))]
                 target=self.dst.execute('SELECT target_entity FROM agents WHERE id=?',(self.agent_id,)).fetchone()
@@ -1192,7 +1228,8 @@ class Preparation:
 
 def prepare_generation(source,destination,entities,start,end,*,options=None,cancelled=lambda:False,
                        progress=lambda **kw:None,http_gaps=(),agent_id=None,rebuild=False,
-                       restart_stale_history=False):
+                       restart_stale_history=False, bootstrap_only=False, require_bootstrap=False,
+                       source_store=None):
     # A retry closes its connections before waiting or opening another snapshot.
     entities=tuple(entities)
     deadline=None
@@ -1202,13 +1239,17 @@ def prepare_generation(source,destination,entities,start,end,*,options=None,canc
     while True:
         preparation = Preparation(source,destination,entities,start,end,options,cancelled,progress,agent_id,rebuild)
         try:
-            report=preparation.run(http_gaps)
+            report=preparation.run(http_gaps, bootstrap_only=bootstrap_only,
+                                   require_bootstrap=require_bootstrap, source_store=source_store)
             report['sqlite_busy_retries']=retries
             report['sqlite_busy_wait_seconds']=round(busy_wait_seconds,3)
             if restarted_history:
                 report['stale_history_checkpoint_restarted'] = True
             return report
         except TrainingInputChanged as exc:
+            if (require_bootstrap and exc.table == HISTORY_EVENTS
+                    and preparation.failure_stage == 'validate_retained_prefix'):
+                raise TrainingBootstrapRequired('Parent training history prefix changed before worker start') from exc
             if (not restart_stale_history or restarted_history or exc.table != HISTORY_EVENTS
                     or preparation.failure_stage != 'validate_retained_prefix'):
                 raise

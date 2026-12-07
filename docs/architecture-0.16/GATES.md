@@ -7,7 +7,7 @@
 | G03 RAM State Store | IN_PROGRESS | Podstawowy status silnika korzysta z istniejącego indeksu konfiguracji RAM. Brakuje spójnego stanu modeli, konfiguracji i generacji. |
 | G04 Zero SQL podczas inferencji | IN_PROGRESS | Leniwa sesja eliminuje samo otwarcie SQLite w ścieżkach bez SQL. Test aktywnego wejścia process_target. Odczyty i zapisy produkcyjnej inferencji nadal wymagają migracji. |
 | G05 Jeden właściciel SQLite | OPEN | |
-| G06 Worker bez zapisu bazy głównej | IN_PROGRESS | Główna baza otwierana w mode=ro przez Store workera generacji. Surowa rejestracja granicy w bazie źródłowej pozostaje do przeniesienia do procesu nadrzędnego. |
+| G06 Worker bez zapisu bazy głównej | PASS | Ścieżka produkcyjna generacji rejestruje granicę i utrwala metadane w procesie nadrzędnym. Worker odczytuje bazę główną w mode=ro i odmawia odtworzenia granicy. Dowody: rzeczywisty proces potomny, kontencja SQLite, przerwanie i wznowienie, odrzucenie zmienionego prefiksu. |
 | G07 Zero dyskowych baz roboczych | OPEN | |
 | G08 Współdzielona historia | OPEN | |
 | G09 Porcjowany replay | OPEN | |
