@@ -97,6 +97,33 @@ class RealRecoveryTests(unittest.TestCase):
             ).fetchone()
             self.assertEqual(row, ("changed",))
 
+    def test_empty_rebuild_target_stops_before_copying_its_context(self):
+        from training_generation import Preparation
+
+        target = 'switch.unobserved'
+        configured = self.store.create_agent(support.agent(target_entity=target))
+        self.store.archive_batch([(target, 850, 'off', {}, None, 'ha_history_full')])
+        entities = self.entities + [target]
+        args = (self.source, self.destination, entities, 900, 77000)
+        options = dict(agent_id=configured['id'], rebuild=True)
+        with patch("storage.STORE", self.store):
+            prepare_generation(*args, **options, bootstrap_only=True, source_store=self.store)
+
+        visited = []
+        copy = Preparation.copy
+
+        def watch(preparation, table, *args, **kwargs):
+            key = kwargs.get('query_key')
+            if table == 'entity_history' and key:
+                visited.append(key)
+            return copy(preparation, table, *args, **kwargs)
+
+        with patch.object(Preparation, 'copy', watch):
+            with self.assertRaisesRegex(RecoveryUnavailable, 'no target receipts for switch.unobserved'):
+                prepare_generation(*args, **options, require_bootstrap=True)
+        self.assertEqual(visited, ['history:switch.unobserved'])
+        self.assertFalse(self.destination.exists())
+
     def test_A_corrupt_index_exact_row_parity(self):
         with self.store.conn() as conn:
             page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='idx_entity_history_ts'").fetchone()[0]

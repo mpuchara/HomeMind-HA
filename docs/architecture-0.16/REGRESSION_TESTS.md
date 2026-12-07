@@ -26,3 +26,5 @@ Granice subskrypcji, Candidate i aktywny runtime: Windows/Python 3.11, 157 test�
 Tryb odczytu bazy głównej workera: 6 zaliczonych przypadków, w tym rzeczywisty proces potomny przygotowujący generację z odziedziczonym budżetem produkcyjnym oraz próba niedozwolonego zapisu przez Store.
 
 Granica treningowa w procesie nadrzędnym: 63 testy i 3 podtesty na Windows/Python 3.11 (history_recovery_0156, training_generation_0157, training_wal_0158, release_080). Zestaw obejmuje odmowę odtworzenia granicy przez workera, równoległy zapis Store podczas przypiętego odczytu metadanych, proces potomny pod rzeczywistą kontencją SQLite i wznowienie po przerwaniu po zatwierdzonym prefiksie.
+
+Kolejność przygotowania Rebuild: 64 testy i 3 podtesty Windows/Python 3.11. Regresja sprawdza istniejącą historię kontekstu i pojedynczy causal seed przy pustym oknie urządzenia; kopiowanie historii kontekstu nie rozpoczyna się.

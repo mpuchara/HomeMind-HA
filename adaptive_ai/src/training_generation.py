@@ -837,9 +837,12 @@ class Preparation:
             if self.agent_id:
                 report['neural_fingerprint'] = self.state.get('neural_fingerprint')
             failed = []
-            for entity in self.entities:
+            targets = set(self.target_entities) & set(self.entities)
+            ordered_entities = sorted(self.entities, key=lambda entity: (entity not in targets, entity))
+            for entity in ordered_entities:
+                query_key = 'history:' + entity
                 try:
-                    self.copy('entity_history','entity_id=? AND ts>=? AND ts<=?',(entity,self.start,self.end),query_key='history:'+entity,
+                    self.copy('entity_history','entity_id=? AND ts>=? AND ts<=?',(entity,self.start,self.end),query_key=query_key,
                               history=True,key='ts,id',strategy='entity_time_keyset')
                 except sqlite3.DatabaseError as exc:
                     if not is_sqlite_corruption(exc):
@@ -847,6 +850,15 @@ class Preparation:
                     failed.append(entity)
                     report.update(archive_status='ARCHIVE_CORRUPTED',sqlite_errorcode=getattr(exc,'sqlite_errorcode',None),
                                   sqlite_errorname=getattr(exc,'sqlite_errorname',None),recovery_strategy='selected_covering_keys')
+                else:
+                    # Only a successfully read, empty target interval is conclusive.
+                    # Corrupt paths still go through recovery, and Resume may have
+                    # existing experience. A causal seed alone cannot complete a dwell.
+                    if (require_bootstrap and self.rebuild and self.agent_id and entity in targets
+                            and self.state['queries'][query_key]['last'] is None):
+                        raise RecoveryUnavailable(
+                            f'History quality insufficient: no target receipts for {entity} in the replay interval'
+                        )
             self.save()
             if failed:
                 self.recover(failed,report)

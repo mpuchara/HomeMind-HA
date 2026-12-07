@@ -25,3 +25,5 @@ Dla zadań korzystających z generacji historii worker otwiera bazę źródłow�
 Proces nadrzędny rejestruje granicę poprzez `Store.conn`, zapisuje ograniczony zestaw metadanych w dotychczasowym checkpoincie, a następnie uruchamia workera. Przypięty odczyt widzi tę samą wersję metadanych po zwolnieniu writera. Worker weryfikuje zachowany prefiks w trybie read-only i nie odtwarza brakującej lub przestarzałej granicy. Przy zmianie między przygotowaniem a startem nadrzędny supervisor może ponowić przygotowanie jeden raz. Sam zapis metadanych nie jest raportowany jako wznowienie kopiowania historii.
 
 Region `history_generations` nadal zawiera dyskową bazę roboczą z kopią historii. Usunięcie tej kopii i współdzielone wejście treningu pozostają osobnym etapem.
+
+Przygotowanie historii kopiuje najpierw rekordy urządzenia docelowego. W Rebuild brak rekordów w poprawnie odczytanym, zamrożonym oknie zatrzymuje próbę przed kopiowaniem historii kontekstu. Pojedynczy causal seed sprzed okna nie jest dowodem nowej obserwacji. Resume i ścieżka odzyskiwania uszkodzonych danych zachowują dotychczasowe zasady.
