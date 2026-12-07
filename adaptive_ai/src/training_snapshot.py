@@ -303,6 +303,46 @@ def capture(connection, end_ts, entities=None, entity_scopes=None, *, start_ts=N
     return result
 
 
+@contextmanager
+def archive_entity_snapshot(connection, boundary, table, entity):
+    """Check one entity fence in the same short read snapshot as its payload."""
+    expected = boundary.get("tables", {}).get(table)
+    kind, fences = WINDOWS.get(table, (None, None))
+    window = boundary.get(kind + "_window") if kind else None
+    scoped = boundary.get("entity_scope", {}).get(table)
+    if entity is None or expected is None or (window is None and scoped is None):
+        yield
+        return
+
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        if window is not None:
+            floor_clause = " AND start_ts=?" if table == FEATURE_EVENTS else ""
+            floors = (window["start_ts"],) if floor_clause else ()
+            row = connection.execute(
+                f"SELECT operation FROM {fences} WHERE entity_id=? AND owner=? "
+                f"AND token=? AND boundary=? AND end_ts=?{floor_clause}",
+                (entity, window["owner"], window["token"], expected["upper"], boundary["end_ts"], *floors),
+            ).fetchone()
+            if row is None or row[0] is not None:
+                reason = "window superseded" if row is None else str(row[0])
+                raise TrainingInputChanged(table, f"{reason}; entity={entity}")
+        else:
+            row = connection.execute(
+                "SELECT epoch,boundary,end_ts FROM __training_entity_prefix_versions "
+                "WHERE table_name=? AND entity_id=?", (table, entity),
+            ).fetchone()
+            if (row is None or row[0] != scoped.get(entity)
+                    or row[1] < expected["upper"] or row[2] < boundary["end_ts"]):
+                raise TrainingInputChanged(table, f"entity={entity}")
+        yield
+    finally:
+        if owns_snapshot:
+            connection.rollback()
+
+
 def validate(connection, boundary):
     if schema_manifest(connection,boundary['schema'])!=boundary['schema']:
         raise RuntimeError('Training source schema/guards changed; previous model retained')

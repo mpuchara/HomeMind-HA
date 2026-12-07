@@ -130,6 +130,55 @@ class TrainingWALTests(unittest.TestCase):
         with self.store.conn() as conn, self.assertRaisesRegex(RuntimeError,'prefix changed'):
             validate(conn,boundary)
 
+    def test_page_uses_same_read_snapshot_as_entity_fence(self):
+        from archive_reads import open_archive_reader
+        from training_snapshot import TrainingInputChanged, archive_entity_snapshot, install
+
+        entity = "switch.target"
+        with self.store.conn() as writer:
+            row = writer.execute(
+                "SELECT id,state FROM entity_history WHERE entity_id=? AND ts>=? ORDER BY ts LIMIT 1",
+                (entity, 900),
+            ).fetchone()
+            payload_id, original = tuple(row)
+            install(writer)
+            boundary = capture(writer, 77000, [entity], start_ts=900, owner=self.fixture.agent["id"])
+
+        with closing(open_archive_reader(self.store.path)) as reader:
+            with archive_entity_snapshot(reader, boundary, "entity_history", entity):
+                with self.store.conn() as writer:
+                    writer.execute("UPDATE entity_history SET state='changed' WHERE id=?", (payload_id,))
+                actual = reader.execute("SELECT state FROM entity_history WHERE id=?", (payload_id,)).fetchone()
+                self.assertEqual(actual[0], original)
+            self.assertFalse(reader.in_transaction)
+            with self.assertRaisesRegex(TrainingInputChanged, "entity=switch.target"):
+                with archive_entity_snapshot(reader, boundary, "entity_history", entity):
+                    self.fail("a stale page passed the fence")
+            self.assertFalse(reader.in_transaction)
+
+    def test_copy_rejects_next_page_before_fetching_mutated_prefix(self):
+        from training_snapshot import TrainingInputChanged
+
+        original_read = Preparation.read_page
+        history_pages = []
+
+        def mutate_after_first_page(preparation, cursor, count):
+            result = original_read(preparation, cursor, count)
+            if preparation.failure_stage == "copy:history:switch.target" and result[0]:
+                history_pages.append(len(result[0]))
+                if len(history_pages) == 1:
+                    self.assertTrue(preparation.src.in_transaction)
+                    with self.store.conn() as writer:
+                        writer.execute("UPDATE entity_history SET state='changed' WHERE id=?",
+                                       (result[0][0]["id"],))
+            return result
+
+        with patch.object(Preparation, "read_page", mutate_after_first_page):
+            with self.assertRaisesRegex(TrainingInputChanged, "entity=switch.target"):
+                self.fixture.prepare()
+        self.assertEqual(len(history_pages), 1)
+        self.assertFalse(self.fixture.fixture.destination.exists())
+
     def test_04_resume_rejects_mutated_prefix_after_worker_exit(self):
         stop=[]
         def progress(**fields):

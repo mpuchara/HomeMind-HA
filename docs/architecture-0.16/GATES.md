@@ -10,7 +10,7 @@
 | G06 Worker bez zapisu bazy głównej | PASS | Ścieżka produkcyjna generacji rejestruje granicę i utrwala metadane w procesie nadrzędnym. Worker odczytuje bazę główną w mode=ro i odmawia odtworzenia granicy. Dowody: rzeczywisty proces potomny, kontencja SQLite, przerwanie i wznowienie, odrzucenie zmienionego prefiksu. |
 | G07 Zero dyskowych baz roboczych | OPEN | |
 | G08 Współdzielona historia | OPEN | |
-| G09 Porcjowany replay | IN_PROGRESS | Produkcyjny sterownik replay ma porcje z limitami rekordów i bajtów, zamyka migawkę między porcjami i zachowuje kolejność. Testy obejmują causal seed, late receipts, rewind i awaryjny odczyt poza RAM. Do domknięcia pozostaje podłączenie wspólnej historii. |
+| G09 Porcjowany replay | IN_PROGRESS | Produkcyjny sterownik replay ma porcje z limitami rekordów i bajtów, zamyka migawkę między porcjami i zachowuje kolejność. Testy obejmują causal seed, late receipts, rewind i awaryjny odczyt poza RAM. Porcje historii, causal seed i provenance są czytane w migawce z walidacją granicy encji. Test modyfikuje aktywny prefiks pomiędzy stronami. Do domknięcia pozostaje podłączenie wspólnej historii bez kopii. |
 | G10 Atomowa aktywacja generacji | OPEN | |
 | G11 Correct i Candidate | OPEN | |
 | G12 Bezpieczeństwo Control | IN_PROGRESS | Test awarii sesji transportu na granicy wywołania HA. Brakuje pełnych scenariuszy przeciążenia i akceptacji Control. |

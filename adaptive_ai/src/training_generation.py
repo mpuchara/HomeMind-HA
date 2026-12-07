@@ -18,7 +18,7 @@ import time
 from history_recovery import CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint, correct_predicate
 from sqlite_background import is_sqlite_corruption, is_sqlite_busy
 from training_budget import TRAINING_BUDGET
-from training_snapshot import HISTORY_EVENTS, TrainingInputChanged
+from training_snapshot import HISTORY_EVENTS, TrainingInputChanged, archive_entity_snapshot
 from storage_budget import StoragePressure
 
 CONTRACT = 'training-history-generation-v7'
@@ -374,7 +374,7 @@ class Preparation:
                 size += row_size
         return rows, size, fetched
 
-    def copy(self, table, predicate='', params=(), *, query_key=None, history=False, key='rowid', checkpoint=True, strategy='scoped_sql', physical=False):
+    def copy(self, table, predicate='', params=(), *, query_key=None, history=False, key='rowid', checkpoint=True, strategy='scoped_sql', physical=False, fence_entity=None):
         """Keyset paging uses the source's entity/time or agent index, before decoding."""
         query_key = query_key or table
         self.failure_stage='copy:'+query_key
@@ -407,8 +407,9 @@ class Preparation:
                     where.append('rowid>?'); values.append(last)
             extra = '' if key == 'ts,id' else 'rowid AS __copy_rowid,'
             sql = f'SELECT {extra}* FROM {quote(table)}'+(' NOT INDEXED' if physical else '')+(' WHERE '+' AND '.join(where) if where else '')+f' ORDER BY {key} LIMIT {page_limit}'
-            with closing(self.sql(self.src,'execute',sql,values)) as cursor:
-                batch, size, fetched = self.read_page(cursor,page_limit)
+            with archive_entity_snapshot(self.src, self.state.get('boundary', {}), table, fence_entity):
+                with closing(self.sql(self.src,'execute',sql,values)) as cursor:
+                    batch, size, fetched = self.read_page(cursor,page_limit)
             if not batch:
                 if checkpoint:
                     self.state['queries'][query_key] = dict(done=True,last=last)
@@ -843,7 +844,7 @@ class Preparation:
                 query_key = 'history:' + entity
                 try:
                     self.copy('entity_history','entity_id=? AND ts>=? AND ts<=?',(entity,self.start,self.end),query_key=query_key,
-                              history=True,key='ts,id',strategy='entity_time_keyset')
+                              history=True,key='ts,id',strategy='entity_time_keyset',fence_entity=entity)
                 except sqlite3.DatabaseError as exc:
                     if not is_sqlite_corruption(exc):
                         raise
@@ -871,7 +872,7 @@ class Preparation:
                     self.copy('entity_history',
                         'entity_id=? AND id=(SELECT id FROM entity_history WHERE entity_id=? AND ts<? AND rowid<=? ORDER BY ts DESC,id DESC LIMIT 1)',
                         (entity,entity,self.start,upper),query_key='seed:'+entity,
-                        history=True,key='ts,id',strategy='entity_time_keyset')
+                        history=True,key='ts,id',strategy='entity_time_keyset',fence_entity=entity)
                 except sqlite3.DatabaseError as exc:
                     if not is_sqlite_corruption(exc):
                         raise
@@ -985,7 +986,7 @@ class Preparation:
         predicate='entity_id=? AND event_time>=? AND event_time<=?'
         params=(entity,lo,hi)
         try:
-            self.copy(table,predicate,params,query_key=key,key='event_time,rowid',strategy='entity_time_keyset')
+            self.copy(table,predicate,params,query_key=key,key='event_time,rowid',strategy='entity_time_keyset',fence_entity=entity)
             return
         except sqlite3.DatabaseError as exc:
             if not is_sqlite_corruption(exc):
@@ -1004,7 +1005,7 @@ class Preparation:
             recovery['strategy']='physical_rowid'
             try:
                 self.copy(table,predicate,params,query_key=key+':physical',key='rowid',
-                          strategy='entity_time_keyset',physical=True)
+                          strategy='entity_time_keyset',physical=True,fence_entity=entity)
             except sqlite3.DatabaseError as physical_error:
                 if not is_sqlite_corruption(physical_error):
                     raise
@@ -1038,8 +1039,9 @@ class Preparation:
                 raise RecoveryUnavailable('Metadata recovery attempt budget exhausted; previous model retained')
             marks=','.join('?' for _ in keys)
             try:
-                with closing(self.sql(self.src,'execute',f'SELECT rowid AS __copy_rowid,* FROM {quote(table)} NOT INDEXED WHERE rowid IN ({marks}) ORDER BY rowid',[k[0] for k in keys])) as cursor:
-                    rows,size,_=self.read_page(cursor,len(keys))
+                with archive_entity_snapshot(self.src, self.state['boundary'], table, entity):
+                    with closing(self.sql(self.src,'execute',f'SELECT rowid AS __copy_rowid,* FROM {quote(table)} NOT INDEXED WHERE rowid IN ({marks}) ORDER BY rowid',[k[0] for k in keys])) as cursor:
+                        rows,size,_=self.read_page(cursor,len(keys))
                 if len(rows)!=len(keys):
                     if len(keys)>1:
                         mid=len(keys)//2
@@ -1085,8 +1087,9 @@ class Preparation:
                     self.checkpoint()
                     after=' AND (event_time,rowid)>(?,?)' if last else ''
                     args=(entity,lo,hi,upper)+tuple(last or ())
-                    with closing(self.sql(self.src,'execute',f'SELECT rowid,event_time FROM {quote(table)} INDEXED BY {quote(index)} WHERE entity_id=? AND event_time>=? AND event_time<=? AND rowid<=?'+after+' ORDER BY event_time,rowid LIMIT 128',args)) as cursor:
-                        batch=self.sql(cursor,'fetchall')
+                    with archive_entity_snapshot(self.src, self.state['boundary'], table, entity):
+                        with closing(self.sql(self.src,'execute',f'SELECT rowid,event_time FROM {quote(table)} INDEXED BY {quote(index)} WHERE entity_id=? AND event_time>=? AND event_time<=? AND rowid<=?'+after+' ORDER BY event_time,rowid LIMIT 128',args)) as cursor:
+                            batch=self.sql(cursor,'fetchall')
                     if not batch:
                         return
                     next_cursor=(float(batch[-1][1]),int(batch[-1][0]))
