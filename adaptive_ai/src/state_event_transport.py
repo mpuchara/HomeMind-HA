@@ -27,7 +27,7 @@ class StateEventTransport:
         with self.condition:
             if self.closed:
                 return False
-            if (self.unreported_gap is not None
+            if (self.failed or self.unreported_gap is not None
                     or len(self.pending) + self.inflight >= self.records
                     or self.bytes_pending + size > self.bytes_limit):
                 self._mark_gap("state_event_queue_overflow")
@@ -73,20 +73,29 @@ class StateEventTransport:
         self.worker.join(timeout=10)
 
     def _run(self):
-        try:
-            with self.session():
-                self._drain()
-        except Exception as exc:
-            reason = f"state event consumer unavailable: {type(exc).__name__}: {exc}"
-            with self.condition:
-                self.last_gap = reason
-                self.failed = True
-                self.closed = True
-                self.gaps += max(1, len(self.pending) + self.inflight)
-                self.pending.clear()
-                self.bytes_pending = self.inflight = 0
-                self.condition.notify_all()
-            self.report_gap(reason)
+        while True:
+            try:
+                with self.session():
+                    with self.condition:
+                        self.failed = False
+                        self.condition.notify_all()
+                    self._drain()
+                return
+            except Exception as exc:
+                reason = f"state event consumer unavailable: {type(exc).__name__}: {exc}"
+                with self.condition:
+                    self.last_gap = reason
+                    self.failed = True
+                    abandoned = len(self.pending) + self.inflight
+                    self.gaps += max(1, abandoned)
+                    self.completed += abandoned
+                    self.pending.clear()
+                    self.bytes_pending = self.inflight = 0
+                    self.condition.notify_all()
+                self.report_gap(reason)
+                with self.condition:
+                    if self.condition.wait_for(lambda: self.closed, timeout=2):
+                        return
 
     def _drain(self):
         while True:

@@ -37,8 +37,10 @@ class HASession165Tests(unittest.TestCase):
         self.directory.cleanup()
 
     def connect(self, *args, **kwargs):
+        current = threading.current_thread()
+        self.assertIsNot(current, self.stream, "WebSocket receipt opened SQLite")
         connection = self.original_connect(*args, **kwargs)
-        if threading.current_thread() is self.stream.transport.worker:
+        if current is self.stream.transport.worker:
             self.connections.append(connection)
         return connection
 

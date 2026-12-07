@@ -153,9 +153,12 @@ def test_consumer_session_failure_is_visible_and_blocks_control():
     executor = Executor(engine)
     stream.transport.session = unavailable_session
     stream.transport.worker.start()
-    stream.transport.worker.join(timeout=5)
+    try:
+        assert engine.wake_event.wait(5)
+        assert stream.transport.snapshot()["failed"]
+    finally:
+        stream.transport.close()
     assert not stream.transport.worker.is_alive()
-    assert stream.transport.snapshot()["failed"]
     assert stream.transport.snapshot()["lost"] == 1
     assert engine.state_resync_urgent
     assert "database unavailable" in engine.ws_error
@@ -167,3 +170,35 @@ def test_consumer_session_failure_is_visible_and_blocks_control():
         else:
             raise AssertionError("Control dispatched during a transport failure")
         service.assert_not_called()
+
+def test_consumer_reopens_session_after_transient_failure():
+    from contextlib import contextmanager
+
+    engine = FakeEngine()
+    stream = HAEventStream(engine)
+    failed = threading.Event()
+    calls = []
+
+    @contextmanager
+    def flaky_session():
+        if not failed.is_set():
+            failed.set()
+            raise OSError("transient database failure")
+        yield
+
+    stream.transport.session = flaky_session
+    engine.on_state_changed = calls.append
+    stream.transport.worker.start()
+    try:
+        assert engine.wake_event.wait(5)
+        with stream.transport.condition:
+            assert stream.transport.condition.wait_for(
+                lambda: not stream.transport.failed, timeout=5
+            )
+        assert stream.transport.checkpoint() == (0, 1)
+        assert stream.transport.offer("connection", (True, 1.0), 1)
+        assert stream.transport.wait_through(1, timeout=5)
+        assert not calls
+        assert engine.state_resync_urgent
+    finally:
+        stream.transport.close()
