@@ -10,3 +10,5 @@
 | Maintenance | wal_checkpoint i storage_retention rejestrują i wykonują operacje SQLite swoimi ścieżkami. |
 
 To mapa punktów wejścia. Przed domknięciem koordynatora trzeba policzyć wszystkie rzeczywiste połączenia i mutacje, także w procesie potomnym, startupie i odzyskiwaniu.
+
+WebSocket przekazuje ramki do `StateEventTransport`. Sesja używana przez złożony łańcuch konsumentów jest własnością jego wątku. To przeniesienie punktu wykonania SQL. Tabela nadal opisuje niezależne mutacje, które trzeba scentralizować.

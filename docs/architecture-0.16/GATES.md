@@ -1,0 +1,22 @@
+# Bramy 0.16
+
+| Brama | Status | Stan dowodów |
+| --- | --- | --- |
+| G01 Asynchroniczny transport WS/REST | IN_PROGRESS | Aktywny odbiór WS i ochrona rewizji REST w testach z zablokowanym konsumentem i opóźnioną ramką. Pozostał rozdział konsumentów i dowód pełnego cyklu REST/WS. |
+| G02 Ograniczone kolejki i luki | IN_PROGRESS | Testy limitów liczby i bajtów oraz jawnej luki. Brakuje trwałego zasięgu luk i weryfikacji wszystkich ścieżek kwalifikacji. |
+| G03 RAM State Store | OPEN | |
+| G04 Zero SQL podczas inferencji | OPEN | |
+| G05 Jeden właściciel SQLite | OPEN | |
+| G06 Worker bez zapisu bazy głównej | OPEN | |
+| G07 Zero dyskowych baz roboczych | OPEN | |
+| G08 Współdzielona historia | OPEN | |
+| G09 Porcjowany replay | OPEN | |
+| G10 Atomowa aktywacja generacji | OPEN | |
+| G11 Correct i Candidate | OPEN | |
+| G12 Bezpieczeństwo Control | IN_PROGRESS | Test awarii sesji transportu na granicy wywołania HA. Brakuje pełnych scenariuszy przeciążenia i akceptacji Control. |
+| G13 Usunięcie starej architektury | OPEN | |
+| G14 Pełne testy automatyczne | IN_PROGRESS | Ukierunkowane regresje Windows/Python 3.11. |
+| G15 Czysta instalacja i Recorder | OPEN | |
+| G16 ARM64 i AMD64 | OPEN | |
+| G17 Instalator TEST/RC | OPEN | |
+| G18 Walidacja sprzętowa 72 h | OPEN | |

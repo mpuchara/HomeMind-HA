@@ -6,12 +6,14 @@ import copy
 import json
 import math
 import os
+import sys
 from control import same_value
 import threading
 import time
 from control import timing_for
 import traceback
 from state_event_pipeline import state_event_timing
+from state_event_transport import StateEventTransport
 from settings import (APP_VERSION, HA_BASE_URL, HA_TOKEN, NUMERIC_ATTRS, OPTIONS, clamp, now_ts, parse_ts, ws_connect)
 from storage import STORE
 from ha import HA, AUTOMATION_KNOWLEDGE
@@ -42,10 +44,85 @@ class HAEventStream(threading.Thread):
         self.engine = engine
         self.stop_event = threading.Event()
 
+        self.transport = StateEventTransport(
+            self._consume, self._report_gap, lambda: STORE.connection_session(),
+        )
+        self.engine.state_event_transport = self.transport
+
+    def _consume(self, kind, payload):
+        collector = getattr(self.engine, "universal_training_collector", None)
+        if kind == "connection":
+            if collector is not None:
+                connected, receipt = payload
+                collector.notify("connection", connected, at=receipt)
+            return
+        if kind == "registry_gap":
+            if collector is not None:
+                collector.notify("gap", "registry_announced")
+            return
+        if kind == "registry":
+            raw, name, callback, receipt, current = payload
+            result = json.loads(raw).get("result") or []
+            if collector is None:
+                self.engine.registry_worker.submit(callback, result)
+            else:
+                self.engine.registry_worker.submit(
+                    collector.apply_registry, name, callback, result, receipt,
+                    current, collector.epoch,
+                )
+            return
+        raw, receipt, receipt_perf, timing = payload
+        data = dict((json.loads(raw).get("event") or {}).get("data") or {})
+        data['_hm_ws_received_ts'] = receipt
+        data['_hm_ws_received_perf'] = receipt_perf
+        data['_hm_state_event_timing'] = timing
+        self.engine.on_state_changed(data)
+        if collector is not None:
+            eid = data.get("entity_id")
+            if not isinstance(eid, str) or "." not in eid:
+                collector.notify("gap", "invalid_state_event")
+            else:
+                receipt = data["_hm_ws_received_ts"]
+                if not collector.subscription_known:
+                    collector.notify("connection", True, at=receipt)
+                collector.notify("barrier", receipt)
+
+    def _report_gap(self, reason):
+        collector = getattr(self.engine, "universal_training_collector", None)
+        if collector is not None:
+            collector.notify("gap", reason)
+            collector.notify("connection", False)
+        self._request_resync(reason)
+
+    def _request_resync(self, reason):
+        with self.engine.lock:
+            self.engine.ws_error = reason
+            self.engine.last_full_poll = 0.0
+            self.engine.state_resync_urgent = True
+            self.engine.state_resync_due_since_monotonic = time.monotonic()
+            self.engine.next_resync_retry_monotonic = 0.0
+            stats = self.engine.state_resync_stats
+            stats["urgent_requested"] = int(stats.get("urgent_requested") or 0) + 1
+        self.engine.wake_event.set()
+
+    def _offer(self, kind, payload, size=1):
+        if not self.transport.offer(kind, payload, size):
+            raise RuntimeError("state_event_queue_overflow")
+
     def run(self):
         if ws_connect is None:
             self.engine.ws_error = "websockets package unavailable; REST fallback active"
             return
+        self.transport.worker.start()
+        try:
+            self._receive()
+        finally:
+            self.transport.close()
+            with self.engine.lock:
+                self.engine.ws_connected = False
+                self.engine.ws_subscription_confirmed = False
+
+    def _receive(self):
         backoff = 2.0
         while not self.stop_event.is_set():
             try:
@@ -55,10 +132,7 @@ class HAEventStream(threading.Thread):
                     close_timeout=5,
                     ping_interval=20,
                     ping_timeout=20,
-                ) as ws, STORE.connection_session():
-                    # Own one SQLite connection per socket, not per sensor event.
-                    # Each Store.conn() still reads fresh data and commits/rolls back
-                    # independently; no transaction or Store lock spans ws.recv().
+                ) as ws:
                     hello = json.loads(ws.recv())
                     if hello.get("type") == "auth_required":
                         ws.send(json.dumps({"type": "auth", "access_token": HA_TOKEN}))
@@ -71,8 +145,7 @@ class HAEventStream(threading.Thread):
                     # captured a session that reported ws_connected=true for minutes while
                     # no state_changed event ever reached Engine. Keep the connection
                     # unhealthy until Home Assistant explicitly confirms subscription #2.
-                    collector=getattr(self.engine,'universal_training_collector',None)
-                    if collector is not None:collector.notify('connection',False)
+                    self._offer("connection", (False, now_ts()))
                     with self.engine.lock:
                         self.engine.ws_connected = False
                         self.engine.ws_subscription_confirmed = False
@@ -174,8 +247,7 @@ class HAEventStream(threading.Thread):
                                 self.engine.ws_connected = True
                                 self.engine.ws_error = None
                             HA.last_ok = now_ts(); HA.last_error = None
-                            collector=getattr(self.engine,'universal_training_collector',None)
-                            if collector is not None:collector.notify('connection',True,at=websocket_received_ts)
+                            self._offer("connection", (True, websocket_received_ts))
                             if RUNTIME_DEBUG.enabled:
                                 RUNTIME_DEBUG.instant(
                                     "ha_state_subscription",
@@ -187,20 +259,17 @@ class HAEventStream(threading.Thread):
                             name, callback = registry_requests.pop(msg["id"])
                             registry_inflight.pop(name, None)
                             if msg.get("success"):
-                                payload = msg.get("result") or []
-                                collector=getattr(self.engine,'universal_training_collector',None)
-                                if collector is None:
-                                    self.engine.registry_worker.submit(callback, payload)
-                                else:
-                                    self.engine.registry_worker.submit(collector.apply_registry,name,callback,payload,
-                                        websocket_received_ts,name not in registry_dirty,collector.epoch)
+                                self._offer(
+                                    "registry", (raw, name, callback, websocket_received_ts,
+                                                 name not in registry_dirty), sys.getsizeof(raw),
+                                )
                             flush_registry_due()
                             continue
                         if msg.get("type") == "event" and msg.get("id") in registry_event_names:
                             name = registry_event_names[msg["id"]]
                             collector=getattr(self.engine,'universal_training_collector',None)
                             if collector is not None:
-                                collector.notify('gap','registry_announced')
+                                self._offer('registry_gap', None)
                                 for registry_kind in ('entity','device','area'):
                                     registry_dirty.add(registry_kind)
                                     send_registry(registry_kind)
@@ -214,10 +283,8 @@ class HAEventStream(threading.Thread):
                             continue
                         event = msg.get("event") or {}
                         data = dict(event.get("data") or {})
-                        data['_hm_ws_received_perf'] = websocket_received_perf
                         data['_hm_ws_received_ts'] = websocket_received_ts
                         timing = state_event_timing(data, websocket_received_ts)
-                        data['_hm_state_event_timing'] = timing
                         state_ts = timing.updated_time
                         if state_ts is not None:
                             if state_ts <= websocket_received_ts:
@@ -231,44 +298,20 @@ class HAEventStream(threading.Thread):
                             self.engine.ws_subscription_confirmed = True
                             self.engine.ws_connected = True
                             self.engine.ws_error = None
-                        self.engine.on_state_changed(data)
-                        collector=getattr(self.engine,'universal_training_collector',None)
-                        if collector is not None:
-                            eid=data.get('entity_id')
-                            if not isinstance(eid,str) or '.' not in eid:
-                                collector.notify('gap','invalid_state_event')
-                            else:
-                                if not collector.subscription_known:collector.notify('connection',True,at=websocket_received_ts)
-                                collector.notify('barrier',websocket_received_ts)
+                        self._offer(
+                            "state", (raw, websocket_received_ts, websocket_received_perf, timing),
+                            sys.getsizeof(raw),
+                        )
                         flush_registry_due()
             except Exception as exc:
-                collector=getattr(self.engine,'universal_training_collector',None)
-                if collector is not None:collector.notify('connection',False)
                 with self.engine.lock:
                     self.engine.ws_connected = False
                     self.engine.ws_subscription_confirmed = False
-                    self.engine.ws_error = f"{type(exc).__name__}: {exc}"
-                # Realtime loss is the one case where a full REST snapshot should become
-                # urgent. Healthy websocket operation uses the much slower safety resync.
-                with self.engine.lock:
-                    self.engine.last_full_poll = 0.0
-                    # A websocket gap can lose the one target transition that defines
-                    # the UI/Correct "Current" truth. Keep an explicit recovery latch
-                    # until a successful REST /states reconciliation completes. This
-                    # must survive a fast websocket reconnect and unrelated realtime
-                    # traffic that would otherwise keep deferring the safety poll.
-                    self.engine.state_resync_urgent = True
-                    self.engine.state_resync_due_since_monotonic = time.monotonic()
-                    self.engine.next_resync_retry_monotonic = 0.0
-                    stats = self.engine.state_resync_stats
-                    stats["urgent_requested"] = int(stats.get("urgent_requested") or 0) + 1
-                self.engine.wake_event.set()
-                if not self.stop_event.is_set():
-                    time.sleep(backoff)
-                    backoff = min(30.0, backoff * 1.7)
-        with self.engine.lock:
-            self.engine.ws_connected = False
-            self.engine.ws_subscription_confirmed = False
+                self._request_resync(f"{type(exc).__name__}: {exc}")
+                self.transport.offer("connection", (False, now_ts()), 1)
+                if self.stop_event.wait(backoff):
+                    break
+                backoff = min(30.0, backoff * 1.7)
 
 
 class Engine(threading.Thread):
@@ -533,6 +576,8 @@ class Engine(threading.Thread):
                 "error": ws_error,
                 "registry_entries": registry_count,
                 "last_event": last_ws_event,
+                "transport": self.state_event_transport.snapshot()
+                if getattr(self, "state_event_transport", None) is not None else None,
             },
             "state_resync": {
                 **state_resync_stats,
@@ -846,8 +891,15 @@ class Engine(threading.Thread):
         started = time.perf_counter()
         collector=getattr(self,'universal_training_collector',None)
         collection_request=(now_ts(),collector.epoch) if collector is not None else None
+        transport = getattr(self, "state_event_transport", None)
+        gap_at_request = 0
+        if transport is not None:
+            sequence, gap_at_request = transport.checkpoint()
+            if not transport.wait_through(sequence, timeout=5):
+                raise TimeoutError("REST reconciliation is waiting for WebSocket consumers")
         with self.lock:
             poll_revision = self.state_revision
+            resync_at_request = self.state_resync_stats.get("urgent_requested", 0)
         try:
             states = HA.states()
         except Exception as exc:
@@ -860,6 +912,11 @@ class Engine(threading.Thread):
                 ) + 1
             raise
 
+        poll_received_ts = now_ts()
+        if transport is not None:
+            sequence, _ = transport.checkpoint()
+            if not transport.wait_through(sequence, timeout=5):
+                raise TimeoutError("REST reconciliation is waiting for WebSocket consumers")
         state_map = {s["entity_id"]: s for s in (states or [])}
         with self.lock:
             # A REST request may finish after newer websocket events. Never rewind them.
@@ -887,7 +944,7 @@ class Engine(threading.Thread):
             if topology_changed:
                 self.context.configure(state_map)
 
-            poll_received_ts = now_ts()
+            accepted_ts = now_ts()
             if not hasattr(self, 'entity_state_received_ts'):
                 self.entity_state_received_ts = {}
             for eid in changed_eids:
@@ -898,7 +955,7 @@ class Engine(threading.Thread):
                 ) or poll_received_ts
                 self._accept_context_state(
                     eid, current_state, event_ts=event_ts, received_ts=poll_received_ts,
-                    accepted_ts=poll_received_ts, learn=not initial,
+                    accepted_ts=accepted_ts, learn=not initial,
                 )
                 # The initial REST snapshot is not a realtime transition. Marking
                 # thousands of startup entities dirty causes an immediate all-agent
@@ -925,9 +982,12 @@ class Engine(threading.Thread):
             # Only a completed snapshot may acknowledge a missed-event recovery.
             # Scheduling (or a failed REST request) must never make stale Current look
             # healthy for another 15 minutes.
-            self.state_resync_urgent = False
-            self.state_resync_due_since_monotonic = 0.0
-            self.next_resync_retry_monotonic = 0.0
+            if (self.state_resync_stats.get("urgent_requested", 0) == resync_at_request
+                    and (transport is None or transport.checkpoint()[1] == gap_at_request)):
+                self.state_resync_urgent = False
+                self.state_resync_due_since_monotonic = 0.0
+                self.next_resync_retry_monotonic = 0.0
+                self.state_event_reconciled_gaps = gap_at_request
             self.error = None
             # Only a shallow state-map snapshot under the lock. The observer
             # builds compact sensor records off Ingress after releasing it.

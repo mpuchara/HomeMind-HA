@@ -1,7 +1,9 @@
 # Stan implementacji 0.16
 
-Gałąź `codex/storage-baseline-0.16.0`. Punkt wejścia `33f7e113`, oparty na `origin/main` z `9758af0d`. Zmianę znaczników czasu identyfikuje commit dodający ten dokument.
+Gałąź lokalna `codex/storage-baseline-0.16.0` została wznowiona z `12f151c8`, dwa commity po `33f7e113`. Origin nie udostępnia ref tej gałęzi.
 
-Aktywny WebSocket przekazuje jeden rekord czasowy do silnika, obserwacji i provenance. Do archiwum i obserwatora trafia czas odbioru ramki. Silnik zachowuje oddzielny czas przyjęcia do kontekstu. Testy ukierunkowane na kompozycję, WebSocket i awarię archiwum mają 61 zaliczonych przypadków na Windows/Python 3.11.
+Aktywna pętla HA przekazuje ramki stanu i komunikaty połączenia do konsumenta FIFO. Domyślne limity wynoszą 2048 rekordów i 16 MiB przechowywanych ramek, łącznie z wykonywanym rekordem. Licznik rekordów ogranicza dodatkowy narzut kopert. Konsument posiada sesję SQLite. REST zachowuje czas odbioru odpowiedzi i czeka na przyjęte ramki przed uzgodnieniem rewizji, z ograniczonym czasem oczekiwania.
 
-Dispatcher nadal wywołuje konsumentów synchronicznie. Bramy single-writer, zero SQL podczas inferencji, trening RAM i gotowość instalacyjna 0.16 pozostają otwarte. [Macierz przepływów](WRITE_PATHS.md) · [Punkt wznowienia](REMAINING_WORK.md)
+Przepełnienie sygnalizuje lukę i wymusza ponowne połączenie oraz REST resync. Po błędzie transportu wysyłka Control do urządzenia jest blokowana do uzgodnienia stanu. Statystyki transportu i ostatnia luka są dostępne w statusie runtime. Opcjonalny kolektor uniwersalny otrzymuje sygnał luki w kolejności względem ramek.
+
+Konsument nadal wykonuje złożony łańcuch obsługi. Luka transportu nie jest jeszcze trwałym dowodem o zasięgu używanym przez wszystkie ścieżki treningu i kwalifikacji. [Bramy](GATES.md) · [Ścieżki zapisu](WRITE_PATHS.md) · [Punkt wznowienia](REMAINING_WORK.md)

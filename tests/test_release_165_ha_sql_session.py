@@ -1,4 +1,4 @@
-"""Actual HA socket session lifetime, independent commits and fresh reads."""
+"""State consumer session lifetime, independent commits and fresh reads."""
 from contextlib import closing
 import json
 import sqlite3
@@ -38,7 +38,7 @@ class HASession165Tests(unittest.TestCase):
 
     def connect(self, *args, **kwargs):
         connection = self.original_connect(*args, **kwargs)
-        if threading.current_thread() is self.stream:
+        if threading.current_thread() is self.stream.transport.worker:
             self.connections.append(connection)
         return connection
 
@@ -146,7 +146,7 @@ class HASession165Tests(unittest.TestCase):
         self.assertIn("callback failed", self.fake.ws_error)
         self.assert_closed(self.connections[0])
 
-    def test_reconnect_replaces_and_closes_socket_owned_connection(self):
+    def test_reconnect_reuses_consumer_owned_connection(self):
         seen = []
         class BrokenSocket(FakeWebSocket):
             def recv(ws, timeout=None):
@@ -161,8 +161,7 @@ class HASession165Tests(unittest.TestCase):
                 self.stream.stop_event.set()
         self.run_stream([first, self.socket([event()])], handle)
         self.assertEqual(len(seen), 2)
-        self.assertEqual(len(self.connections), 2)
-        self.assertIsNot(self.connections[0], self.connections[1])
+        self.assertEqual(len(self.connections), 1)
         for c in self.connections:
             self.assert_closed(c)
         self.assertEqual(self.fake.state_resync_stats["urgent_requested"], 1)
@@ -184,7 +183,7 @@ class HASession165Tests(unittest.TestCase):
         self.assertIn("denied", self.fake.ws_error)
         self.assertTrue(self.fake.state_resync_urgent)
 
-    def test_failed_socket_open_never_allocates_sql_connection(self):
+    def test_failed_socket_open_still_closes_consumer_connection(self):
         def connect_ws(*_args, **_kwargs):
             self.stream.stop_event.set()
             raise ConnectionError("failed before socket entered")
@@ -193,7 +192,8 @@ class HASession165Tests(unittest.TestCase):
              patch("storage.sqlite3.connect", side_effect=self.connect):
             self.stream.start()
             self.stream.join(timeout=3)
-        self.assertEqual(self.connections, [])
+        self.assertEqual(len(self.connections), 1)
+        self.assert_closed(self.connections[0])
         self.assertIn("failed before socket", self.fake.ws_error)
 
     def test_unmatched_sensor_still_executes_fresh_select_without_json_decode(self):

@@ -1,5 +1,6 @@
 """Native FeatureJournal integration; no physical HA acceptance claimed."""
 from datetime import datetime,timezone
+from itertools import count
 import json
 from pathlib import Path
 import tempfile
@@ -689,7 +690,13 @@ with patch.object(BudgetConnection,'execute',execute):collector.drain()
         fake.registry_worker=SimpleNamespace(submit=lambda callback,*args:callback(*args))
         ws.loop_messages.insert(-1,dict(id=5,type='event',event={'data':{}}))
         stream=module.HAEventStream(fake);fake.stream=stream
-        counter=iter(range(0,1000,3))
+        counter=count(0,3)
+        recv = ws.recv
+        def recv_until_stop(timeout=None):
+            if timeout is not None and not ws.loop_messages:
+                stream.stop_event.wait(2)
+            return recv(timeout)
+        ws.recv = recv_until_stop
         with patch.object(module,'ws_connect',return_value=ws),patch.object(module.time,'monotonic',side_effect=lambda:next(counter)):
             stream.run()
         ids=[row['id'] for row in ws.sent if 'id' in row]

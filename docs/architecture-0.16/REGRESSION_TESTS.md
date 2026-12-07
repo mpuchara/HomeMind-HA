@@ -14,3 +14,5 @@ Dodatkowe przypadki pokrywają kompozycję F23, świeżość stanów, odczyt arc
 - `tests/test_poll_batch_01525.py`
 
 Konwersja epoch zaczyna od jawnej strefy UTC, aby lokalny czas historii działał również dla wczesnych znaczników w Windows.
+
+Transport aktywny: `tests/test_state_event_transport.py` sprawdza odbiór przy zablokowanym konsumencie, limit rekordów i bajtów, uzgodnienie starszej odpowiedzi REST z nowszą ramką oraz blokadę wysyłki do HA przy awarii sesji. Zestaw regresji transportu, kompozycji, historii i świeżości: 105 testów i 4 podtesty. Osobny zestaw transportu, Executor i Candidate: 62 testy. Wyniki zestawów częściowo się pokrywają.
