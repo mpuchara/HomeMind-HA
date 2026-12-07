@@ -2643,8 +2643,7 @@ def install(core):
             engine._observation_watch_cache = (current_marker, values)
         return values
 
-    original_on_state_changed = engine.on_state_changed
-    def on_state_changed(data):
+    def on_state_changed(next_handler, data):
         entity_id = (data or {}).get("entity_id")
         state = (data or {}).get("new_state")
         received = now_ts()
@@ -2653,7 +2652,9 @@ def install(core):
         # monotonic last_updated guard. Persist high-resolution evidence only when that
         # exact event made it into the live temporal buffer; otherwise replay would learn
         # from a stale/out-of-order sample that live inference never observed.
-        result = original_on_state_changed(data)
+        result = next_handler(data)
+        if result is False:
+            return result
         accepted = False
         if entity_id and state is not None:
             accepted = register_live_sample(engine.temporal_history, entity_id, state, event_time,
@@ -2664,12 +2665,14 @@ def install(core):
                 source="ha_state_changed",
             )
         return result
+
     def build_state_changed(next_handler):
-        return on_state_changed
+        return lambda data: on_state_changed(next_handler, data)
 
     install_state_event_wrapper(engine, "observation", build_state_changed)
 
     original_refresh_states = engine.refresh_states
+
     def refresh_states():
         states = original_refresh_states()
         received = now_ts()

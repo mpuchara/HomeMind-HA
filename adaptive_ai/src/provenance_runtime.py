@@ -466,13 +466,12 @@ def install(core):
     engine.provenance_command_origin = command_origin
 
     # --- Event contract -----------------------------------------------------
-    original_on_state_changed = engine.on_state_changed
 
-    def on_state_changed(data):
+    def on_state_changed(next_handler, data):
         entity_id = (data or {}).get("entity_id")
         state = (data or {}).get("new_state")
         if not entity_id:
-            return original_on_state_changed(data)
+            return next_handler(data)
         received = now_ts()
         event_time = _event_time(state, received)
         origin, command = _origin(journal, state)
@@ -484,7 +483,7 @@ def install(core):
         # durable rows at startup. Event provenance itself is batch-durable; the physical
         # Control boundary remains synchronous in decision/command persistence below.
         if journal.event_processed(event_id):
-            return None
+            return False
         # Keep origin beside the durable event id so downstream inference wrappers never
         # need a provenance SELECT merely to classify the target event.
         engine._provenance_latest_events[entity_id] = (event_time, event_id, origin)
@@ -492,7 +491,7 @@ def install(core):
         previous_origin = getattr(_TLS, "event_origin", None)
         _TLS.event_id, _TLS.event_origin = event_id, origin
         try:
-            result = original_on_state_changed(data)
+            result = next_handler(data)
             if command and command.get("decision_id"):
                 # ACK provenance is audit metadata. Queue it for the existing provenance
                 # writer so the websocket receive thread never waits behind Store.lock.
@@ -506,8 +505,9 @@ def install(core):
         finally:
             _TLS.event_id, _TLS.event_origin = previous_event, previous_origin
 
+
     def build_state_changed(next_handler):
-        return on_state_changed
+        return lambda data: on_state_changed(next_handler, data)
 
     install_state_event_wrapper(engine, "provenance", build_state_changed)
 

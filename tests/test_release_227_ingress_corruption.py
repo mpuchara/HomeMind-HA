@@ -131,6 +131,21 @@ class IngressIntegration227Tests(unittest.TestCase):
         self.assertTrue(f.store.sqlite_health.quarantined.is_set())
         f.service.assert_not_called()
 
+    def test_dispatch_reports_duplicate_and_out_of_order_states_as_rejected(self):
+        engine = self.fixture.e
+        entity = 'light.kitchen'
+        current = support.state(entity, 'on')
+        current['last_updated'] = '2026-01-02T00:00:00Z'
+        older = support.state(entity, 'off')
+        older['last_updated'] = '2026-01-01T00:00:00Z'
+
+        self.assertIs(engine.on_state_changed({'entity_id': entity, 'new_state': current}), True)
+        revision = engine.state_revision
+        self.assertIs(engine.on_state_changed({'entity_id': entity, 'new_state': current}), False)
+        self.assertIs(engine.on_state_changed({'entity_id': entity, 'new_state': older}), False)
+        self.assertEqual(engine.state_revision, revision)
+        self.assertEqual(engine.state_map[entity], current)
+
     def test_combined_error_keeps_native_code_and_debug_status_reads_health_from_ram(self):
         f=self.fixture;journal=f.e.provenance
         journal.record_event('sensor.old',support.state('sensor.old','1'),event_time=1.,event_id='old')

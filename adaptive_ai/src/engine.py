@@ -679,7 +679,7 @@ class Engine(threading.Thread):
         entity_id = data.get("entity_id")
         new_state = data.get("new_state")
         if not entity_id:
-            return
+            return False
         received_ts = now_ts()
         payload = new_state or {}
         updated_ts = parse_ts(payload.get("last_updated"))
@@ -695,10 +695,10 @@ class Engine(threading.Thread):
         with self.lock:
             old_state = self.state_map.get(entity_id)
             if old_state == new_state:
-                return
+                return False
             old_ts = parse_ts((old_state or {}).get("last_updated"))
             if updated_ts and old_ts and updated_ts < old_ts:
-                return
+                return False
             if new_state is None:
                 self.state_map.pop(entity_id, None)
             else:
@@ -750,6 +750,7 @@ class Engine(threading.Thread):
         updates = getattr(self, 'live_card_updates', None)
         if updates is not None and entity_id in getattr(self, 'live_card_targets', ()):
             updates.publish()
+        return True
 
     def _compact_attrs(self, st):
         attrs = st.get("attributes") or {}

@@ -1,17 +1,10 @@
-"""Named, verifiable composition for Engine.on_state_changed wrappers.
-
-0.14.134 deliberately does not replace the established wrapper semantics with a new
-dispatcher. It makes the existing composition explicit and fail-fast: every migrated
-layer registers through this module, duplicate registration is a no-op, unregistered
-overwrites are rejected, and the final composition root can assert the exact install
-order before runtime workers start.
-"""
+"""Single WebSocket dispatch entry with explicitly ordered state consumers."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
 EXPECTED_INSTALL_ORDER = (
     "manual_feedback_lifecycle",
     "candidate_shadow",
@@ -54,6 +47,7 @@ def _state(engine):
             "contract_version": CONTRACT_VERSION,
             "base_handler": base,
             "top_handler": base,
+            "entry": base,
             "layers": [],
             "by_name": {},
         }
@@ -75,24 +69,29 @@ def install_state_event_wrapper(engine, name, factory):
         return existing.handler
 
     current = getattr(engine, "on_state_changed", None)
-    if not _same_callable(current, state["top_handler"]):
+    if not _same_callable(current, state["entry"]):
         raise StateEventPipelineError(
             "engine.on_state_changed was replaced outside the named state-event pipeline "
             f"before installing {name!r}"
         )
 
-    handler = factory(current)
+    previous = state["top_handler"]
+    handler = factory(previous)
     if not callable(handler):
         raise StateEventPipelineError(
             f"state-event layer {name!r} did not return a callable handler"
         )
 
-    layer = _Layer(name=name, handler=handler, next_handler=current)
+    if not state["layers"]:
+        def dispatch(data):
+            return state["top_handler"](data)
+
+        state["entry"] = engine.on_state_changed = dispatch
+        engine.state_event_pipeline_snapshot = lambda: state_event_pipeline_snapshot(engine)
+    layer = _Layer(name=name, handler=handler, next_handler=previous)
     state["layers"].append(layer)
     state["by_name"][name] = layer
     state["top_handler"] = handler
-    engine.on_state_changed = handler
-    engine.state_event_pipeline_snapshot = lambda: state_event_pipeline_snapshot(engine)
     return handler
 
 
@@ -105,7 +104,7 @@ def state_event_pipeline_snapshot(engine):
         "call_entry_order_outer_to_inner": list(reversed(install_order)),
         "registered_layers": len(install_order),
         "top_handler_registered": _same_callable(
-            getattr(engine, "on_state_changed", None), state["top_handler"]
+            getattr(engine, "on_state_changed", None), state["entry"]
         ),
     }
 
@@ -121,7 +120,7 @@ def assert_state_event_pipeline(engine, expected=EXPECTED_INSTALL_ORDER):
             f"expected={expected!r} actual={actual!r}"
         )
     if not _same_callable(
-        getattr(engine, "on_state_changed", None), state["top_handler"]
+        getattr(engine, "on_state_changed", None), state["entry"]
     ):
         raise StateEventPipelineError(
             "engine.on_state_changed top handler was replaced outside the named pipeline"

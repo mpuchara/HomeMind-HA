@@ -36,8 +36,12 @@ class StateEventPipelineTests(unittest.TestCase):
     def test_named_layers_preserve_wrapper_call_semantics(self):
         calls = []
         engine = self.engine(calls)
-        for name in EXPECTED_INSTALL_ORDER:
+        first, *remaining = EXPECTED_INSTALL_ORDER
+        install_state_event_wrapper(engine, first, self.layer(calls, first))
+        dispatch = engine.on_state_changed
+        for name in remaining:
             install_state_event_wrapper(engine, name, self.layer(calls, name))
+            self.assertIs(engine.on_state_changed, dispatch)
 
         result = engine.on_state_changed({"entity_id": "light.kitchen"})
         self.assertEqual(result, "base-result")

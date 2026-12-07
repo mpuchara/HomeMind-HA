@@ -67,19 +67,20 @@ def install_runtime(core):
     engine = core.ENGINE
     if getattr(engine, "_manual_lifecycle_events_installed", False):
         return
-    original_state_changed = engine.on_state_changed
 
-    def on_state_changed(data):
+    def on_state_changed(next_handler, data):
         entity_id = data.get("entity_id") if isinstance(data, dict) else None
         new_state = data.get("new_state") if isinstance(data, dict) else None
         with engine.lock:
             old_state = engine.state_map.get(entity_id) if entity_id else None
-        original_state_changed(data)
+        result = next_handler(data)
+        if result is False:
+            return result
         if not entity_id or not new_state:
-            return
+            return result
         origin, user_id = _manual_origin(new_state)
         if not origin:
-            return
+            return result
         started = time.perf_counter()
         trace = RUNTIME_DEBUG.begin("manual_lifecycle_lookup", target_entity=entity_id) if RUNTIME_DEBUG.enabled else None
         try:
@@ -172,9 +173,10 @@ def install_runtime(core):
                     "training_state": agent.get("training_state"),
                 },
             )
+        return result
 
     def build_state_changed(next_handler):
-        return on_state_changed
+        return lambda data: on_state_changed(next_handler, data)
 
     install_state_event_wrapper(
         engine, "manual_feedback_lifecycle", build_state_changed

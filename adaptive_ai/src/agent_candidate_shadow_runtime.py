@@ -630,7 +630,6 @@ def install(manager):
     passive_pending = {}
     latest_generation_runtime = {}
     active_edge_cache = {}
-    original_on_state_changed = getattr(manager.engine, "on_state_changed", None)
 
     def _refresh_active_candidate_parents():
         # The realtime observer is rooted at the Live agent, not at the direct parent
@@ -1725,8 +1724,10 @@ def install(manager):
             ))
         return completed
 
-    def candidate_state_changed(data):
-        result = original_on_state_changed(data)
+    def candidate_state_changed(next_handler, data):
+        result = next_handler(data)
+        if result is False:
+            return result
         entity_id = str((data or {}).get("entity_id") or "")
         if not entity_id:
             return result
@@ -1738,6 +1739,9 @@ def install(manager):
                 root_id, revision, event_received_perf=event_received_perf
             )
         return result
+
+    def build_state_changed(next_handler):
+        return lambda data: candidate_state_changed(next_handler, data)
 
     def maintenance():
         request_persistence()
@@ -1822,10 +1826,7 @@ def install(manager):
     manager.align_candidate_shadow_event_timestamp = align_candidate_shadow_event_timestamp
     manager.candidate_dependency_roots = candidate_dependency_roots
     manager.rebuild_candidate_dependency_index = _rebuild_candidate_dependency_index
-    if callable(original_on_state_changed):
-        def build_state_changed(next_handler):
-            return candidate_state_changed
-
+    if callable(getattr(manager.engine, "on_state_changed", None)):
         install_state_event_wrapper(
             manager.engine, "candidate_shadow", build_state_changed
         )
