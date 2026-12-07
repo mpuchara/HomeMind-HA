@@ -1,9 +1,9 @@
 {
-  "version": "0.15.28",
-  "release_date": "2026-12-06",
-  "base_version": "0.15.27",
-  "base_commit": "9758af0d7b1d55f7a3735253a6540a222c69d62c",
-  "release_status": "pi5-manual-validation-candidate-wal-progress",
+  "version": "0.16.0",
+  "release_date": "2026-12-07",
+  "base_version": "0.15.28",
+  "base_commit": "ac153d325a2695b286d8a9f4b2dbcefb600c4e78",
+  "release_status": "pi5-manual-validation-candidate-storage-baseline",
   "storage_redesign": {
     "scope": "WAL scheduling, idempotent Correct point receipts, runtime storage quarantine, RAM-admitted training copy batches and write diagnostics",
     "physical_pi_validation": "NOT RUN",
@@ -35,7 +35,10 @@
     "validation": "0.15.21 exact-commit CI and ARM64 canary passed; physical Pi acceptance pending"
   },
   "storage_wear_port": {
-    "source_prs": [383, 384],
+    "source_prs": [
+      383,
+      384
+    ],
     "archive_and_feature_journal": "retain newer existing optimized implementation; add regression tests",
     "provenance": "native guarded bulk upsert, skip unchanged event/link/processed updates",
     "validation": "0.15.20 exact-commit CI and ARM64 canary passed; physical Pi acceptance pending"

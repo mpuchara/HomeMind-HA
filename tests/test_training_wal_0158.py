@@ -219,16 +219,26 @@ class TrainingWALTests(unittest.TestCase):
             with patch.object(process,'_supervise_generation',return_value=42) as supervise:
                 self.assertTrue(process.resume_deferred_training(SimpleNamespace(),agent['id']))
                 self.assertEqual(supervise.call_args.args[-1]['attempts'],0)
-            job.update(app_version='0.15.27',training_generation=True,training_revision=process.TRAINING_REVISION)
-            job['checksum']=process.descriptor_checksum(job)
-            process._atomic_json(marker,dict(source=str(Path(store.path).resolve()),job=job,
-                job_path=str(self.fixture.fixture.root/'persisted.job.json'),state='exhausted',attempts=5))
-            with (
-                patch.object(process,'APP_VERSION','0.15.28'),
-                patch.object(process,'_supervise_generation',return_value=42) as supervise,
+            for previous_version, state, attempts in (
+                ('0.15.27', 'exhausted', 5), ('0.15.28', 'waiting_wal', 2),
+                ('0.15.28', 'exhausted', 5),
             ):
-                self.assertTrue(process.resume_deferred_training(SimpleNamespace(),agent['id']))
-                self.assertEqual(supervise.call_args.args[3]['app_version'],'0.15.28')
+                with self.subTest(previous_version=previous_version, state=state):
+                    job.update(app_version=previous_version, training_generation=True,
+                               training_revision=process.TRAINING_REVISION)
+                    job['checksum']=process.descriptor_checksum(job)
+                    process._atomic_json(marker,dict(source=str(Path(store.path).resolve()),job=job,
+                        job_path=str(self.fixture.fixture.root/'persisted.job.json'),state=state,
+                        attempts=attempts,wal_copy_progress=[123, 4]))
+                    with (
+                        patch.object(process,'APP_VERSION','0.16.0'),
+                        patch.object(process,'_supervise_generation',return_value=42) as supervise,
+                    ):
+                        self.assertTrue(process.resume_deferred_training(SimpleNamespace(),agent['id']))
+                        resumed_job=supervise.call_args.args[3]
+                        self.assertEqual(resumed_job['app_version'],'0.16.0')
+                        self.assertEqual(supervise.call_args.args[-1]['attempts'],0 if state=='exhausted' else attempts)
+                        self.assertEqual(supervise.call_args.args[-1]['wal_copy_progress'],[123, 4])
 
     def test_08_killed_waiting_supervisor_recovers_durable_job(self):
         import storage

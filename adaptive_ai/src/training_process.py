@@ -1172,13 +1172,19 @@ def resume_deferred_training(history, agent_id):
             return False
         if item['state']=='exhausted':
             item['attempts']=0  # An explicit retry starts a new stall budget.
-            if (job.get('app_version')=='0.15.27' and APP_VERSION=='0.15.28'
-                    and job.get('training_generation') is True
-                    and job.get('training_revision')==TRAINING_REVISION
-                    and job.get('checksum')==descriptor_checksum(job)):
-                # The WAL hotfix shares the exact v7 copy and model contracts.
-                # The normal child path still validates the frozen source prefix.
-                job['app_version']=APP_VERSION
+    previous_version = job.get('app_version')
+    compatible_upgrade = APP_VERSION == '0.16.0' and (
+        previous_version == '0.15.28'
+        or (previous_version == '0.15.27' and item['state'] == 'exhausted')
+    )
+    if (compatible_upgrade and job.get('training_generation') is True
+            and job.get('training_revision') == TRAINING_REVISION
+            and job.get('checksum') == descriptor_checksum(job)
+            and bool(job.get('generation_rebuild')) == bool(getattr(history, 'training_generation_rebuild', False))
+            and job.get('options_fingerprint') == training_options_fingerprint(dict(OPTIONS))):
+        # The worker still validates the frozen source prefix and model contracts.
+        job['app_version'] = APP_VERSION
+        job['checksum'] = descriptor_checksum(job)
     if item.get('state')=='running':
         item['attempts']=int(item.get('attempts',0))+1
     if job.get('app_version')!=APP_VERSION or job.get('agent_fingerprint')!=agent_config_fingerprint(STORE.get_agent_config(agent_id)):
@@ -1198,6 +1204,7 @@ def resume_deferred_training(history, agent_id):
 def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
     from storage import STORE
     from storage_budget import run_storage_write, require_storage_available
+    from telemetry import RUNTIME_DEBUG
     if not job.get('training_generation'):
         return _run_isolated_training_attempt(history,start_ts,end_ts,job,job_path)
     marker=_resume_path(job['agent_id'])
@@ -1208,6 +1215,16 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
     busy_attempts=int(state.get('busy_attempts',0))
     stop=getattr(history,'stop_event',threading.Event())
     cancel=getattr(history,'job_cancel_event',None)
+    def trace_pressure(reason):
+        if not RUNTIME_DEBUG.enabled:
+            return
+        RUNTIME_DEBUG.instant(
+            'training_storage_pressure', reason=reason, stall_attempts=attempts,
+            committed_rows=best_progress[0], completed_queries=best_progress[1],
+            wal_bytes=getattr(history, 'training_process_status', {}).get('wal_bytes'),
+            wal_limit_bytes=STORE.storage_budget.wal_limit,
+        )
+
     while True:
         if attempts>=wal_stall_limit:
             state.update(state='exhausted',attempts=attempts)
@@ -1215,6 +1232,7 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
             history.training_process_status={**getattr(history,'training_process_status',{}),
                 'state':'paused','storage_pressure_reason':'wal_retry_exhausted'}
             exc=StoragePressure('WAL deferral limit without committed copy progress exhausted; previous model retained; explicit retry required')
+            trace_pressure('wal_retry_exhausted')
             exc.reason='wal_retry_exhausted'
             raise exc
         state.update(state='running',attempts=attempts)
@@ -1278,6 +1296,7 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
                     'wal_bytes':data.get('wal_bytes'),
                     'wal_limit_bytes':data.get('wal_max_bytes',STORE.storage_budget.wal_limit)}
             on_wait(STORE.storage_budget.snapshot())
+            trace_pressure('wal_budget')
             if attempts>=wal_stall_limit:
                 continue
             # No child, source reader or Store lock is alive while waiting.
@@ -1292,6 +1311,7 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
                     wait_error.reason='wal_wait_timeout'
                 history.training_process_status={**history.training_process_status,
                     'state':'paused','storage_pressure_reason':getattr(wait_error,'reason',None)}
+                trace_pressure(getattr(wait_error, 'reason', None))
                 state.update(state='exhausted')
                 _atomic_json(marker,state)
                 raise

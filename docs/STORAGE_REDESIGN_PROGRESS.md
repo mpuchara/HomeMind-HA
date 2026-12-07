@@ -333,3 +333,7 @@ instalacyjne następuje po zamknięciu tych warunków.
 Panel pokazał pięć startów przygotowania izolowanej historii i zatrzymanie z powodu wyczerpania odroczeń WAL. Replay pozostał na 0%. Załączony log zawiera odpowiedzi HTTP panelu. Brakuje w nim danych pozwalających przypisać wzrost WAL do określonego writera lub czytelnika.
 
 0.15.28 TEST zeruje licznik zastoju po postępie w trwale zapisanej kopii, zachowuje limit pięciu odroczeń bez postępu i odróżnia presję podczas odczytu źródła od prywatnej finalizacji. Test z własną bazą SQLite wymusił sześć przerw i potwierdził identyczność wierszy oraz integralność gotowej kopii. Nadal potrzebna jest weryfikacja na trzecim agencie i pomiar tempa zapisu podczas tej próby.
+
+### 0.16.0 TEST
+
+Punkt wznowienia, zakres pomiaru i instrukcja dla trzeciego treningu są w [notach 0.16.0 TEST](RELEASE_0_16_0_PL.md). Przed kolejnym etapem domknąć macierz persystencji, porównanie runtime i akceptację na Pi.

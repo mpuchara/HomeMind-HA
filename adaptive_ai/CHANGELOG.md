@@ -1,3 +1,8 @@
+# 0.16.0 TEST — Storage baseline
+
+- Record training WAL deferrals and terminal pauses in the opt-in RAM trace.
+- Retain compatible frozen training preparations from 0.15.28.
+
 # 0.15.28 — Resume training after recurring source WAL pressure (test candidate)
 
 - Count consecutive WAL interruptions without durable copy progress. Preserve the frozen job and previously saved model. A matching explicit retry can recover a stopped 0.15.27 job.

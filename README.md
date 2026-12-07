@@ -1,6 +1,6 @@
-# HomeMind-HA / Adaptive AI 0.15.28 TEST
+# HomeMind-HA / Adaptive AI 0.16.0 TEST
 
-Resume the same training copy while WAL pressure recurs and durable progress advances. See the [release notes](docs/RELEASE_0_15_27_PL.md) and [storage validation](docs/STORAGE_REDESIGN_PROGRESS.md).
+Storage baseline and training diagnostics. See the [test instructions](docs/RELEASE_0_16_0_PL.md).
 
 Sensor receipts remain causal; eligible REST batches share one journal commit. Latest baseline is validated 0.15.24 (`codex/retention-vacuum-0.15.24`).
 
