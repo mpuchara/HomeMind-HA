@@ -365,6 +365,42 @@ class StoreIsolationContracts(unittest.TestCase):
             sorted((r["ts"], r["id"]) for r in paged),
         )
 
+    def test_checkpointed_replay_byte_pages_preserve_ties_and_release_wal_reader(self):
+        import storage
+
+        rows = [
+            (f"sensor.page_{idx}", 1000.0 + idx // 4, str(idx),
+             {"blob": "ż" * (2500 if idx == 3 else 350)}, None, "test",
+             1200.0 if idx == 5 else 1000.0 + idx // 4)
+            for idx in range(24)
+        ]
+        self.store.archive_batch(rows)
+        expected = list(self.store.archive_iter(1000, 1100, chunk_size=101))
+        self.store.checkpointed_archive_reads = True
+        pages = []
+        real_page = storage.archive_page
+
+        def observe_page(*args):
+            page = real_page(*args)
+            pages.append(page)
+            return page
+
+        with patch.object(storage, "ARCHIVE_REPLAY_PAGE_BYTES", 2048), patch.object(
+            storage, "archive_page", side_effect=observe_page
+        ):
+            with closing(self.store.archive_iter(1000, 1100, chunk_size=101)) as replay:
+                first = next(replay)
+                with closing(sqlite3.connect(self.store.path, timeout=1)) as writer:
+                    writer.execute("UPDATE app_meta SET value=value")
+                    writer.commit()
+                    self.assertEqual(writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+                actual = [first, *replay]
+
+        self.assertEqual(actual, expected)
+        self.assertGreater(len(pages), 3)
+        self.assertTrue(any(len(page) == 1 and page[0]["state"] == "3" for page in pages))
+        self.assertTrue(any(row["received_ts"] == 1200.0 for row in actual))
+
     def test_publish_guard_blocks_atomic_model_replace(self):
         agent = self._agent()
         self.store.save_model(agent["id"], {"version": 1, "value": "old"})

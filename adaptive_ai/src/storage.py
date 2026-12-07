@@ -1,5 +1,5 @@
 from itertools import islice
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from collections import deque
 import json
 import os
@@ -14,9 +14,11 @@ import time
 import uuid
 from settings import (DATA_DIR, DB_PATH, OPTIONS, clamp, iso_now, now_ts)
 from storage_budget import BudgetConnection, StorageBudget, StoragePressure
-from archive_reads import archive_query
+from archive_reads import archive_page, archive_query, open_archive_reader
 from sqlite_background import is_sqlite_busy
 from sqlite_health import SQLiteHealth
+
+ARCHIVE_REPLAY_PAGE_BYTES = 2 * 1024 * 1024
 
 CONFIDENCE_REPORT_CACHES = frozenset({
     'confidence_selection_scan_cache', 'confidence_final_report_cache',
@@ -1601,37 +1603,30 @@ class Store:
                         yield dict(row)
             return
 
-        last_ts = None
-        last_id = None
-        base_where = list(where)
-        base_vals = list(vals)
-        while True:
-            page_where = list(base_where)
-            page_vals = list(base_vals)
-            if last_ts is not None:
-                page_where.append("(ts>? OR (ts=? AND id>?))")
-                page_vals.extend([float(last_ts), float(last_ts), int(last_id)])
-            page_sql = (
-                "SELECT * FROM entity_history"
-                + ((" WHERE " + " AND ".join(page_where)) if page_where else "")
-                + " ORDER BY ts,id LIMIT ?"
-            )
-            page_vals.append(size)
-            with self.conn() as c:
-                batch = archive_query(c, page_sql, page_vals, snapshot=True).fetchall()
-            if not batch:
-                break
-            from training_generation import advancing_cursor
-            advancing_cursor(None if last_ts is None else (last_ts,last_id),
-                (float(batch[-1]['ts']),int(batch[-1]['id'])), table='entity_history',
-                strategy='checkpointed_archive_read', rows=len(batch), job_id=None,
-                query_key='archive_iter')
-            for row in batch:
-                item = dict(row)
-                last_ts, last_id = float(item["ts"]), int(item["id"])
-                yield item
-            if len(batch) < size:
-                break
+        previous = None
+        with closing(open_archive_reader(self.path)) as reader:
+            while True:
+                page_where = list(where)
+                page_vals = list(vals)
+                if previous is not None:
+                    page_where.append("(ts,id)>(?,?)")
+                    page_vals.extend(previous)
+                page_sql = (
+                    "SELECT * FROM entity_history"
+                    + ((" WHERE " + " AND ".join(page_where)) if page_where else "")
+                    + " ORDER BY ts,id LIMIT ?"
+                )
+                page_vals.append(size)
+                batch = archive_page(reader, page_sql, page_vals, ARCHIVE_REPLAY_PAGE_BYTES)
+                if not batch:
+                    break
+                from training_generation import advancing_cursor
+                cursor = (float(batch[-1]["ts"]), int(batch[-1]["id"]))
+                advancing_cursor(previous, cursor, table="entity_history",
+                    strategy="checkpointed_archive_read", rows=len(batch), job_id=None,
+                    query_key="archive_iter")
+                previous = cursor
+                yield from batch
 
     def archive_change_iter(self, start_ts=None, end_ts=None, entity_ids=None, chunk_size=2000):
         """Stream only effective per-entity state/attribute changes.

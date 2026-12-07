@@ -93,6 +93,15 @@ class RAMReplayIndexParityTests(unittest.TestCase):
             base.close()
             ram.close()
 
+    def test_tracker_owned_archive_connection_cannot_mutate_replay_inputs(self):
+        tracker = SQLiteTemporalTracker(self.store, ["sensor.a"], context_stub(), 4.0, 50.0)
+        try:
+            self.assertTrue(tracker._base_bulk_before(["sensor.a"], 20.0, 64))
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                tracker.conn.execute("UPDATE entity_history SET state='changed'")
+        finally:
+            tracker.close()
+
     def test_tiny_budget_uses_exact_sqlite_fallback(self):
         index = self.build_index(max_bytes=1024)
         self.assertEqual(index.status()["indexed_entities"], 0)
@@ -115,6 +124,32 @@ class RAMReplayIndexParityTests(unittest.TestCase):
             base.close()
             ram.close()
 
+
+    def test_large_attribute_burst_stops_ram_admission_before_a_fetch_batch(self):
+        rows = [
+            ("sensor.large", 5.0 + idx / 2, str(idx), {"payload": "x" * 32768 + str(idx)},
+             None, "live", 5.0 + idx / 2)
+            for idx in range(72)
+        ]
+        self.store.archive_batch(rows)
+        connection = sqlite3.connect(self.store.path)
+        connection.row_factory = sqlite3.Row
+        try:
+            index = RAMReplayIndex.build(connection, ["sensor.large"], 4.0, 50.0,
+                                         max_bytes=1024 * 1024)
+        finally:
+            connection.close()
+        self.assertIn("sensor.large", index.fallback_entities)
+        self.assertLess(index.rows_loaded, 20)
+        plain = SQLiteTemporalTracker(self.store, ["sensor.large"], context_stub(), 4.0, 50.0)
+        fallback = SQLiteTemporalTracker(self.store, ["sensor.large"], context_stub(), 4.0, 50.0,
+                                         ram_replay_index=index)
+        try:
+            self.assertEqual(plain._base_bulk_before(["sensor.large"], 50.0, 64),
+                             fallback._base_bulk_before(["sensor.large"], 50.0, 64))
+        finally:
+            plain.close()
+            fallback.close()
 
     def test_partial_budget_mixes_ram_and_sqlite_without_order_change(self):
         # Leave just over the admission guard: sensor.a fits first, then the remaining

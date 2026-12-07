@@ -1876,7 +1876,7 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
         result.sort(key=self._row_order)
         return result
 
-    def _feature_interval_rows(self, entity_ids, lo, hi):
+    def _feature_interval_rows(self, entity_ids, lo, hi, *, per_entity_limit=None):
         """Rows that became causally visible since the previous replay timestamp.
 
         Split the two causal eligibility paths so SQLite can use a lower-bound range
@@ -1893,6 +1893,7 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
         lo, hi = float(lo), float(hi)
         if hi <= lo:
             return []
+        limit = self.HISTORY_SAMPLES if per_entity_limit is None else per_entity_limit
         result = []
         for ids in self._chunks(entity_ids):
             parts, params = [], []
@@ -1908,7 +1909,7 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
                     "AND received_time<=? "
                     "ORDER BY event_time DESC,received_time DESC,event_key DESC LIMIT ?)"
                 )
-                params.extend([eid, lo, hi, hi, self.HISTORY_SAMPLES])
+                params.extend([eid, lo, hi, hi, limit])
 
                 # Late packets whose event_time was already behind the previous cursor.
                 # The extra entity+received_time index makes an empty increment O(range)
@@ -1922,7 +1923,7 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
                     "AND event_time<=? "
                     "ORDER BY event_time DESC,received_time DESC,event_key DESC LIMIT ?)"
                 )
-                params.extend([eid, lo, hi, lo, self.HISTORY_SAMPLES])
+                params.extend([eid, lo, hi, lo, limit])
             if not parts:
                 continue
             sql = " UNION ALL ".join(parts)
@@ -1940,7 +1941,7 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
                 grouped.setdefault(row["entity_id"], []).append(row)
             for eid in sorted(grouped):
                 rows = sorted(grouped[eid], key=self._row_order)
-                result.extend(rows[-self.HISTORY_SAMPLES:])
+                result.extend(rows[-limit:])
         result.sort(key=self._row_order)
         return result
 
@@ -1993,14 +1994,14 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
 
     def _home_seed_interval_rows(self, entity_ids, lo, hi):
         base = super()._home_seed_interval_rows(entity_ids, lo, hi)
-        fast = self._feature_interval_rows(entity_ids, lo, hi)
+        fast = self._feature_interval_rows(entity_ids, lo, hi, per_entity_limit=1)
         grouped = {}
         for row in [*base, *fast]:
             grouped.setdefault(row["entity_id"], []).append(row)
         out = []
         for eid in sorted(grouped):
             rows = grouped[eid]
-            out.extend(self._compact_rows(rows, max(1, len(rows))))
+            out.extend(self._compact_rows(rows, 1))
         out.sort(key=self._row_order)
         return out
 

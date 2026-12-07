@@ -1,6 +1,9 @@
 """Read the same archive rows through a table scan if an index is corrupt."""
+from contextlib import closing
+from pathlib import Path
 import re
 import sqlite3
+import sys
 
 from sqlite_background import is_sqlite_corruption
 
@@ -119,3 +122,24 @@ def archive_query(connection, sql, parameters=(), *, snapshot=False):
     if not sql.lstrip().upper().startswith("SELECT") or not _TABLE.search(sql):
         return connection.execute(sql, parameters)
     return ArchiveReadCursor(connection, sql, parameters, snapshot=snapshot)
+
+def open_archive_reader(path):
+    connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
+                                 uri=True, timeout=30)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def archive_page(connection, sql, parameters, max_bytes):
+    """Materialize one short snapshot with a byte cap and at most one row read-ahead."""
+    page = []
+    used = 0
+    with closing(archive_query(connection, sql, parameters, snapshot=True)) as cursor:
+        for record in cursor:
+            row = dict(record)
+            size = sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
+            if page and used + size > max_bytes:
+                break  # The next keyset query starts at the last accepted row.
+            page.append(row)
+            used += size
+    return page

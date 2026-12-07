@@ -187,6 +187,51 @@ class IncrementalTemporalReplayTests(unittest.TestCase):
                 msg=key,
             )
 
+    def test_home_seed_advance_keeps_latest_causal_row_without_loading_burst(self):
+        motion = "binary_sensor.motion"
+        target = "light.room"
+        states = {motion: state(motion, "off", device_class="motion"), target: state(target, "off")}
+        registry = {motion: {"area_id": "test_room"}, target: {"area_id": "test_room"}}
+        ctx = self.context(states, registry)
+        self.store.archive_batch([
+            (motion, self.base + offset / 10, "on" if offset % 2 else "off",
+             {"device_class": "motion"}, None, "test")
+            for offset in range(0, 250)
+        ])
+        self.store.archive_batch([
+            (motion, self.base + 27, "on", {"device_class": "motion"}, None, "test", self.base + 31)
+        ])
+        journal = FeatureJournal(self.store)
+        journal.record(motion, states[motion], event_time=self.base + 26,
+                       received_time=self.base + 29, source="ha_state_changed")
+
+        for tracker_type in (SQLiteTemporalTracker, ObservationSQLiteTemporalTracker):
+            with self.subTest(tracker=tracker_type.__name__):
+                class Reference(tracker_type):
+                    def _home_seed_interval_rows(self, entity_ids, lo, hi):
+                        rows = self._base_interval_rows(entity_ids, lo, hi)
+                        if isinstance(self, ObservationSQLiteTemporalTracker):
+                            rows.extend(self._feature_interval_rows(entity_ids, lo, hi))
+                        return rows
+
+                actual = tracker_type(self.store, [motion], ctx, self.base, self.base + 65)
+                expected = Reference(self.store, [motion], ctx, self.base, self.base + 65)
+                try:
+                    for tick in (40, 60, 61, 58):
+                        actual.advance(self.base + tick)
+                        expected.advance(self.base + tick)
+                        self.assertEqual(actual._home_seed_rows, expected._home_seed_rows)
+                        self.assertEqual(
+                            actual.history.home_context.forecast(target, self.base + tick),
+                            expected.history.home_context.forecast(target, self.base + tick),
+                        )
+                    advanced = actual._home_seed_interval_rows([motion], self.base + 10, self.base + 31)
+                    self.assertEqual(len(advanced), 1)
+                    self.assertEqual(advanced[0]["ts"], self.base + 27)
+                finally:
+                    actual.close()
+                    expected.close()
+
     def test_large_home_context_forward_gap_rebuilds_exact_30_second_view(self):
         motion = "binary_sensor.kitchen_motion"
         radar = "binary_sensor.kitchen_presence"

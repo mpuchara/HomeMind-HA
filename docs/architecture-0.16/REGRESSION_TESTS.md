@@ -30,3 +30,5 @@ Granica treningowa w procesie nadrzędnym: 63 testy i 3 podtesty na Windows/Pyth
 Kolejność przygotowania Rebuild: 64 testy i 3 podtesty Windows/Python 3.11. Regresja sprawdza istniejącą historię kontekstu i pojedynczy causal seed przy pustym oknie urządzenia; kopiowanie historii kontekstu nie rozpoczyna się.
 
 Niezależna rejestracja pasywnego Candidate: 47 testów Windows/Python 3.11 obejmujących transport, Candidate, kontekst i kompozycję. Regresja przytrzymuje blokadę menedżera i obserwuje przekazanie dwóch kolejnych aktualizacji stanu.
+
+Porcjowany replay, tracker i RAM: 79 testów i 2 podtesty Windows/Python 3.11. Regresje obejmują remis znacznika czasu, duży rekord, checkpoint WAL między porcjami, read-only, skok i rewind osi czasu oraz odrzucenie indeksowania encji przy limicie RAM. Zestaw obejmuje rzeczywisty proces potomny i istniejące regresje uszkodzonych indeksów.

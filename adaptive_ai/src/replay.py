@@ -6,7 +6,7 @@ import json
 import math
 import sqlite3
 from contextlib import closing
-from archive_reads import archive_query
+from archive_reads import archive_query, open_archive_reader
 import threading
 import time
 from array import array
@@ -351,19 +351,16 @@ class RAMReplayIndex:
     def _load_query(self, connection, timeline, sql, params, remaining_bytes):
         with closing(archive_query(connection, sql, params, snapshot=True)) as cursor:
             self.sql_queries += 1
-            while True:
-                batch = cursor.fetchmany(self.FETCH_ROWS)
-                if not batch:
-                    break
-                for row in batch:
-                    timeline.append(row)
-                    self.rows_loaded += 1
-                # Finalization creates reordered primitive arrays temporarily. Reserve about
-                # 2x the retained payload so building one pathological entity cannot push the
-                # worker through its RAM ceiling before we can fall back to SQLite.
-                if timeline.memory_bytes() * 2 > max(1, int(remaining_bytes)):
+            for count, row in enumerate(cursor, 1):
+                timeline.append(row)
+                self.rows_loaded += 1
+                # Admit before fetching the next row. A burst of large attributes
+                # must not overshoot the budget by one full fetchmany batch.
+                if timeline.memory_bytes() * 2 > remaining_bytes:
                     return False
-                TRAINING_BUDGET.checkpoint("ram_replay_index_rows")
+                if count % self.FETCH_ROWS == 0:
+                    TRAINING_BUDGET.checkpoint("ram_replay_index_rows")
+            TRAINING_BUDGET.checkpoint("ram_replay_index_rows")
             return True
 
     def _load_entity(self, connection, eid, remaining_bytes):
@@ -1039,7 +1036,7 @@ class SQLiteTemporalTracker:
                  connection=None, ram_replay_index=None,
                  transition_edge_index=None, home_statistics=None):
         self._owns_connection = connection is None
-        self.conn = connection or sqlite3.connect(store.path, timeout=30)
+        self.conn = connection if connection is not None else open_archive_reader(store.path)
         self.conn.row_factory = sqlite3.Row
         self._archive_received_index = bool(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' "
@@ -1332,9 +1329,8 @@ class SQLiteTemporalTracker:
         # Seed advancement follows the same source contract as _bulk_before(). The base
         # tracker has only entity_history; observation-contract subclasses add their fast
         # received-time journal here so the moving t-30 seed remains exact.
-        return self._base_interval_rows(
-            entity_ids, lo, hi, per_entity_limit=None
-        )
+        # Only the newest eligible row per entity can replace the prior seed.
+        return self._base_interval_rows(entity_ids, lo, hi, per_entity_limit=1)
 
     def _home_interval_rows(self, entity_ids, lo, hi):
         # Deliberately raw archive only. Observation-contract v12 historically augmented
