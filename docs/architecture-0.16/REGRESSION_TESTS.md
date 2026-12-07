@@ -40,3 +40,5 @@ Migawki odczytów punktowych i synchronizacja segmentu: 80 testów i 2 podtesty 
 Projekcja bez zapisu zakresu segmentu: 97 testów i 5 podtestów Windows/Python 3.11. Rzeczywisty worker trenował z luką Recorder i opublikował Shadow bez tabeli recovery_projection. Regresje sprawdzają niezależne granice dwóch połączeń, filtr czasu odbioru historycznych i szybkich obserwacji oraz ukrycie checkpointów bez ich usuwania.
 
 Bezpośredni czytnik zakresu i causal seed: 71 testów i 3 podtesty Windows/Python 3.11 w zestawach WAL, odzyskiwania, selektywnego kopiowania i rzeczywistego workera. Porównanie relacyjne zachowuje identyczne rekordy po dopisaniu wiersza do głównej bazy po granicy. Ukierunkowane regresje sprawdziły też odmowę pustego Rebuild i publikację po luce Recorder.
+
+Bezpośrednie punktowe i ograniczone przyrostowe odczyty trackera: 94 testy i 5 podtestów na Windows/Python 3.11. Ukierunkowane próby objęły zgodność danych po późnym odbiorze i dopisaniu wiersza, odmowę po zmianie prefiksu, rzeczywistą publikację modelu Shadow po odczytach ze wspólnej bazy z wyłączonym indeksem RAM oraz niezależną ścieżkę z luką Recorder.

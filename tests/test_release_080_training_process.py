@@ -712,6 +712,12 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(result['agent_mode'],'shadow')
         self.assertEqual(result['agent_progress'],1.)
 
+    def test_worker_reads_clean_point_history_directly_from_shared_archive(self):
+        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
+                                         inherit_storage_budget=True, ram_index_disabled=True)
+        self.assertGreater(result["shared_history_lookups"], 0)
+        self.assertEqual(result["agent_mode"], "shadow")
+
     def test_generation_child_completes_with_real_damaged_context_provenance(self):
         result=self.run_worker_fixture(samples=480,corruption_recovery=True,
             qualify=True,inherit_storage_budget=True,corrupt_context_provenance=True)
@@ -768,7 +774,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                            two_agents=False, http_gap=False, kill_and_restart=False,
                              expect_unavailable=False, large_noise_rows=0, inherit_storage_budget=False, rich_checkpoints=False,
                              corrupt_context_provenance=False,hold_source_writer=False,
-                             parent_boundary=False):
+                             parent_boundary=False, ram_index_disabled=False):
         with tempfile.TemporaryDirectory(prefix="hm-worker-smoke-") as root:
             db = Path(root) / "adaptive_ai.db"
             store = Store(db)
@@ -886,6 +892,9 @@ class ActualWorkerSmoke(unittest.TestCase):
                 "feature_dimensions": 128,
             })
             job_id = "worker-smoke"
+            if ram_index_disabled:
+                options["training_ram_replay_index_mb"] = 0
+
             job = {
                 "format": JOB_FORMAT,
                 "version": JOB_VERSION,
@@ -1279,6 +1288,7 @@ runpy.run_path(args[0],run_name='__main__')
                 "fixture_state_entities": len(state_map),
                 "sequence_chunks_completed": result.get('sequence_chunks_completed'),
                 "stateful_replay": (result.get('temporal_replay') or {}).get('continuation'),
+                "shared_history_lookups": result["temporal_replay"].get("totals", {}).get("shared_history_lookups", 0),
                 "training_session_profile": result.get('training_session_profile'),
                 "agent_mode": trained_agent["mode"],
                 "agent_progress": trained_agent["training_progress"],

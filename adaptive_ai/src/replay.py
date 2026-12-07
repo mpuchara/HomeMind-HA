@@ -1034,13 +1034,16 @@ class SQLiteTemporalTracker:
     def __init__(self, store, watched, context, start, end, query_cache=None,
                  home_context_cache=None, context_cache_contract=None,
                  connection=None, ram_replay_index=None,
-                 transition_edge_index=None, home_statistics=None):
+                 transition_edge_index=None, home_statistics=None, shared_archive=None):
         self._owns_connection = connection is None
         reader = getattr(store, "open_archive_reader", None)
         self.conn = connection if connection is not None else (
             reader() if reader is not None else open_archive_reader(store.path)
         )
         self.conn.row_factory = sqlite3.Row
+        self.shared_archive = shared_archive
+        self._shared_archive_reader = None
+        self._shared_archive_unreadable = set()
         self._archive_received_index = bool(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' "
             "AND name='idx_entity_history_received_ts' AND tbl_name='entity_history'").fetchone())
@@ -1099,6 +1102,7 @@ class SQLiteTemporalTracker:
             "ram_index_lookups": 0,
             "ram_index_rows": 0,
             "ram_index_lookup_seconds": 0.0,
+            "shared_history_lookups": 0,
             "sqlite_fallback_lookups": 0,
             "sqlite_fallback_seconds": 0.0,
             "transition_edge_index_lookups": 0,
@@ -1184,15 +1188,44 @@ class SQLiteTemporalTracker:
             self.query_cache.put(sql, params, rows)
         return rows
 
-    def _sqlite_base_bulk_before(self, entity_ids, ts, count):
-        """Last count rows per entity using indexed LIMIT subqueries in one round-trip.
+    def _shared_history_asof_rows(self, entity_ids, ts, count, *, since=None):
+        if self.shared_archive is None:
+            return [], entity_ids
+        from sqlite_background import is_sqlite_corruption
+        from training_snapshot import shared_history_before
 
-        A window-function scan still walks every historical row for the selected
-        entities. UNIONing small per-entity LIMIT queries keeps the entity_time index hot
-        while eliminating Python's old N+1 connection/query loop.
-        """
-        result = []
+        path, boundary, scoped_entities = self.shared_archive
+        window = boundary.get("history_window") or {}
+        left = ts if since is None else since
+        if not window.get("start_ts", float("inf")) <= left <= ts <= boundary["end_ts"]:
+            return [], entity_ids
+        result, remaining = [], []
+        for entity in entity_ids:
+            if entity not in scoped_entities or entity in self._shared_archive_unreadable:
+                remaining.append(entity)
+                continue
+            if self._shared_archive_reader is None:
+                self._shared_archive_reader = open_archive_reader(path)
+            try:
+                rows = shared_history_before(self._shared_archive_reader, boundary, entity, ts, count,
+                                             since=since)
+            except sqlite3.DatabaseError as exc:
+                if not is_sqlite_corruption(exc):
+                    raise
+                self._shared_archive_unreadable.add(entity)
+                remaining.append(entity)
+            else:
+                result.extend(rows)
+                self._metrics["shared_history_lookups"] += 1
+                self._metrics["sql_queries"] += 1
+                self._metrics["rows_loaded"] += len(rows)
+            TRAINING_BUDGET.checkpoint("temporal_shared_before_query")
+        return result, remaining
+
+    def _sqlite_base_bulk_before(self, entity_ids, ts, count):
+        """Last count rows per entity using indexed LIMIT subqueries."""
         count = max(1, int(count))
+        result, entity_ids = self._shared_history_asof_rows(entity_ids, ts, count)
         for ids in self._chunks(entity_ids):
             parts, params = [], []
             for eid in ids:
@@ -1216,6 +1249,10 @@ class SQLiteTemporalTracker:
         if float(hi) <= float(lo):
             return []
         result = []
+        if per_entity_limit is not None:
+            result, entity_ids = self._shared_history_asof_rows(
+                entity_ids, float(hi), max(1, int(per_entity_limit)), since=float(lo),
+            )
         columns = "id,entity_id,ts,received_ts,state,attributes_json,context_user_id,source"
         # The late-receipt branch must seek by receipt time, not scan the entire
         # old entity prefix. Reuse the existing index; no schema/disk growth.
@@ -1749,6 +1786,9 @@ class SQLiteTemporalTracker:
             return
         self._closed = True
         self.state_cache.clear()
+        if self._shared_archive_reader is not None:
+            self._shared_archive_reader.close()
+            self._shared_archive_reader = None
         if self._owns_connection:
             try:
                 self.conn.close()

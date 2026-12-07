@@ -367,6 +367,47 @@ def shared_history_page(connection, boundary, entity, lo, hi, *, after=None, lim
             yield cursor
 
 
+def shared_history_before(connection, boundary, entity, ts, count, *, since=None):
+    """Match the generation's as-of rows, including only its one pre-window seed."""
+    start = boundary["history_window"]["start_ts"]
+    upper = boundary["tables"][HISTORY_EVENTS]["upper"]
+    ts = float(ts)
+    since = float(since) if since is not None else None
+    if not start <= (ts if since is None else since) <= ts <= boundary["end_ts"]:
+        raise ValueError("As-of lookup falls outside the frozen training window")
+    count = max(1, int(count))
+    columns = "id,entity_id,ts,received_ts,state,attributes_json,context_user_id,source"
+    event_lower = "ts>=?" if since is None else "ts>?"
+    lower = start if since is None else since
+    branches = [
+        f"SELECT * FROM (SELECT {columns} FROM entity_history "
+        f"WHERE entity_id=? AND {event_lower} AND ts<=? AND id<=? "
+        "AND COALESCE(received_ts,ts)<=? ORDER BY ts DESC,id DESC LIMIT ?)"
+    ]
+    values = [entity, lower, ts, upper, ts, count]
+    if since is not None:
+        branches.append(
+            f"SELECT * FROM (SELECT {columns} FROM entity_history "
+            "WHERE entity_id=? AND ts>=? AND ts<=? AND id<=? AND received_ts>? AND received_ts<=? "
+            "ORDER BY ts DESC,id DESC LIMIT ?)"
+        )
+        values.extend((entity, start, since, upper, since, ts, count))
+    seed_delta = " AND received_ts>?" if since is not None else ""
+    branches.append(
+        f"SELECT * FROM (SELECT {columns} FROM entity_history WHERE entity_id=? AND ts<? AND id<=? "
+        "ORDER BY ts DESC,id DESC LIMIT 1) "
+        f"WHERE COALESCE(received_ts,ts)<=?{seed_delta}"
+    )
+    values.extend((entity, start, upper, ts))
+    if since is not None:
+        values.append(since)
+    values.append(count)
+    sql = " UNION ALL ".join(branches) + " ORDER BY ts DESC,id DESC LIMIT ?"
+    with archive_entity_snapshot(connection, boundary, HISTORY_EVENTS, entity):
+        with closing(connection.execute(sql, values)) as cursor:
+            return [dict(row) for row in cursor]
+
+
 def validate(connection, boundary):
     if schema_manifest(connection,boundary['schema'])!=boundary['schema']:
         raise RuntimeError('Training source schema/guards changed; previous model retained')

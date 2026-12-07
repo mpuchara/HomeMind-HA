@@ -170,6 +170,43 @@ class TrainingWALTests(unittest.TestCase):
                 with shared_history_page(source, boundary, entity, 0, hi):
                     self.fail("uncaptured interval exposed")
 
+    def test_tracker_point_reads_match_private_generation_and_reject_prefix_mutation(self):
+        from types import SimpleNamespace
+        from replay import SQLiteTemporalTracker
+        from training_snapshot import TrainingInputChanged
+
+        entity = "switch.target"
+        self.store.archive_batch([
+            (entity, 850., "off", {}, None, "test", 1200.),
+            (entity, 990., "on", {}, None, "test", 1010.),
+        ])
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        store = SimpleNamespace(path=self.fixture.fixture.destination)
+        context = SimpleNamespace(options={}, relevant_entities=lambda: [])
+        reference = SQLiteTemporalTracker(store, [entity], context, 900, 77000)
+        live = SQLiteTemporalTracker(store, [entity], context, 900, 77000,
+                                     shared_archive=(self.store.path, boundary, {entity}))
+        try:
+            self.store.archive_batch([(entity, 975., "external", {}, None, "live")])
+            for stamp in (950, 1000, 1200, 980):
+                self.assertEqual(reference._base_bulk_before([entity], stamp, 4),
+                                 live._base_bulk_before([entity], stamp, 4))
+            for lo, hi in ((950, 1000), (1000, 1100), (1100, 1250)):
+                self.assertEqual(
+                    reference._base_interval_rows([entity], lo, hi, per_entity_limit=4),
+                    live._base_interval_rows([entity], lo, hi, per_entity_limit=4),
+                )
+            self.assertEqual(live.stats()["shared_history_lookups"], 7)
+            self.assertFalse(live._shared_archive_reader.in_transaction)
+            with self.store.conn() as writer:
+                writer.execute("UPDATE entity_history SET state='changed' WHERE entity_id=? AND ts=990", (entity,))
+            with self.assertRaises(TrainingInputChanged):
+                live._base_bulk_before([entity], 1200., 4)
+        finally:
+            reference.close()
+            live.close()
+
     def test_page_uses_same_read_snapshot_as_entity_fence(self):
         from archive_reads import open_archive_reader
         from training_snapshot import TrainingInputChanged, archive_entity_snapshot, install

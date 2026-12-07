@@ -4154,6 +4154,7 @@ class HistoryManager(threading.Thread):
             connection=replay_connection,
             ram_replay_index=ram_replay_index,
             transition_edge_index=transition_edge_index,
+            shared_archive=getattr(self.engine, "shared_training_archive", None),
         )
         home_statistics = self._training_home_statistics(
             timeline.conn, ram_cover_start, ram_cover_end, persistent_cache)
@@ -4167,6 +4168,7 @@ class HistoryManager(threading.Thread):
             connection=replay_connection,
             ram_replay_index=ram_replay_index,
             transition_edge_index=transition_edge_index,
+            shared_archive=getattr(self.engine, "shared_training_archive", None),
             home_statistics=home_statistics,
         )
         self.training_phase_timings["tracker_init_seconds"] = round(
@@ -4543,7 +4545,7 @@ class HistoryManager(threading.Thread):
                 "rewinds", "sql_queries", "rows_loaded", "home_rebuilds",
                 "home_render_executes", "home_context_cache_hits",
                 "home_context_cache_misses", "legacy_asof_queries_estimate",
-                "ram_index_lookups", "ram_index_rows", "sqlite_fallback_lookups",
+                "ram_index_lookups", "ram_index_rows", "sqlite_fallback_lookups", "shared_history_lookups",
                 "transition_edge_index_lookups", "transition_edge_index_hits",
                 "transition_edge_index_fallbacks", "transition_edge_cursor_rewinds",
                 "transition_edge_rows_applied",

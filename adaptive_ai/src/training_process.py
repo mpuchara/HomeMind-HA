@@ -2149,6 +2149,7 @@ def _worker_main(job, transport):
 
     generation_report = None
     generation_path = None
+    shared_archive = None
     if job.get('training_generation'):
         _worker_configure_budget().begin(thread_name='adaptive-ai-index-process')
         from history_recovery import prepare_generation, RecoveryUnavailable
@@ -2186,8 +2187,9 @@ def _worker_main(job, transport):
                 durable_copy_progress=getattr(exc,'durable_copy_progress',None),
                 trace=traceback.format_exc(limit=12), **worker_sqlite_error(exc)))
             return 2
-        # This is a fresh child: all subsequent Store, context, RAM index, temporal
-        # and long-memory readers/writers share the SAME clean generation path.
+        if generation_report.get("archive_status") == "HISTORY_OK" and not generation_report["gaps"]:
+            shared_archive = (STORE.path, generation_report["snapshot_lifecycle"]["boundary"], frozenset(entities))
+        # Replay writes and recovery stay in the isolated generation.
         STORE.path = generation_path
         STORE.recovery_generation = True
         generation_limit=int(generation_report['generation_limit_bytes'])
@@ -2199,6 +2201,7 @@ def _worker_main(job, transport):
         job['_preparation_complete']=True
     STORE.checkpointed_archive_reads = True
     engine = TrainingWorkerEngine(job, STORE)
+    engine.shared_training_archive = shared_archive
     # Use the exact parent automation snapshot, including enabled controllers and
     # numeric thresholds. Cached HA discovery can be older than this job.
     from ha import AUTOMATION_KNOWLEDGE
