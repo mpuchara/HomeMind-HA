@@ -546,6 +546,27 @@ class CandidateShadowRuntimeTests(unittest.TestCase):
         self.assertEqual(hot["desired"], 1.0)
         self.executor.service.assert_not_called()
 
+    def test_candidate_does_not_use_state_from_before_reconciliation(self):
+        _, child = self._g1(prediction=1.0)
+        self.engine.state_event_transport = SimpleNamespace(checkpoint=lambda: (3, 0))
+        self.engine.state_resync_urgent = True
+        self.engine.state_resync_stats = {"urgent_requested": 1}
+
+        self.assertEqual(self._run_shadow(), {
+            "observation_gap": True, "reason": "ha_state_evidence_gap",
+        })
+        self.assertIsNone(self.manager.candidate_latest_runtime(child["generation_id"]))
+
+        self.engine.state_resync_urgent = False
+        self.manager.candidate_shadow_current_job = lambda: {"state_evidence_epoch": (0, 0)}
+        self.assertEqual(self._run_shadow(), {
+            "observation_gap": True, "reason": "ha_state_evidence_gap",
+        })
+        self.assertIsNone(self.manager.candidate_latest_runtime(child["generation_id"]))
+
+        self.manager.candidate_shadow_current_job = lambda: None
+        self.assertIn(child["generation_id"], self._run_shadow()["results"])
+
     def test_candidate_shadow_never_dispatches_home_assistant_service(self):
         self._g1(prediction=1.0)
         self._run_shadow()

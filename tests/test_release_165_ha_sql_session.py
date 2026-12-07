@@ -168,6 +168,14 @@ class HASession165Tests(unittest.TestCase):
             self.assert_closed(c)
         self.assertEqual(self.fake.state_resync_stats["urgent_requested"], 1)
         self.assertIsNone(self.fake.ws_error)
+        self.store.flush_events()
+        reopened = Store(self.store.path)
+        gaps = {row["kind"]: row["data"] for row in reopened.list_events()
+                if row["kind"].startswith("ha_subscription_gap_")}
+        opened = gaps["ha_subscription_gap_open"]
+        closed = gaps["ha_subscription_gap_closed"]
+        self.assertEqual(closed["detected_at"], opened["detected_at"])
+        self.assertGreaterEqual(closed["confirmed_at"], opened["detected_at"])
 
     def test_auth_failure_closes_session_before_resync(self):
         ws = self.socket([])

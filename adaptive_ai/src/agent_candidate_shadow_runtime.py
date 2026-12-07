@@ -27,7 +27,7 @@ from fast_runtime import is_fast_target
 from settings import parse_ts
 from inference_hot_path_metrics import observe_elapsed
 from telemetry import TELEMETRY
-from state_event_pipeline import install_state_event_wrapper
+from state_event_pipeline import install_state_event_wrapper, state_evidence_epoch
 from shared_inference_context import shared_inference_temporal
 from shared_observation_features import shared_entity_observations
 
@@ -964,7 +964,18 @@ def install(manager):
         # for every rejected observation into the same saturated storage path.
         return dict(observation_gap=True, reason=admission['reason'])
 
-    def _admit_observation(root_id):
+    def _admit_observation(root_id, job=None):
+        epoch = state_evidence_epoch(manager.engine)
+        if epoch is None or (job is not None and job.get("state_evidence_epoch", epoch) != epoch):
+            return _evidence_gap(root_id, reason="ha_state_evidence_gap")
+        runtime = _root_runtime(root_id)
+        previous_epoch = runtime.get("state_evidence_epoch")
+        if previous_epoch is not None and previous_epoch != epoch:
+            # There may have been no Candidate attempt while disconnected. Drop
+            # the previous pair's continuity before accepting fresh evidence.
+            runtime["bundle"] = None
+            runtime["generation_state"] = {}
+        runtime["state_evidence_epoch"] = epoch
         if decision_writes.full():
             # Worker-owned, bounded and subject to the existing retry cooldown.
             request_persistence()
@@ -1133,12 +1144,12 @@ def install(manager):
         # duplicate A/B samples. Deferred execution supplies the exact parent observation
         # captured before a newer Live inference can overwrite Engine.runtime.
         root_rt = _root_runtime(agent["id"])
-        gap = _admit_observation(agent['id'])
+        current_job = getattr(manager, "candidate_shadow_current_job", None)
+        current_job = current_job() if callable(current_job) else None
+        gap = _admit_observation(agent['id'], current_job)
         if gap:
             return gap
         previous_bundle = root_rt.get("bundle")
-        current_job = getattr(manager, "candidate_shadow_current_job", None)
-        current_job = current_job() if callable(current_job) else None
         deferred_summary = callable(getattr(manager, 'request_candidate_shadow_persistence', None))
         bundle = _bundle(
             agent, state_map,

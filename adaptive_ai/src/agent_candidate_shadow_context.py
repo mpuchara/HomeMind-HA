@@ -15,6 +15,7 @@ import math
 import time
 
 from agent_candidate_shadow_runtime import _generation
+from state_event_pipeline import state_evidence_epoch
 
 
 def install(manager):
@@ -49,8 +50,9 @@ def install(manager):
         original_features = policy_obj.features
 
         def features(state_map, history, at_ts=None):
-            result = original_features(state_map, history, at_ts=at_ts)
             call = calls.get(aid)
+            evidence_epoch = state_evidence_epoch(engine) if call and call.get("active") else None
+            result = original_features(state_map, history, at_ts=at_ts)
             if call and call.get("active"):
                 runtime = engine.runtime.get(aid) or {}
                 inference_ts = runtime.get("last_inference_ts")
@@ -75,6 +77,7 @@ def install(manager):
                     # immutable pass snapshot. Retaining the mapping avoids an O(home)
                     # copy on the Live critical path.
                     "state_map": state_map,
+                    "state_evidence_epoch": evidence_epoch,
                     "context_ts": context_ts,
                     "inference_ts": inference_ts,
                     "state_revision": getattr(tls, "state_revision", getattr(engine, "state_revision", None)) if tls is not None else getattr(engine, "state_revision", None),
@@ -156,6 +159,7 @@ def install(manager):
             "agent": dict(agent),
             # Exact Root policy snapshot; no later engine.state_map reconstruction.
             "state_map": capture["state_map"],
+            "state_evidence_epoch": capture["state_evidence_epoch"],
             "context_ts": context_ts,
             "inference_ts": final_inference,
             "state_revision": capture.get("state_revision"),

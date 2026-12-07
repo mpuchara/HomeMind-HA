@@ -229,7 +229,7 @@ def install(core):
         # Delegate to the authoritative Engine contract so runtime + durable
         # explicit_user_v8 evidence are preserved exactly like every other target.
         result = original_manual_hold(agent, rt, timestamp)
-        if is_fast_target(agent):
+        if result is not False and is_fast_target(agent):
             rt["manual_feedback_ts"] = max(rt.get("manual_feedback_ts", 0), float(timestamp))
         return result
 

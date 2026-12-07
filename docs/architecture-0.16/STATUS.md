@@ -15,3 +15,7 @@ Trwały zapis ręcznej obserwacji dla agenta przed kwalifikacją oraz zlecenie p
 Diagnostyka `ha_event_transport_gap` przechowuje pierwszy i ostatni znany czas odbioru pominiętych pozycji, liczbę pozycji i kanał. Wznowienie odbioru nie odtwarza ramek, których HA nie wysłał podczas rozłączenia. Okna utraty dowodów nadal wymagają podłączenia do kwalifikacji i publikacji.
 
 Gdy uzgodnienie po luce jeszcze trwa, manual feedback zapisuje potwierdzoną zmianę użytkownika bez kontekstowej etykiety Candidate. Regresja aktywnego WebSocket sprawdza również tę ścieżkę.
+
+Konsument zapisuje moment wykrycia rozłączenia potwierdzonej subskrypcji oraz potwierdzenie jej odzyskania. Candidate odrzuca kontekst z nieuzgodnionego stanu i odroczony kontekst ze starszej epoki. Przy zmianie epoki resetuje ciągłość porównania, także gdy podczas rozłączenia nie było prób inferencji. Granice połączenia oznaczają czasy obserwacji transportu; nie potwierdzają odzyskania historii przez Recorder.
+
+Wejście inferencji otwiera sesję SQLite dopiero przy pierwszym zwykłym żądaniu SQL. Test aktywnego wejścia `process_target` potwierdza brak otwierania SQLite dla konsumenta pracującego wyłącznie w RAM. Zwykła inferencja produkcyjna nadal zawiera ścieżki SQL. Ręczna blokada i jej źródło zapisują się w jednej transakcji; starszy odroczony zapis nie przywraca zwolnionej blokady.

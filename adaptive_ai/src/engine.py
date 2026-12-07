@@ -48,6 +48,8 @@ class HAEventStream(threading.Thread):
             self._consume, self._report_gap, lambda: STORE.connection_session(),
         )
         self.engine.state_event_transport = self.transport
+        self.subscription_confirmed = False
+        self.subscription_gap_start = None
         persist = getattr(engine, "persist_manual_state_feedback", None)
         self.manual_feedback_transport = None
         if persist is not None:
@@ -70,11 +72,27 @@ class HAEventStream(threading.Thread):
     def _report_manual_feedback_gap(self, interval):
         self._report_gap(interval, lane="manual_feedback")
 
+    def _observe_subscription(self, connected, receipt):
+        if not connected:
+            if self.subscription_confirmed and self.subscription_gap_start is None:
+                self.subscription_gap_start = receipt
+                STORE.event(None, "warning", "ha_subscription_gap_open", "HA subscription interrupted",
+                            {"detected_at": receipt})
+            self.subscription_confirmed = False
+            return
+        if self.subscription_gap_start is not None:
+            start = self.subscription_gap_start
+            self.subscription_gap_start = None
+            STORE.event(None, "warning", "ha_subscription_gap_closed", "HA subscription resumed",
+                        {"detected_at": start, "confirmed_at": max(start, receipt)})
+        self.subscription_confirmed = True
+
     def _consume(self, kind, payload):
         collector = getattr(self.engine, "universal_training_collector", None)
         if kind == "connection":
+            connected, receipt = payload
+            self._observe_subscription(connected, receipt)
             if collector is not None:
-                connected, receipt = payload
                 collector.notify("connection", connected, at=receipt)
             return
         if kind == "registry_gap":
@@ -97,12 +115,15 @@ class HAEventStream(threading.Thread):
         data['_hm_ws_received_ts'] = receipt
         data['_hm_ws_received_perf'] = receipt_perf
         data['_hm_state_event_timing'] = timing
+        eid = data.get("entity_id")
+        valid_state = isinstance(eid, str) and "." in eid
+        if valid_state:
+            self._observe_subscription(True, receipt)
         if self.manual_feedback_transport is not None:
             data['_hm_submit_manual_feedback'] = self._submit_manual_feedback
         self.engine.on_state_changed(data)
         if collector is not None:
-            eid = data.get("entity_id")
-            if not isinstance(eid, str) or "." not in eid:
+            if not valid_state:
                 collector.notify("gap", "invalid_state_event")
             else:
                 receipt = data["_hm_ws_received_ts"]
@@ -117,6 +138,8 @@ class HAEventStream(threading.Thread):
             collector.notify("gap", reason)
             if lane == "state":
                 collector.notify("connection", False)
+        if lane == "state" and reason == "state_event_queue_overflow":
+            self._observe_subscription(False, interval["first_received"])
         self._request_resync(reason)
         STORE.event(None, "warning", "ha_event_transport_gap", "An HA event transport lost records",
                     {**interval, "lane": lane})
@@ -340,7 +363,8 @@ class HAEventStream(threading.Thread):
                     self.engine.ws_connected = False
                     self.engine.ws_subscription_confirmed = False
                 self._request_resync(f"{type(exc).__name__}: {exc}")
-                self.transport.offer("connection", (False, now_ts()), 1)
+                detected_at = now_ts()
+                self.transport.offer("connection", (False, detected_at), 1, received_at=detected_at)
                 if self.stop_event.wait(backoff):
                     break
                 backoff = min(30.0, backoff * 1.7)
@@ -353,6 +377,7 @@ class Engine(threading.Thread):
         super().__init__(name="adaptive-ai-engine")
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
+        self.manual_hold_lock = threading.Lock()
         from live_card_updates import LiveCardUpdates
         self.live_card_updates = LiveCardUpdates()
         # Startup gate: initial HA snapshot/registry work may touch thousands of states.
@@ -1935,11 +1960,12 @@ class Engine(threading.Thread):
                     # Agent snapshots come from the routing cache. Control safety is still
                     # revalidated from durable config inside Executor before any HA call.
                     wrapped_started = time.perf_counter()
-                    # One connection for the complete registered pipeline. Individual
-                    # Store.conn() blocks still read fresh data and commit independently;
-                    # the nested Shadow session retains its bounded background timeout.
-                    session = getattr(STORE, "inference_connection_session",
-                                      getattr(STORE, "connection_session", None))
+                    # SQL-free paths skip connection setup. SQL callers share a lease
+                    # while preserving independent Store.conn() commit boundaries.
+                    session = getattr(STORE, "lazy_inference_connection_session", None)
+                    if session is None:
+                        session = getattr(STORE, "inference_connection_session",
+                                          getattr(STORE, "connection_session", None))
                     with session() if callable(session) else nullcontext():
                         self.process_agent(agent, states, changed_entities if changed_entities else None)
                     TELEMETRY.observe("wrapped_inference", (time.perf_counter() - wrapped_started) * 1000)
@@ -2000,11 +2026,13 @@ class Engine(threading.Thread):
                         {'reason': reason, 'error': str(exc), 'storage': storage_status(STORE)})
 
     def release_manual_hold(self, agent_id):
-        STORE.meta_set("manual_hold:" + agent_id, "0")
-        STORE.meta_set("manual_hold_source:" + agent_id, "")
-        rt = self.runtime.get(agent_id)
-        if rt:
-            rt["manual_override_until"] = 0.0
+        with self.manual_hold_lock:
+            released_at = now_ts()
+            STORE.meta_set_many({"manual_hold:" + agent_id: "0", "manual_hold_source:" + agent_id: ""})
+            with self.lock:
+                rt = self.runtime.setdefault(agent_id, {})
+                rt["manual_override_until"] = 0.0
+                rt["manual_hold_released_at"] = released_at
         self.wake_event.set()
 
     def _reward_pending(self, agent, rt, reward, reason, user_id=None, experience=None):
@@ -2073,12 +2101,17 @@ class Engine(threading.Thread):
                        for r in self.command_echoes.get(agent["target_entity"], [])[-1:])
 
     def set_manual_hold(self, agent, rt, timestamp):
-        with self.lock:
-            rt["manual_override_until"] = max(
-                rt.get("manual_override_until", 0), timestamp + timing_for(agent).manual_hold,
-            )
-        STORE.meta_set("manual_hold:" + agent["id"], str(rt["manual_override_until"]))
-        STORE.meta_set("manual_hold_source:" + agent["id"], "explicit_user_v8")
+        with self.manual_hold_lock:
+            if timestamp <= rt.get("manual_hold_released_at", 0):
+                return False
+            with self.lock:
+                until = max(rt.get("manual_override_until", 0), timestamp + timing_for(agent).manual_hold)
+                rt["manual_override_until"] = until
+            STORE.meta_set_many({
+                "manual_hold:" + agent["id"]: until,
+                "manual_hold_source:" + agent["id"]: "explicit_user_v8",
+            })
+        return True
 
     def process_agent(self, agent, state_map, changed_entities=None):
         aid = agent["id"]

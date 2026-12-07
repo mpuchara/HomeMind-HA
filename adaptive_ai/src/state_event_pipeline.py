@@ -41,12 +41,18 @@ def state_event_timing(data, observed_time):
     return StateEventTiming(updated, reported, float(receipt))
 
 
-def state_evidence_available(engine):
+def state_evidence_epoch(engine):
     transport = getattr(engine, "state_event_transport", None)
     if transport is None:
-        return True
-    return (not engine.state_resync_urgent
-            and transport.checkpoint()[1] == getattr(engine, "state_event_reconciled_gaps", 0))
+        return (0, 0)
+    losses = transport.checkpoint()[1]
+    if engine.state_resync_urgent or losses != getattr(engine, "state_event_reconciled_gaps", 0):
+        return None
+    return (engine.state_resync_stats.get("urgent_requested", 0), losses)
+
+
+def state_evidence_available(engine):
+    return state_evidence_epoch(engine) is not None
 
 
 class StateEventPipelineError(RuntimeError):

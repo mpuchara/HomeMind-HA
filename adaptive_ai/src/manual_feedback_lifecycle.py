@@ -225,9 +225,10 @@ def install_runtime(core):
                 else:
                     context = (policy.VERSION, policy.schema.VERSION, fingerprint, signature)
             with engine.lock:
-                rt["manual_override_until"] = max(
-                    rt.get("manual_override_until", 0), timestamp + timing_for(agent).manual_hold,
-                )
+                if timestamp > rt.get("manual_hold_released_at", 0):
+                    rt["manual_override_until"] = max(
+                        rt.get("manual_override_until", 0), timestamp + timing_for(agent).manual_hold,
+                    )
             submit({
                 "agent": agent, "state_map": {entity_id: new_state}, "timestamp": timestamp,
                 "before": before, "after": after, "origin": origin, "user_id": user_id,

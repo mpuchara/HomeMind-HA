@@ -32,6 +32,56 @@ class RuntimeRAMCache200Tests(unittest.TestCase):
     def session(self):
         return self.store.inference_connection_session()
 
+    def test_lazy_inference_leases_only_after_the_first_ordinary_sql_request(self):
+        with patch.object(self.pool, "acquire", wraps=self.pool.acquire) as acquire:
+            with self.store.lazy_inference_connection_session():
+                acquire.assert_not_called()
+            acquire.assert_not_called()
+
+            with self.store.lazy_inference_connection_session():
+                with self.store.conn(durable=True) as durable:
+                    self.assertEqual(durable.execute("PRAGMA synchronous").fetchone()[0], 2)
+                acquire.assert_not_called()
+                with self.store.conn() as first:
+                    self.assertEqual(first.execute("SELECT COUNT(*) FROM cache_test").fetchone()[0], 20)
+                with self.store.conn() as second:
+                    self.assertIs(first, second)
+            acquire.assert_called_once()
+
+        self.assertFalse(hasattr(self.store._connection_session, "connection"))
+        self.assertFalse(hasattr(self.store._connection_session, "inference_stack"))
+
+    def test_inference_entry_does_not_open_sqlite_for_an_in_memory_handler(self):
+        import engine as engine_module
+
+        with patch.object(engine_module, "STORE", self.store):
+            engine = engine_module.Engine()
+            for pool_name in ("control_workers", "poll_worker", "registry_worker", "housekeeping_worker"):
+                self.addCleanup(getattr(engine, pool_name).shutdown)
+            agent = support.agent()
+            with patch.object(engine, "process_agent") as process, patch(
+                "storage.sqlite3.connect", side_effect=AssertionError("unexpected SQLite connection")
+            ) as connect:
+                engine.process_target([agent])
+            process.assert_called_once_with(agent, {}, None)
+            connect.assert_not_called()
+
+    def test_meta_batch_publishes_only_after_correct_commit(self):
+        self.store.meta_set_many({"hold": "initial", "source": "initial"})
+        with self.assertRaises(ValueError), self.store.correct_label_transaction():
+            self.store.meta_set_many({"hold": "lost", "source": "lost"})
+            self.assertEqual(self.store.meta_get("hold"), "initial")
+            raise ValueError("rollback")
+        self.assertEqual(self.store.meta_get("hold"), "initial")
+        self.assertEqual(self.store.meta_get("source"), "initial")
+
+        with self.store.correct_label_transaction():
+            self.store.meta_set_many({"hold": "new", "source": "new"})
+            self.store.meta_set_many({"hold": "initial"})
+            self.assertEqual(self.store.meta_get("source"), "initial")
+        self.assertEqual(self.store.meta_get("hold"), "initial")
+        self.assertEqual(self.store.meta_get("source"), "new")
+
     def test_warm_inference_reuses_pages_and_prepared_statements_with_fresh_sql(self):
         with self.session() as first:
             self.assertEqual(first.execute('PRAGMA cache_size').fetchone()[0], -65536)

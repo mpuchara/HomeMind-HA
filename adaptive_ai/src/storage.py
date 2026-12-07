@@ -1,5 +1,5 @@
 from itertools import islice
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from collections import deque
 import json
 import os
@@ -270,6 +270,21 @@ class Store:
             raise
 
     @contextmanager
+    def lazy_inference_connection_session(self):
+        """Keep SQL out of an inference pass until a caller actually requests it."""
+        local = self._connection_session
+        if getattr(local, "connection", None) is not None or hasattr(local, "inference_stack"):
+            yield
+            return
+        with ExitStack() as stack:
+            local.inference_stack = stack
+            try:
+                yield
+            finally:
+                if hasattr(local, "inference_stack"):
+                    del local.inference_stack
+
+    @contextmanager
     def inference_connection_session(self):
         """Retain bounded SQLite caches, never retain a transaction or query result."""
         pool = self._runtime_sqlite_cache
@@ -373,7 +388,14 @@ class Store:
         if correct_label is not None:
             yield correct_label[0]
             return
-        borrowed = getattr(self._connection_session, "connection", None)
+        local = self._connection_session
+        borrowed = getattr(local, "connection", None)
+        inference_stack = getattr(local, "inference_stack", None)
+        if (borrowed is None and not durable and inference_stack is not None
+                and not getattr(local, "opening_session", False)):
+            # Disarm before entering the real session, whose fallback uses conn().
+            del local.inference_stack
+            borrowed = inference_stack.enter_context(self.inference_connection_session())
         # A critical write owns its connection so FULL cannot leak into a
         # borrowed inference session or be accidentally downgraded by one.
         reuse = not durable and borrowed is not None and not borrowed.in_transaction
@@ -1769,17 +1791,40 @@ class Store:
             c.execute("UPDATE agents SET training_state='waiting' WHERE training_state='paused' AND benchmark_score IS NULL AND training_cursor_ts IS NULL AND id NOT IN (SELECT agent_id FROM rl_models)")
 
     def meta_set(self, key, value):
-        key, value = str(key), str(value)
+        return self.meta_set_many({key: value})
+
+    def meta_set_many(self, values):
+        values = {str(key): str(value) for key, value in values.items()}
         with self.lock:
+            nested = getattr(self._connection_session, "correct_label", None) is not None
             with self._meta_lock:
-                if self._meta_cache.get(key) == value:
-                    return False
+                changed = (values if nested else
+                           {key: value for key, value in values.items() if self._meta_cache.get(key) != value})
+            if not changed:
+                return False
             with self.conn() as c:
-                c.execute("INSERT INTO app_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
-            with self._meta_lock:
-                self._meta_cache[key] = value
+                c.executemany(
+                    "INSERT INTO app_meta(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    changed.items(),
+                )
+            if nested:
+                # The outer Correct transaction owns commit. Read the committed values
+                # under the Store lock in case an intervening writer changed a key.
+                def publish():
+                    with self.lock:
+                        placeholders = ",".join("?" for _ in changed)
+                        with self.conn() as c:
+                            rows = c.execute(
+                                f"SELECT key,value FROM app_meta WHERE key IN ({placeholders})", tuple(changed),
+                            ).fetchall()
+                        with self._meta_lock:
+                            self._meta_cache.update((row[0], row[1]) for row in rows)
+                self.after_correct_label_commit(publish)
+            else:
+                with self._meta_lock:
+                    self._meta_cache.update(changed)
         return True
- 
 
     def save_adaptive_presence_checkpoint(self, key, model_json, ts, cutoff):
         """Commit restart state and the replay checkpoint together.

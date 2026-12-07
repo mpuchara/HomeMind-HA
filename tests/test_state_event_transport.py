@@ -352,3 +352,40 @@ def test_gap_persists_receipt_bounds_to_diagnostic_events(tmp_path):
                if event["kind"] == "ha_event_transport_gap")
     assert gap == {"reason": "state_event_queue_overflow", "first_received": 10.0,
                    "last_received": 12.0, "count": 2, "lost_total": 2, "lane": "state"}
+
+def test_manual_hold_release_cannot_be_undone_by_an_older_feedback(tmp_path):
+    import sqlite3
+    from engine import Engine
+    from storage import Store
+
+    store = Store(tmp_path / "test.db")
+    agent = support.agent()
+    aid = agent["id"]
+    hold = f"manual_hold:{aid}"
+    source = f"manual_hold_source:{aid}"
+    with patch.object(engine_module, "STORE", store):
+        engine = Engine()
+        rt = engine.runtime.setdefault(aid, {})
+        assert engine.set_manual_hold(agent, rt, 10.0)
+        first_until = rt["manual_override_until"]
+        with store.conn() as connection:
+            connection.execute(
+                "CREATE TRIGGER reject_hold_clear BEFORE UPDATE ON app_meta "
+                "WHEN NEW.key LIKE 'manual_hold_source:%' AND NEW.value='' "
+                "BEGIN SELECT RAISE(ABORT, 'internal fixture'); END"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            engine.release_manual_hold(aid)
+        assert rt["manual_override_until"] == first_until
+        assert float(store.meta_get(hold)) == first_until
+        assert store.meta_get(source) == "explicit_user_v8"
+        with store.conn() as connection:
+            connection.execute("DROP TRIGGER reject_hold_clear")
+
+        with patch.object(engine_module, "now_ts", return_value=20.0):
+            engine.release_manual_hold(aid)
+        assert not engine.set_manual_hold(agent, rt, 10.0)
+        assert rt["manual_override_until"] == 0.0
+        reopened = Store(store.path)
+        assert reopened.meta_get(hold) == "0"
+        assert reopened.meta_get(source) == ""

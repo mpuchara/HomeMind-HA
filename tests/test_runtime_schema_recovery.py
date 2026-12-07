@@ -1,5 +1,6 @@
 """Fresh Shadow schema checks avoid writer contention without a stale cache."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -60,7 +61,7 @@ class ShadowSchemaTests(unittest.TestCase):
         self.store.start_runtime_cache()
         self.addCleanup(self.store.stop_runtime_cache)
         with self.store.inference_connection_session():ensure_tables(self.store)
-        with sqlite3.connect(self.store.path) as c:
+        with closing(sqlite3.connect(self.store.path)) as c, c:
             c.execute('ALTER TABLE tiny_mlp_shadow_models DROP COLUMN training_json')
         with self.store.inference_connection_session():
             ensure_tables(self.store)
