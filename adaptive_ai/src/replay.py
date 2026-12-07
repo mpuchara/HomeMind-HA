@@ -6,7 +6,7 @@ import json
 import math
 import sqlite3
 from contextlib import closing
-from archive_reads import archive_query, open_archive_reader
+from archive_reads import archive_query, archive_read_snapshot, open_archive_reader
 import threading
 import time
 from array import array
@@ -1173,7 +1173,8 @@ class SQLiteTemporalTracker:
             if cached is not None:
                 self._metrics["ram_query_hits"] = int(self._metrics.get("ram_query_hits") or 0) + 1
                 return cached
-        rows = [dict(row) for row in archive_query(self.conn, sql, params, snapshot=True).fetchall()]
+        with closing(archive_query(self.conn, sql, params, snapshot=True)) as cursor:
+            rows = [dict(row) for row in cursor.fetchall()]
         self._metrics["sql_queries"] += 1
         self._metrics["rows_loaded"] += len(rows)
         if self.query_cache is not None:
@@ -1667,9 +1668,11 @@ class SQLiteTemporalTracker:
         )
 
     def _edges(self, eid, lo, hi):
-        previous = self._before(eid, lo, 1)
+        with archive_read_snapshot(self.conn):
+            previous = self._before(eid, lo, 1)
+            rows = self._base_interval_rows([eid], lo, hi, per_entity_limit=None)
         prev = state_scalar(self.state_cache.state(previous[-1])) if previous else None
-        for row in self._base_interval_rows([eid], lo, hi, per_entity_limit=None):
+        for row in rows:
             cur = state_scalar(self.state_cache.state(row))
             if prev is not None and cur is not None:
                 if cur > .25 and prev <= .25:

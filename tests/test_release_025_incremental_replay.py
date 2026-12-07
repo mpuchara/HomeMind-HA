@@ -187,6 +187,32 @@ class IncrementalTemporalReplayTests(unittest.TestCase):
                 msg=key,
             )
 
+    def test_archive_and_feature_reads_share_snapshot_without_pinning_after_lookup(self):
+        from unittest.mock import patch
+
+        entity = "binary_sensor.motion"
+        self.add(entity, self.base + 1, "off")
+        journal = FeatureJournal(self.store)
+        tracker = ObservationSQLiteTemporalTracker(
+            self.store, [entity], self.context({}), self.base, self.base + 10,
+        )
+        fetch_features = tracker._feature_bulk_before
+
+        def write_before_feature_read(*args):
+            journal.record(entity, state(entity, "on"), event_time=self.base + 2,
+                           received_time=self.base + 3, source="ha_state_changed")
+            return fetch_features(*args)
+
+        try:
+            with patch.object(tracker, "_feature_bulk_before", side_effect=write_before_feature_read):
+                rows = tracker._bulk_before([entity], self.base + 5)
+            self.assertEqual([row["state"] for row in rows], ["off"])
+            self.assertFalse(tracker.conn.in_transaction)
+            rows = tracker._bulk_before([entity], self.base + 5)
+            self.assertEqual([row["state"] for row in rows], ["off", "on"])
+        finally:
+            tracker.close()
+
     def test_home_seed_advance_keeps_latest_causal_row_without_loading_burst(self):
         motion = "binary_sensor.motion"
         target = "light.room"

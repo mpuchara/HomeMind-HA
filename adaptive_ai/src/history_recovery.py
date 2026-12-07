@@ -75,7 +75,26 @@ def safe_segments(report, start, end):
     return segments
 
 
-def project_segment(path, lo, hi):
+def trusted_segment_start(connection, entities, lo, hi):
+    """First timestamp with a causal observation for every archived entity."""
+    common = None
+    for entity in entities:
+        row = connection.execute(
+            "SELECT MIN(MAX(ts,COALESCE(received_ts,ts))) FROM recovery_rows "
+            "WHERE entity_id=? AND ts>=? AND ts<=? AND (received_ts IS NULL OR received_ts<=?)",
+            (entity, lo, hi, hi),
+        ).fetchone()
+        if row[0] is None:
+            return None
+        first = float(row[0])
+        common = first if common is None else max(common, first)
+    return common
+
+
+_UNCHECKED_SEGMENT = object()
+
+
+def project_segment(path, lo, hi, *, synchronized_start=_UNCHECKED_SEGMENT):
     """No seed, context checkpoint, late receipt or dwell can cross a gap."""
     with closing(sqlite3.connect(path)) as conn, conn:
         is_view = conn.execute("SELECT type FROM sqlite_master WHERE name='entity_history'").fetchone()[0] == 'view'
@@ -91,11 +110,10 @@ def project_segment(path, lo, hi):
         # Context remains unknown until each historically present entity has an
         # actual causal synchronization point in this segment. Never interpret
         # a missing seed as a verified absence/comfort observation.
-        required = conn.execute('SELECT COUNT(DISTINCT entity_id) FROM recovery_rows').fetchone()[0]
-        seeds = conn.execute('SELECT entity_id,MIN(MAX(ts,COALESCE(received_ts,ts))) FROM entity_history GROUP BY entity_id').fetchall()
-        if len(seeds) != required or not seeds:
-            return None
-        return max(float(r[1]) for r in seeds)
+        if synchronized_start is not _UNCHECKED_SEGMENT:
+            return synchronized_start
+        entities = [row[0] for row in conn.execute('SELECT DISTINCT entity_id FROM recovery_rows')]
+        return trusted_segment_start(conn, entities, lo, hi)
 
 
 LIFECYCLE_COLUMNS = ('training_state', 'mode', 'benchmark_score', 'benchmark_samples',

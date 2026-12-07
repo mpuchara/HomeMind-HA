@@ -25,6 +25,7 @@ from functools import lru_cache
 from itertools import islice
 import history as history_module
 import policy as policy_module
+from archive_reads import archive_read_snapshot
 import replay as replay_module
 import teaching as teaching_module
 from context import (
@@ -1966,8 +1967,9 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
         return ordered[-max(1, int(count)):]
 
     def _bulk_before(self, entity_ids, ts, count=replay_module.SQLiteTemporalTracker.HISTORY_SAMPLES):
-        base = super()._bulk_before(entity_ids, ts, count)
-        fast = self._feature_bulk_before(entity_ids, ts, count)
+        with archive_read_snapshot(self.conn):
+            base = super()._bulk_before(entity_ids, ts, count)
+            fast = self._feature_bulk_before(entity_ids, ts, count)
         grouped = {}
         for row in [*base, *fast]:
             grouped.setdefault(row["entity_id"], []).append(row)
@@ -1978,8 +1980,9 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
         return result
 
     def _interval_rows(self, entity_ids, lo, hi):
-        base = super()._interval_rows(entity_ids, lo, hi)
-        fast = self._feature_interval_rows(entity_ids, lo, hi)
+        with archive_read_snapshot(self.conn):
+            base = super()._interval_rows(entity_ids, lo, hi)
+            fast = self._feature_interval_rows(entity_ids, lo, hi)
         # Do not truncate here. _set_entity_rows merges this delta with the previous
         # bounded cache and then applies the exact 64-sample cap.
         grouped = {}
@@ -1993,8 +1996,9 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
         return result
 
     def _home_seed_interval_rows(self, entity_ids, lo, hi):
-        base = super()._home_seed_interval_rows(entity_ids, lo, hi)
-        fast = self._feature_interval_rows(entity_ids, lo, hi, per_entity_limit=1)
+        with archive_read_snapshot(self.conn):
+            base = super()._home_seed_interval_rows(entity_ids, lo, hi)
+            fast = self._feature_interval_rows(entity_ids, lo, hi, per_entity_limit=1)
         grouped = {}
         for row in [*base, *fast]:
             grouped.setdefault(row["entity_id"], []).append(row)

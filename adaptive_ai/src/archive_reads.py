@@ -1,5 +1,5 @@
 """Read the same archive rows through a table scan if an index is corrupt."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import re
 import sqlite3
@@ -122,6 +122,19 @@ def archive_query(connection, sql, parameters=(), *, snapshot=False):
     if not sql.lstrip().upper().startswith("SELECT") or not _TABLE.search(sql):
         return connection.execute(sql, parameters)
     return ArchiveReadCursor(connection, sql, parameters, snapshot=snapshot)
+
+@contextmanager
+def archive_read_snapshot(connection):
+    """Keep related reads in one snapshot without retaining it during replay."""
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owns_snapshot:
+            connection.rollback()
+
 
 def open_archive_reader(path):
     connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",

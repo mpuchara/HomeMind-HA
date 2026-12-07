@@ -2294,28 +2294,28 @@ def _worker_main(job, transport):
                 "checkpoint_meta": {},
             }]
         if generation_report and generation_report['gaps']:
-            from history_recovery import safe_segments, RecoveryUnavailable
+            from history_recovery import safe_segments, trusted_segment_start, RecoveryUnavailable
             lo = float(job.get('sequence_start_ts', job['start_ts']))
             hi = float(job.get('sequence_target_end_ts', job['end_ts']))
             segments = safe_segments(generation_report, lo, hi)
             synchronized_segments = []
             with STORE.conn() as conn:
-                required = conn.execute('SELECT COUNT(DISTINCT entity_id) FROM recovery_rows').fetchone()[0]
+                entities = [row[0] for row in conn.execute('SELECT DISTINCT entity_id FROM recovery_rows')]
                 for left, right in segments:
-                    seeds = conn.execute('SELECT entity_id,MIN(MAX(ts,COALESCE(received_ts,ts))) FROM recovery_rows WHERE ts>=? AND ts<=? AND (received_ts IS NULL OR received_ts<=?) GROUP BY entity_id', (left,right,right)).fetchall()
-                    if seeds and len(seeds) == required and max(float(r[1]) for r in seeds) < right:
-                        synchronized_segments.append((left,right))
+                    first = trusted_segment_start(conn, entities, left, right)
+                    if first is not None and first < right:
+                        synchronized_segments.append((left, right, first))
             segments = synchronized_segments
             if not segments:
                 raise RecoveryUnavailable('History quality insufficient: no trustworthy replay interval')
             base = dict(chunks[-1]['train_kwargs'])
             chunks = []
-            for index, (left, right) in enumerate(segments):
+            for index, (left, right, first) in enumerate(segments):
                 segment_kwargs = dict(base, continuation_from_ts=None, include_long_memory=False,
                     qualify=index == len(segments)-1, finalize_neural=index == len(segments)-1,
                     progress_lo=index/len(segments), progress_hi=(index+1)/len(segments))
                 chunks.append(dict(start_ts=left, end_ts=right, train_kwargs=segment_kwargs,
-                    checkpoint_cursor_ts=right, recovery_segment=True))
+                    checkpoint_cursor_ts=right, recovery_segment=True, synchronized_start=first))
         sequence_mode = bool(job.get("sequence_chunks"))
         total_value = 0
         chunk_reports = []
@@ -2344,7 +2344,10 @@ def _worker_main(job, transport):
             if chunk.get('recovery_segment'):
                 from history_recovery import project_segment
                 history.close_persistent_training_resources()
-                synchronized = project_segment(STORE.path, chunk['start_ts'], chunk['end_ts'])
+                synchronized = project_segment(
+                    STORE.path, chunk['start_ts'], chunk['end_ts'],
+                    synchronized_start=chunk['synchronized_start'],
+                )
                 if synchronized is None or synchronized >= chunk['end_ts']:
                     # This segment has no trustworthy common context. No decisions,
                     # zero rewards, benchmark rows or cursor checkpoint are emitted.

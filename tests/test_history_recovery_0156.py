@@ -124,6 +124,28 @@ class RealRecoveryTests(unittest.TestCase):
         self.assertEqual(visited, ['history:switch.unobserved'])
         self.assertFalse(self.destination.exists())
 
+    def test_segment_synchronization_can_be_reused_after_projection(self):
+        from history_recovery import trusted_segment_start
+
+        with closing(sqlite3.connect(self.destination)) as connection, connection:
+            connection.executescript("""
+                CREATE TABLE recovery_rows(entity_id TEXT, ts REAL, received_ts REAL);
+                CREATE TABLE recovery_projection(id INTEGER PRIMARY KEY, lo REAL, hi REAL);
+                INSERT INTO recovery_projection VALUES (1, NULL, NULL);
+                CREATE VIEW entity_history AS SELECT * FROM recovery_rows
+                  WHERE ts BETWEEN (SELECT lo FROM recovery_projection)
+                               AND (SELECT hi FROM recovery_projection)
+                    AND (received_ts IS NULL OR received_ts <= (SELECT hi FROM recovery_projection));
+                INSERT INTO recovery_rows VALUES
+                    ('a', 1, 9), ('a', 3, 5), ('b', 4, NULL), ('b', 6, 12);
+            """)
+        with closing(sqlite3.connect(self.destination)) as connection:
+            self.assertIsNone(trusted_segment_start(connection, ["a", "b"], 6, 10))
+            first = trusted_segment_start(connection, ["a", "b"], 1, 10)
+            self.assertEqual(first, 5)
+        self.assertEqual(project_segment(self.destination, 1, 10, synchronized_start=first), 5)
+        self.assertEqual(project_segment(self.destination, 1, 10), first)
+
     def test_A_corrupt_index_exact_row_parity(self):
         with self.store.conn() as conn:
             page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='idx_entity_history_ts'").fetchone()[0]

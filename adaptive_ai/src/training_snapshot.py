@@ -13,6 +13,7 @@ from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from archive_reads import archive_read_snapshot
 from sqlite_background import is_sqlite_corruption
 
 ENTITY_PREFIX_TABLES = {'entity_history':'ts', 'feature_observation_events':'event_time',
@@ -314,10 +315,7 @@ def archive_entity_snapshot(connection, boundary, table, entity):
         yield
         return
 
-    owns_snapshot = not connection.in_transaction
-    if owns_snapshot:
-        connection.execute("BEGIN")
-    try:
+    with archive_read_snapshot(connection):
         if window is not None:
             floor_clause = " AND start_ts=?" if table == FEATURE_EVENTS else ""
             floors = (window["start_ts"],) if floor_clause else ()
@@ -338,9 +336,6 @@ def archive_entity_snapshot(connection, boundary, table, entity):
                     or row[1] < expected["upper"] or row[2] < boundary["end_ts"]):
                 raise TrainingInputChanged(table, f"entity={entity}")
         yield
-    finally:
-        if owns_snapshot:
-            connection.rollback()
 
 
 def validate(connection, boundary):
