@@ -12,7 +12,8 @@ from contextlib import closing
 from pathlib import Path
 
 from archive_reads import archive_read_snapshot, open_archive_reader
-from model_generations import active_experience_generation, inherited_experience_prefix, stage_experiences
+from model_generations import (active_experience_generation, inherited_experience_prefix,
+                               resume_experience_ranges, shared_resume_prefix, stage_experiences)
 
 CONTRACT = "training-history-generation-v2"
 CORRECT_TABLES = ('rl_feedback', 'teaching_labels', 'teaching_rl_labels',
@@ -137,6 +138,14 @@ def _validate_publication(store, conn, manifest, agent_id, expected_fingerprint,
     current_digest = hashlib.sha256(previous_model[0].encode()).hexdigest() if previous_model else None
     if manifest.get('agent_id') and current_digest != manifest.get('model_fingerprint'):
         raise RecoveryUnavailable('Live model changed during training; previous state retained, retry required')
+    shared_resume = manifest.get('shared_resume_experiences')
+    if shared_resume is not None:
+        base = active_experience_generation(conn, agent_id)
+        watermark = int(json.loads(previous_model[0]).get('_history_watermark') or 0) if previous_model else 0
+        experience_fence = (boundary or {}).get('tables', {}).get('historical_experiences')
+        if (watermark <= 0 or not experience_fence
+                or shared_resume != resume_experience_ranges(conn, base, watermark, experience_fence['upper'])):
+            raise RecoveryUnavailable('Frozen Resume experience ranges changed; previous model retained')
     previous_neural = conn.execute('SELECT * FROM tiny_mlp_shadow_models WHERE agent_id=?', (agent_id,)).fetchone()
     if 'neural_fingerprint' in manifest:
         digest = hashlib.sha256(json.dumps(tuple(previous_neural), default=str).encode()).hexdigest() if previous_neural else None
@@ -195,7 +204,19 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
         prefix_limit = 0
         inherited_count, inherited_last_id, segments = 0, 0, []
         boundary = (manifest.get("snapshot_lifecycle") or {}).get("boundary") or {}
-        if (manifest.get("rebuild") is False and previous_model is not None and base_generation
+        shared_resume = manifest.get("shared_resume_experiences")
+        if shared_resume is not None:
+            if manifest.get('rebuild') is not False or manifest.get('history_payload_mode') != 'shared_verified':
+                raise RecoveryUnavailable('Shared Resume ranges in an incompatible training generation')
+            prefix_limit = shared_resume['watermark']
+            with store.conn() as conn:
+                try:
+                    inherited_count, inherited_last_id, segments = shared_resume_prefix(
+                        conn, agent_id, shared_resume, cancelled=cancelled,
+                    )
+                except ValueError as exc:
+                    raise RecoveryUnavailable(str(exc)) from exc
+        elif (manifest.get("rebuild") is False and previous_model is not None and base_generation
                 and "historical_experiences" in boundary.get("tables", {})):
             prefix_limit = int(json.loads(previous_model[0]).get("_history_watermark") or 0)
             with store.conn() as conn:
@@ -215,10 +236,17 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
         if model_row is None or lifecycle is None:
             raise RecoveryUnavailable("No saved trained model or lifecycle; previous model retained")
         model = json.loads(model_row["model_json"])
-        expected_count, source_watermark = trained.execute(
-            "SELECT COUNT(*),COALESCE(MAX(id),0) FROM active_historical_experiences WHERE agent_id=?", (agent_id,),
+        expected_count, source_watermark, min_id = trained.execute(
+            "SELECT COUNT(*),COALESCE(MAX(id),0),MIN(id) FROM active_historical_experiences WHERE agent_id=?", (agent_id,),
         ).fetchone()
-        if '_history_watermark' in model and model['_history_watermark'] != source_watermark:
+        if shared_resume is not None:
+            if min_id is not None and min_id <= prefix_limit:
+                raise RecoveryUnavailable('Resume worker overlaps the frozen experience prefix')
+            expected_count += inherited_count
+            source_watermark = max(source_watermark, inherited_last_id)
+            if (manifest.get('quality') or {}).get('experiences') != expected_count:
+                raise RecoveryUnavailable('Resume worker and source disagree on the experience count')
+        if (shared_resume is not None or '_history_watermark' in model) and model.get('_history_watermark') != source_watermark:
             raise RecoveryUnavailable("Trained model does not cover the staged experiences")
         neural = None
         neural_available = trained.execute(
@@ -231,7 +259,8 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
         generation_id = _result_generation_id(agent_id, job_id, token)
         publication = dict(
             manifest={key: manifest[key] for key in ("agent_id", "snapshot_lifecycle", "correct_agent_ids",
-                       "correct_fingerprint", "model_fingerprint", "neural_fingerprint") if key in manifest},
+                       "correct_fingerprint", "model_fingerprint", "neural_fingerprint",
+                       "shared_resume_experiences") if key in manifest},
             expected_fingerprint=expected_fingerprint, expected_count=expected_count,
             source_watermark=source_watermark, updated_at=model_row["updated_at"],
             neural_available=neural_available,

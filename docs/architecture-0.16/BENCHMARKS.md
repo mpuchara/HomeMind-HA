@@ -37,3 +37,5 @@ Osobna próba dwuczęściowego treningu na instalacji testowej z 26 konfiguracja
 Próba publikacji 5002 doświadczeń na Windowsie. Weryfikacja i zapis kolejnych porcji zajęły 539,09 ms, a końcowa transakcja aktywacji 11,83 ms. Odczyt po transakcji potwierdził liczbę doświadczeń i tryb Shadow. To pojedynczy pomiar hosta.
 
 Próba rzeczywistego Resume na Windowsie zachowała 479 istniejących doświadczeń i ich ID. Do głównej tabeli dopisano 119 nowych wierszy. Model i aktywny zestaw doświadczeń sprawdzono po ponownym otwarciu Store.
+
+W porównaniu workera odczytującego odziedziczone doświadczenia ze wspólnej bazy z workerem kopiującym wejście prywatna tabela zawierała 119 zamiast 598 wierszy. Obie próby opublikowały zgodny model i zestaw doświadczeń, zachowując ID poprzednich prób. Wynik dotyczy liczby zapisanych wierszy w tej tabeli.

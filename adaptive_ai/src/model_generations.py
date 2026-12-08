@@ -1,5 +1,6 @@
 """Experience generations used by training publication."""
 from contextlib import closing
+from pathlib import Path
 import time
 
 from archive_reads import archive_read_snapshot, bounded_archive_batch
@@ -117,6 +118,64 @@ def delete_experience_generations(connection, agent_id=None):
         f"(SELECT generation_id FROM training_model_generations{where})", params,
     )
     connection.execute(f"DELETE FROM training_model_generations{where}", params)
+
+
+def resume_experience_ranges(connection, base_generation, watermark, frozen_upper):
+    upper = min(watermark, frozen_upper)
+    segments = connection.execute(
+        """SELECT source_generation,MIN(through_id,?) FROM training_experience_segments
+           WHERE generation_id=? ORDER BY source_generation""", (upper, base_generation),
+    )
+    return dict(base_generation=base_generation, watermark=watermark,
+                segments=[[base_generation, upper], *[list(row) for row in segments]])
+
+
+def install_shared_resume_experiences(connection, path, agent_id, ranges):
+    """Expose the frozen source prefix alongside this worker's own experience rows."""
+    connection.execute("ATTACH DATABASE ? AS resume_source", (Path(path).resolve().as_uri() + '?mode=ro',))
+    # Split the existing Store connection's cache allowance across both databases.
+    connection.execute("PRAGMA main.cache_size=-12288")
+    connection.execute("PRAGMA resume_source.cache_size=-4096")
+    connection.execute("CREATE TEMP TABLE resume_ranges(agent_id, generation_id PRIMARY KEY, through_id) WITHOUT ROWID")
+    connection.executemany("INSERT INTO resume_ranges VALUES(?,?,?)",
+                           [(agent_id, generation, upper) for generation, upper in ranges['segments']])
+    columns = ", ".join(f"h.{name}" for name in ("id", *EXPERIENCE_COLUMNS))
+    connection.execute(f"""CREATE TEMP VIEW active_historical_experiences AS
+        SELECT * FROM main.active_historical_experiences
+        UNION ALL SELECT {columns} FROM temp.resume_ranges r CROSS JOIN resume_source.historical_experiences h
+        WHERE h.agent_id=r.agent_id AND h.generation_id=r.generation_id AND h.id<=r.through_id""")
+    # executemany opened a transaction on the TEMP database only.
+    connection.commit()
+
+
+def shared_resume_prefix(connection, agent_id, ranges, *, cancelled):
+    """Measure the existing prefix without transferring experience payloads."""
+    count = last = 0
+    segments = []
+    for generation, upper in ranges['segments']:
+        after = 0
+        while after < upper:
+            if cancelled():
+                raise InterruptedError("Training generation staging cancelled")
+            with archive_read_snapshot(connection):
+                if active_experience_generation(connection, agent_id) != ranges['base_generation']:
+                    raise ValueError("Active experience generation changed while measuring the Resume prefix")
+                rows, newest = connection.execute(
+                    """SELECT COUNT(*),MAX(id) FROM (
+                           SELECT id FROM historical_experiences
+                           WHERE generation_id=? AND agent_id=? AND id>? AND id<=? ORDER BY id LIMIT 4096
+                       )""", (generation, agent_id, after, upper),
+                ).fetchone()
+            if not rows:
+                break
+            count += rows
+            after = newest
+            if rows < 4096:
+                break
+        if after:
+            last = max(last, after)
+            segments.append((generation, after))
+    return count, last, segments
 
 
 def inherited_experience_prefix(connection, trained, agent_id, base_generation, watermark, *, cancelled):

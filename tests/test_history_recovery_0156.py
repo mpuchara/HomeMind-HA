@@ -537,6 +537,48 @@ class RealRecoveryTests(unittest.TestCase):
         self.assertEqual(self.store.list_historical_experiences(aid)[1:], existing)
         self.assertEqual(self.store.historical_experience_target_ids(aid), {1, 4100})
 
+    def test_shared_resume_fences_rows_and_revalidates_prefix_before_activation(self):
+        from training_snapshot import SharedTrainingPayloadGuard
+
+        agent, _ = self._trained_generation()
+        aid = agent['id']
+        fingerprint = agent_config_fingerprint(agent)
+        publish_generation(self.store, self.destination, aid, fingerprint, agent_config_fingerprint)
+        previous = self.store.get_model(aid)
+        self.store.add_historical_experience(aid, 9999, 0, 0., 1., 30., {})
+        self.destination = self.root / 'shared-resume.db'
+        report = self.recover(agent_id=aid, rebuild=False, prefer_shared_history=True)
+        ranges = report['shared_resume_experiences']
+        self.assertEqual(ranges['watermark'], previous['_history_watermark'])
+        with patch.dict('os.environ', ADAPTIVE_AI_TRAINING_WORKER='1'):
+            trained = Store(self.destination)
+        trained.training_shared_payload_guard = SharedTrainingPayloadGuard((self.source, aid, ranges))
+        self.assertEqual(trained.historical_experience_target_ids(aid), {1, 4000})
+        self.assertFalse(trained.add_historical_experience(aid, 1, 1, 1., 1., 30., {}))
+        # A concurrent source writer must not block a transaction on the private database.
+        with self.store.conn() as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            self.assertTrue(trained.add_historical_experience(aid, 4100, 1, 1., 1., 30., {}))
+        trained.save_model(aid, dict(marker='shared-resume'))
+        with trained.conn() as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM historical_experiences').fetchone()[0], 1)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM active_historical_experiences').fetchone()[0], 3)
+            manifest = json.loads(conn.execute('SELECT payload FROM recovery_manifest').fetchone()[0])
+            manifest.update(status='TRAINED', publication_token='shared-resume', rebuild=False, quality={'experiences': 3})
+            conn.execute('UPDATE recovery_manifest SET payload=?', (json.dumps(manifest),))
+            with self.assertRaisesRegex(sqlite3.DatabaseError, 'not authorized'):
+                conn.execute('DELETE FROM resume_source.historical_experiences')
+
+        def mutate_prefix():
+            with self.store.conn() as writer:
+                writer.execute('UPDATE historical_experiences SET reward=reward+5 WHERE target_history_id=1')
+
+        with self.assertRaisesRegex(RuntimeError, 'prefix changed: historical_experiences'):
+            publish_generation(self.store, self.destination, aid, fingerprint, agent_config_fingerprint,
+                               job_id='shared-resume', before_activation=mutate_prefix)
+        self.assertEqual(self.store.get_model(aid), previous)
+        self.assertEqual(self.store.historical_experience_target_ids(aid), {1, 4000, 9999})
+
     def test_new_correct_during_training_rejects_publication_without_losing_label(self):
         agent,before = self._trained_generation()
         self.store.add_feedback(agent['id'],1,1.,-1.,'Correct',{0:1.},user_id='resident',source='manual_feedback')

@@ -2284,10 +2284,12 @@ def _worker_main(job, transport):
         if generation_report.get("archive_status") == "HISTORY_OK" and not generation_report["gaps"]:
             shared_archive = (STORE.path, generation_report["snapshot_lifecycle"]["boundary"], frozenset(entities))
         # Replay writes and recovery stay in the isolated generation.
+        if generation_report.get("history_payload_mode") == "shared_verified":
+            ranges = generation_report.get("shared_resume_experiences")
+            source = (STORE.path, str(job['agent_id']), ranges) if ranges is not None else None
+            shared_payload_guard = SharedTrainingPayloadGuard(source)
         STORE.path = generation_path
         STORE.recovery_generation = True
-        if generation_report.get("history_payload_mode") == "shared_verified":
-            shared_payload_guard = SharedTrainingPayloadGuard()
         generation_limit=int(generation_report['generation_limit_bytes'])
         STORE.storage_budget = STORE.storage_budget.generation_budget(generation_path,generation_limit)
         STORE._meta_cache.clear()
@@ -2544,6 +2546,14 @@ def _worker_main(job, transport):
         )
         if generation_report is not None:
             from history_recovery import RecoveryUnavailable
+
+            if generation_report.get('shared_resume_experiences') is not None:
+                from contextlib import closing
+                from archive_reads import archive_read_snapshot, open_archive_reader
+                from training_snapshot import validate
+
+                with closing(open_archive_reader(generation_report['source'])) as source, archive_read_snapshot(source):
+                    validate(source, generation_report['snapshot_lifecycle']['boundary'])
             model = STORE.get_model(aid)
             with STORE.conn() as conn:
                 experiences = conn.execute('SELECT COUNT(*) FROM active_historical_experiences WHERE agent_id=?', (aid,)).fetchone()[0]

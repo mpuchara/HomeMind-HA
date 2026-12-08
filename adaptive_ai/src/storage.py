@@ -444,7 +444,7 @@ class Store:
                 previous_timeout = int(c.execute("PRAGMA busy_timeout").fetchone()[0])
             elif not reuse:
                 c = sqlite3.connect(self.path, timeout=busy_timeout_ms / 1000.0,
-                                    factory=BudgetConnection)
+                                    factory=BudgetConnection, uri=self.training_shared_payload_guard is not None)
                 c.row_factory = sqlite3.Row
             phase = "configure"
             checkpoint_worker = self._wal_checkpoint_worker
@@ -474,11 +474,11 @@ class Store:
                     pass
                 if self.replay_segment is not None:
                     install_replay_segment(c, self.replay_segment)
+                if self.training_shared_payload_guard is not None:
+                    self.training_shared_payload_guard.install(c)
                 if isinstance(c, BudgetConnection):
                     self.storage_budget.install(c)
                     c.storage_write_admission = self.admit_background_write
-                if self.training_shared_payload_guard is not None:
-                    c.set_authorizer(self.training_shared_payload_guard.authorize)
             with c:
                 if trace:
                     body_started = time.perf_counter()
@@ -1730,7 +1730,7 @@ class Store:
                 int(row[0]) for row in c.execute(
                     "SELECT target_history_id FROM active_historical_experiences WHERE agent_id=?",
                     (str(agent_id),),
-                ).fetchall()
+                )
             }
 
     def add_historical_experiences_batch(self, rows):

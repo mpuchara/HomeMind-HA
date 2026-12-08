@@ -37,13 +37,28 @@ class TrainingInputChanged(RuntimeError):
 
 
 class SharedTrainingPayloadGuard:
-    """Keep accidental reads of deliberately empty worker tables from being evidence."""
+    """Require the verified worker projections for shared training inputs."""
 
-    def __init__(self):
+    def __init__(self, experience_source=None):
         self.denied_table = None
+        self.experience_source = experience_source
+
+    def install(self, connection):
+        if self.experience_source is not None:
+            from model_generations import install_shared_resume_experiences
+
+            install_shared_resume_experiences(connection, *self.experience_source)
+        connection.set_authorizer(self.authorize)
 
     def authorize(self, action, table, column, database, source):
-        if action == sqlite3.SQLITE_READ and table in REPLAY_PAYLOAD_TABLES:
+        unavailable_payload = action == sqlite3.SQLITE_READ and table in REPLAY_PAYLOAD_TABLES
+        unsafe_source_access = self.experience_source is not None and (
+            action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH)
+            or (database == 'resume_source' and
+                (action != sqlite3.SQLITE_READ or table != 'historical_experiences'
+                 or source != 'active_historical_experiences'))
+        )
+        if unavailable_payload or unsafe_source_access:
             if self.denied_table is None:
                 self.denied_table = table
             return sqlite3.SQLITE_DENY

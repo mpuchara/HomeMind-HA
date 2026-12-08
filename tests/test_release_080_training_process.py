@@ -798,10 +798,18 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(result["history_recovery"]["history_payload_mode"], "shared_verified")
 
     def test_worker_resume_publishes_only_new_experience_rows(self):
-        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
-                                         inherit_storage_budget=True, resume_worker=True)
+        arguments = dict(samples=480, corruption_recovery=True, qualify=True,
+                         inherit_storage_budget=True, resume_worker=True)
+        result = self.run_worker_fixture(**arguments)
+        copied = self.run_worker_fixture(**arguments, force_history_copy=True)
         self.assertGreater(result["resume"]["reused"], 0)
         self.assertGreater(result["resume"]["inserted"], 0)
+        shared = result["resume"]
+        self.assertEqual(shared["copied_prefix"], 0)
+        self.assertEqual(shared["worker_rows"], shared["inserted"])
+        self.assertEqual(copied["resume"]["copied_prefix"], shared["reused"])
+        for key in ("reused", "inserted", "policy_hash", "experience_hash"):
+            self.assertEqual(shared[key], copied["resume"][key], key)
 
     def test_generation_worker_projects_recorder_gap_without_writing_projection(self):
         result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
@@ -1184,6 +1192,11 @@ class ActualWorkerSmoke(unittest.TestCase):
                     prepare_parent_boundary(job, job_path, verify_resume=parent_boundary)
             worker_args = [training_process.__file__, "--worker", str(job_path)]
             command = [sys.executable, *worker_args]
+            force_copy_worker_setup = (
+                "import history_recovery; prepare = history_recovery.prepare_generation; "
+                "history_recovery.prepare_generation = lambda *a, **k: "
+                "prepare(*a, **{**k, 'prefer_shared_history': False}); "
+            )
             if samples > 24:
                 replay_failure_setup = """
 import history_recovery, sqlite3, training_snapshot
@@ -1208,10 +1221,7 @@ history_recovery.prepare_generation = prepare_then_fail
                        "((kwargs.get('timings') or {}).__setitem__(kwargs.get('source_metric', 'replay_driver_source'), "
                        "'generation'), store.archive_iter(start, end, entities, chunk_size=256))[1]; "
                        if private_driver else "")
-                    + ("import history_recovery; prepare = history_recovery.prepare_generation; "
-                       "history_recovery.prepare_generation = lambda *a, **k: "
-                       "prepare(*a, **{**k, 'prefer_shared_history': False}); "
-                       if private_driver or force_history_copy else "")
+                    + (force_copy_worker_setup if private_driver or force_history_copy and not resume_worker else "")
                     + (f"exec({replay_failure_setup!r}); " if fail_shared_replay else "")
                     + "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
                     str(job["end_ts"]), *worker_args,
@@ -1464,14 +1474,21 @@ runpy.run_path(args[0],run_name='__main__')
                 resumed["train_kwargs"] = dict(job["train_kwargs"], qualify=False, benchmark=False)
                 resume_path = Path(root) / "resume.job.json"
                 prepare_parent_boundary(resumed, resume_path)
+                resume_command = [*command[:-1], str(resume_path)]
+                if force_history_copy:
+                    resume_command[2] = force_copy_worker_setup + resume_command[2]
                 process = subprocess.run(
-                    [sys.executable, training_process.__file__, "--worker", str(resume_path)],
+                    resume_command,
                     env=env, cwd=str(Path(training_process.__file__).parent),
                     capture_output=True, text=True, timeout=180,
                 )
                 resumed_result = json.loads(Path(resumed["result_path"]).read_text())
                 self.assertEqual(process.returncode, 0, resumed_result)
-                self.assertFalse(resumed_result["history_recovery"]["rebuild"])
+                resume_report = resumed_result["history_recovery"]
+                self.assertFalse(resume_report["rebuild"])
+                self.assertEqual("shared_resume_experiences" in resume_report, not force_history_copy)
+                with closing(sqlite3.connect(resumed_result["generation_path"])) as generation:
+                    worker_rows = generation.execute("SELECT COUNT(*) FROM historical_experiences").fetchone()[0]
                 publish_generation(store, resumed_result["generation_path"], aid,
                                    resumed["agent_fingerprint"], agent_config_fingerprint,
                                    job_id=resumed["job_id"])
@@ -1484,7 +1501,13 @@ runpy.run_path(args[0],run_name='__main__')
                     ).fetchone()[0]
                 self.assertEqual(physical - prior_physical, len(active) - len(prior))
                 self.assertEqual(reopened.get_agent_config(aid)["mode"], "shadow")
-                resume_stats = dict(reused=len(prior), inserted=physical - prior_physical)
+                policy = reopened.get_model(aid)
+                experience_evidence = [dict(row, created_at=None, agent_id=None) for row in active.values()]
+                resume_stats = dict(reused=len(prior), inserted=physical - prior_physical,
+                    worker_rows=worker_rows, copied_prefix=resume_report["copy_tables"]["historical_experiences"]["rows_copied"],
+                    policy_hash=hashlib.sha256(json.dumps({key: policy[key] for key in
+                        ("version", "actions", "horizons", "schema", "heads")}, sort_keys=True).encode()).hexdigest(),
+                    experience_hash=hashlib.sha256(json.dumps(experience_evidence, sort_keys=True).encode()).hexdigest())
             return {
                 "fixture_agents": len(store.list_agents()),
                 "shared_models_reloaded": shared_models_reloaded,

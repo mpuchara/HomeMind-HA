@@ -16,7 +16,8 @@ import sqlite3
 import time
 
 from history_recovery import CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint, correct_predicate
-from model_generations import INHERITED_EXPERIENCE, active_experience_generation, install_active_experience_view
+from model_generations import (INHERITED_EXPERIENCE, active_experience_generation,
+                               install_active_experience_view, resume_experience_ranges)
 from sqlite_background import is_sqlite_corruption, is_sqlite_busy
 from training_budget import TRAINING_BUDGET
 from training_snapshot import CONTEXT_CHECKPOINTS, HISTORY_EVENTS, REPLAY_PAYLOAD_TABLES, TrainingInputChanged, archive_entity_snapshot, shared_history_page
@@ -645,6 +646,12 @@ class Preparation:
             initial[name]=(rows,strategy)
         model=connection.execute('SELECT model_json FROM rl_models WHERE agent_id=?',(self.agent_id,)).fetchone() if self.agent_id else None
         self.state['model_fingerprint']=hashlib.sha256(model[0].encode()).hexdigest() if model else None
+        if model and not self.rebuild and 'historical_experiences' in self.state['boundary']['tables']:
+            base = active_experience_generation(connection, self.agent_id)
+            watermark = int(json.loads(model[0]).get('_history_watermark') or 0)
+            if watermark > 0:
+                upper = self.state['boundary']['tables']['historical_experiences']['upper']
+                self.state['resume_experience_ranges'] = resume_experience_ranges(connection, base, watermark, upper)
         neural=connection.execute('SELECT * FROM tiny_mlp_shadow_models WHERE agent_id=?',(self.agent_id,)).fetchone() if self.agent_id and 'tiny_mlp_shadow_models' in tables else None
         self.state['neural_fingerprint']=hashlib.sha256(json.dumps(tuple(neural),default=str).encode()).hexdigest() if neural else None
         # These rows were buffered atomically, never copied across transactions.
@@ -932,6 +939,9 @@ class Preparation:
                     self.save()
             # Normal metadata copying has no corruption time budget; all work still
             # uses cooperative CPU throttling, bounded batches, disk quota and cancel.
+            resume_ranges = self.state.get('resume_experience_ranges') if shared_history else None
+            if self.state['tables'].get('historical_experiences', {}).get('rows_copied'):
+                resume_ranges = None
             for name,item in tables.items():
                 if name in ('entity_history','agents','app_meta','entity_history_revision','rl_models','tiny_mlp_shadow_models'):
                     continue
@@ -947,7 +957,11 @@ class Preparation:
                     # most one pre-window causal seed's target provenance.
                     continue
                 else:
-                    self.copy(name,predicate,params,strategy=strategy)
+                    if name == 'historical_experiences' and resume_ranges is not None:
+                        self.state['tables'][name] = dict(source_rows_scanned=0, rows_copied=0, bytes_copied=0,
+                                                          copy_strategy='shared_resume_prefix')
+                    else:
+                        self.copy(name,predicate,params,strategy=strategy)
                     if name == 'historical_experiences' and self.agent_id:
                         model = self.dst.execute("SELECT model_json FROM rl_models WHERE agent_id=?", (self.agent_id,)).fetchone()
                         watermark = int(json.loads(model[0]).get('_history_watermark') or 0) if model else 0
@@ -1065,6 +1079,8 @@ class Preparation:
                 generation_limit_bytes=self.disk, recovery_disk_limit_bytes=self.recovery_disk,
                 copy_tables=self.state['tables'],resumed=self.resumed,availability='PARTIAL' if report['gaps'] else 'HISTORY_OK')
             report['history_payload_mode'] = 'shared_verified' if shared_history else 'copied_generation'
+            if resume_ranges is not None:
+                report['shared_resume_experiences'] = resume_ranges
             report['shared_validation_tables'] = self.state.get('verified_tables', {})
             if self.state.get('shared_validation_corruption'):
                 report['shared_validation_corruption'] = self.state['shared_validation_corruption']
