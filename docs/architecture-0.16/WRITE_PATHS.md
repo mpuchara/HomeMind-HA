@@ -14,3 +14,5 @@ To mapa punktów wejścia. Przed domknięciem koordynatora trzeba policzyć wszy
 WebSocket przekazuje ramki do `StateEventTransport`. Sesja używana przez złożony łańcuch konsumentów jest własnością jego wątku. To przeniesienie punktu wykonania SQL. Tabela nadal opisuje niezależne mutacje, które trzeba scentralizować.
 
 Pełne okno Home Belief i odczyty dziennika cech trackera używają odrębnych granic historii i obserwacji w głównej bazie, przez połączenie workera w trybie read-only. Ich odczyt nadal ma do dyspozycji uprzednio zweryfikowaną kopię.
+
+Powiązane provenance celu jest czytane w trybie read-only. Worker filtruje własne potwierdzenia przed istniejącą transakcją zapisu doświadczeń. Licznik wykluczeń zapisuje w dotychczasowym audycie modelu.

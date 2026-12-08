@@ -339,6 +339,49 @@ class TrainingWALTests(unittest.TestCase):
             reference.close()
             shared.close()
 
+    def test_shared_target_provenance_matches_frozen_generation(self):
+        import long_memory
+        from provenance import ProvenanceJournal
+        from storage import Store
+        from training_snapshot import TrainingInputChanged
+
+        entity = "switch.target"
+        self.store.archive_batch([
+            (entity, 850., "off", {}, None, "test"),
+            (entity, 995., "on", {}, None, "test"),
+            (entity, 996., "off", {}, None, "test"),
+        ])
+        ProvenanceJournal(self.store)
+
+        def link(name, archive_time, event_time):
+            with self.store.conn() as writer:
+                writer.execute(
+                    "INSERT INTO provenance_events(event_id,contract_version,event_time,received_time,"
+                    "entity_id,source,origin) VALUES (?,1,?,?,?,'fixture','own_command')",
+                    (name, event_time, archive_time, entity),
+                )
+                writer.execute("INSERT INTO provenance_history_links VALUES(?,?,?)",
+                               (entity, archive_time, name))
+
+        link("seed-link", 995., 850.)
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        private = Store(self.fixture.fixture.destination)
+        read = long_memory.replay_window_provenance
+        expected = read(private, 900., 1100., [entity])
+        self.assertEqual([item["event_id"] for item in expected.values()], ["seed-link"])
+        link("new-link", 996., 996.)
+        source = (self.store.path, boundary, {entity})
+        with patch.object(long_memory, "_replay_provenance_pages",
+                          wraps=long_memory._replay_provenance_pages) as pages:
+            self.assertEqual(read(private, 900., 1100., [entity], source), expected)
+        self.assertEqual(pages.call_count, 1)
+        self.assertIs(pages.call_args.args[-1], boundary)
+        with self.store.conn() as writer:
+            writer.execute("UPDATE provenance_events SET origin='user' WHERE event_id='seed-link'")
+        with self.assertRaises(TrainingInputChanged):
+            read(private, 900., 1100., [entity], source)
+
     def test_tracker_point_reads_match_private_generation_and_reject_prefix_mutation(self):
         from types import SimpleNamespace
         from replay import SQLiteTemporalTracker

@@ -7,12 +7,17 @@ No clustering or historical feature vectors are stored here.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 import hashlib
 import math
 import sqlite3
 
 from context import archived_state, target_value
+from archive_reads import archive_read_snapshot, open_archive_reader
+from sqlite_background import is_sqlite_corruption
+from training_budget import TRAINING_BUDGET
+from training_snapshot import HISTORY_EVENTS, archive_entity_snapshot
 
 
 CONTRACT = "sparse_long_memory_v1"
@@ -299,6 +304,102 @@ def filter_unseen_candidates(candidates, seen_history_ids):
     ]
 
 
+_PROVENANCE_LINKS = "provenance_history_links"
+_PROVENANCE_EVENTS = "provenance_events"
+_PROVENANCE_JOIN = """
+    SELECT h.id AS target_history_id,h.ts,e.event_id,e.origin,e.source
+    FROM entity_history h
+    JOIN provenance_history_links l ON l.entity_id=h.entity_id AND l.event_time=h.ts
+    JOIN provenance_events e ON e.event_id=l.event_id
+    WHERE h.entity_id=:entity AND h.ts BETWEEN :lo AND :hi
+"""
+
+
+def replay_window_provenance(store, start, end, entity_ids, shared_archive=None):
+    """Read linked target provenance for an isolated worker, in short read snapshots."""
+    ids = sorted(set(entity_ids or ()))
+    if not ids:
+        return {}
+    with ExitStack() as connections:
+        private = connections.enter_context(closing(store.open_archive_reader()))
+        available = private.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (?,?)",
+            (_PROVENANCE_LINKS, _PROVENANCE_EVENTS),
+        ).fetchone()[0]
+        if available != 2:
+            return {}
+
+        shared = boundary = None
+        scoped = set()
+        if shared_archive:
+            path, boundary, archive_scope = shared_archive
+            floor = (boundary.get("history_window") or {}).get("start_ts", float("inf"))
+            scopes = boundary.get("entity_scope", {})
+            if floor <= start <= end <= boundary["end_ts"]:
+                scoped = set(ids) & set(archive_scope) & scopes.get(_PROVENANCE_LINKS, {}).keys()
+                scoped &= scopes.get(_PROVENANCE_EVENTS, {}).keys()
+            if scoped:
+                try:
+                    shared = connections.enter_context(closing(open_archive_reader(path)))
+                except sqlite3.DatabaseError as exc:
+                    if not is_sqlite_corruption(exc):
+                        raise
+        result = {}
+        for entity in ids:
+            if shared is not None and entity in scoped:
+                try:
+                    result.update(_replay_provenance_pages(shared, entity, start, end, boundary))
+                    continue
+                except sqlite3.DatabaseError as exc:
+                    if not is_sqlite_corruption(exc):
+                        raise
+            result.update(_replay_provenance_pages(private, entity, start, end))
+        return result
+
+
+def _replay_provenance_pages(connection, entity, start, end, boundary=None):
+    params = dict(entity=entity, lo=start, hi=end)
+    sql = _PROVENANCE_JOIN
+    if boundary is not None:
+        params.update({name: boundary["tables"][table]["upper"] for name, table in (
+            ("history_upper", HISTORY_EVENTS), ("links_upper", _PROVENANCE_LINKS),
+            ("events_upper", _PROVENANCE_EVENTS),
+        )})
+        params["floor"] = boundary["history_window"]["start_ts"]
+        # A generation has the scoped event window plus provenance at its one
+        # pre-floor history seed. The originating event need not share h.ts.
+        sql += """
+            AND h.id<=:history_upper AND l.rowid<=:links_upper AND e.rowid<=:events_upper
+            AND e.entity_id=:entity AND (e.event_time BETWEEN :floor AND :hi_boundary
+                OR e.event_time=(SELECT ts FROM entity_history WHERE entity_id=:entity
+                    AND ts<:floor AND id<=:history_upper ORDER BY ts DESC,id DESC LIMIT 1))
+        """
+        params["hi_boundary"] = boundary["end_ts"]
+    result = {}
+    after = ""
+    while True:
+        with ExitStack() as snapshots:
+            snapshots.enter_context(archive_read_snapshot(connection))
+            if boundary is not None:
+                for table in (HISTORY_EVENTS, _PROVENANCE_LINKS, _PROVENANCE_EVENTS):
+                    snapshots.enter_context(archive_entity_snapshot(connection, boundary, table, entity))
+            with closing(connection.execute(sql + after + " ORDER BY h.ts,h.id LIMIT 512", params)) as cursor:
+                rows = cursor.fetchall()
+        if not rows:
+            return result
+        result.update((row["target_history_id"], _provenance_values(row)) for row in rows)
+        if len(rows) < 512:
+            return result
+        params.update(last_ts=rows[-1]["ts"], last_id=rows[-1]["target_history_id"])
+        after = " AND (h.ts,h.id)>(:last_ts,:last_id)"
+        TRAINING_BUDGET.checkpoint("replay_provenance_page")
+
+
+def _provenance_values(row):
+    return {"event_id": row["event_id"], "origin": str(row["origin"] or "unknown"),
+            "source": str(row["source"] or "unknown")}
+
+
 def selected_history_provenance(store, history_ids):
     """Read provenance only for the already-selected bounded target rows."""
     ids = sorted({int(value) for value in (history_ids or ())})
@@ -328,11 +429,7 @@ def selected_history_provenance(store, history_ids):
                 ).fetchall()
                 for row in rows:
                     history_id = int(row["target_history_id"])
-                    result[history_id] = {
-                        "event_id": row["event_id"],
-                        "origin": str(row["origin"] or "unknown"),
-                        "source": str(row["source"] or "unknown"),
-                    }
+                    result[history_id] = _provenance_values(row)
     except (sqlite3.Error, AttributeError, TypeError):
         # Older/minimal fixtures may not have the provenance v1 tables. Unknown remains
         # explicit; production own-command protection is preserved when the tables exist.

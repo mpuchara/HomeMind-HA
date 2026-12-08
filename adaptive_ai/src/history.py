@@ -37,7 +37,7 @@ from frozen_validation import (
 )
 from long_memory import (
     collect_sparse_dwells, count_completed_dwells, filter_unseen_candidates,
-    selected_history_provenance,
+    replay_window_provenance, selected_history_provenance,
 )
 
 # Recorder responses can contain many thousands of rows. Bound writer ownership,
@@ -4487,6 +4487,13 @@ class HistoryManager(threading.Thread):
         })
 
         provenance_loader = getattr(STORE, "historical_replay_provenance", None)
+        worker_provenance = (not callable(provenance_loader)
+                             and getattr(STORE, "training_worker_process", False))
+        if worker_provenance:
+            def provenance_loader(lo, hi, entities):
+                return replay_window_provenance(
+                    STORE, lo, hi, entities, getattr(self.engine, "shared_training_archive", None),
+                )
         provenance_started = time.perf_counter()
         provenance_diag = {
             "reused": False, "db_loads": 0, "loaded_rows": 0, "cached_rows": 0,
@@ -4534,13 +4541,15 @@ class HistoryManager(threading.Thread):
             if not force and len(experience_batch) < experience_batch_rows:
                 return 0
             batch = list(experience_batch)
-            expected_inserted = sum(
-                1 for row in batch
+            accepted = [
+                row for row in batch
                 if str((row.get("_provenance") or {}).get("origin") or "unknown") != "own_command"
-            )
+            ]
+            expected_inserted = len(accepted)
+            writable = accepted if worker_provenance else batch
             inserted = run_storage_write(STORE,
-                lambda: STORE.add_historical_experiences_batch(batch),
-                self.stop_event, self.job_cancel_event)
+                lambda: STORE.add_historical_experiences_batch(writable),
+                self.stop_event, self.job_cancel_event) if writable else 0
             if inserted != expected_inserted:
                 # A concurrent duplicate would make the in-memory policy diverge from the
                 # durable audit log. Abort rather than silently checkpoint inconsistent
@@ -4549,11 +4558,7 @@ class HistoryManager(threading.Thread):
                     f"Historical experience batch mismatch: inserted {inserted}/{expected_inserted}"
                 )
             if persistent_cache and inserted:
-                for row in batch:
-                    if str(
-                        (row.get("_provenance") or {}).get("origin") or "unknown"
-                    ) == "own_command":
-                        continue
+                for row in accepted:
                     existing_experience_ids.setdefault(
                         str(row["agent_id"]), set()
                     ).add(int(row["target_history_id"]))

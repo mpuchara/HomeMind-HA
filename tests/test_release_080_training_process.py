@@ -720,6 +720,12 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertGreater(result["shared_feature_lookups"], 0)
         self.assertEqual(result["agent_mode"], "shadow")
 
+    def test_worker_excludes_linked_own_command_from_durable_experiences(self):
+        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
+                                         inherit_storage_budget=True, linked_own_command=True)
+        self.assertGreater(result["worker_phases"]["provenance_cached_rows"], 0)
+        self.assertEqual(result["agent_mode"], "shadow")
+
     def test_shared_target_driver_preserves_training_result(self):
         arguments = dict(samples=480, corruption_recovery=True, qualify=True,
                          inherit_storage_budget=True, ram_index_disabled=True)
@@ -788,7 +794,8 @@ class ActualWorkerSmoke(unittest.TestCase):
                            two_agents=False, http_gap=False, kill_and_restart=False,
                              expect_unavailable=False, large_noise_rows=0, inherit_storage_budget=False, rich_checkpoints=False,
                              corrupt_context_provenance=False,hold_source_writer=False,
-                             parent_boundary=False, ram_index_disabled=False, private_driver=False):
+                             parent_boundary=False, ram_index_disabled=False, private_driver=False,
+                             linked_own_command=False):
         with tempfile.TemporaryDirectory(prefix="hm-worker-smoke-") as root:
             db = Path(root) / "adaptive_ai.db"
             store = Store(db)
@@ -835,6 +842,23 @@ class ActualWorkerSmoke(unittest.TestCase):
                     {}, None, "test",
                 ))
             store.archive_batch(rows)
+            own_history_id = None
+            if linked_own_command:
+                from provenance import ProvenanceJournal
+                ProvenanceJournal(store)
+                stamp = base + 3000.
+                with store.conn() as conn:
+                    own_history_id = conn.execute(
+                        "SELECT id FROM entity_history WHERE entity_id='switch.target' AND ts=?",
+                        (stamp,),
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO provenance_events(event_id,contract_version,event_time,received_time,"
+                        "entity_id,source,origin) VALUES ('own-command',1,?,?,'switch.target','fixture','own_command')",
+                        (stamp, stamp),
+                    )
+                    conn.execute("INSERT INTO provenance_history_links VALUES('switch.target',?,'own-command')",
+                                 (stamp,))
             if rich_checkpoints:
                 for n in range(24):
                     store.create_agent(dict(name='Runtime '+str(n), target_entity='switch.runtime_'+str(n),
@@ -1293,6 +1317,11 @@ runpy.run_path(args[0],run_name='__main__')
                 for key in ("version", "actions", "horizons", "schema", "heads")
             }
             trained_agent = store.get_agent_config(agent["id"])
+            if own_history_id is not None:
+                experiences = store.list_historical_experiences(agent["id"])
+                self.assertTrue(experiences)
+                self.assertNotIn(own_history_id, {item["target_history_id"] for item in experiences})
+                self.assertGreater(model["_training_balance_audit"]["excluded_samples"]["own_command"], 0)
             child_metrics = dict(cpu_seconds=None,peak_rss_mb=None)
             if child_usage_before is not None:
                 usage = resource.getrusage(resource.RUSAGE_CHILDREN)
