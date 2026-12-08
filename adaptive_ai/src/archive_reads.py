@@ -176,16 +176,20 @@ def open_archive_reader(path, *, segment=None):
         raise
 
 
-def archive_page(connection, sql, parameters, max_bytes):
-    """Materialize one short snapshot with a byte cap and at most one row read-ahead."""
+def bounded_archive_rows(cursor, max_bytes):
+    """Materialize a byte-bounded page with at most one row read-ahead."""
     page = []
     used = 0
-    with closing(archive_query(connection, sql, parameters, snapshot=True)) as cursor:
-        for record in cursor:
-            row = dict(record)
-            size = sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
-            if page and used + size > max_bytes:
-                break  # The next keyset query starts at the last accepted row.
-            page.append(row)
-            used += size
+    for record in cursor:
+        row = dict(record)
+        size = sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
+        if page and used + size > max_bytes:
+            break
+        page.append(row)
+        used += size
     return page
+
+
+def archive_page(connection, sql, parameters, max_bytes):
+    with closing(archive_query(connection, sql, parameters, snapshot=True)) as cursor:
+        return bounded_archive_rows(cursor, max_bytes)

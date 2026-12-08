@@ -170,6 +170,71 @@ class TrainingWALTests(unittest.TestCase):
                 with shared_history_page(source, boundary, entity, 0, hi):
                     self.fail("uncaptured interval exposed")
 
+    def test_shared_driver_resumes_private_copy_after_read_failure_without_duplicates(self):
+        from history import training_driver_rows
+        import training_snapshot
+
+        entity = "switch.target"
+        self.store.archive_batch([(entity, 850., "off", {}, None, "test", 1200.)])
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        from storage import Store
+        generation = Store(self.fixture.fixture.destination)
+        generation.checkpointed_archive_reads = True
+        expected = list(generation.archive_iter(800, 77000, [entity]))
+        self.store.archive_batch([(entity, 76501.5, "new", {}, None, "live")])
+        args = (generation, (self.store.path, boundary, {entity}), 800, 77000, {entity})
+        self.assertEqual(list(training_driver_rows(*args)), expected)
+
+        original = training_snapshot.shared_history_page
+
+        def fail_second_page(*args, **kwargs):
+            previous = kwargs.get("after")
+            if previous is not None and previous[0] > 1000:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return original(*args, **kwargs)
+
+        timings = {}
+        with patch.object(training_snapshot, "shared_history_page", side_effect=fail_second_page) as reads:
+            self.assertEqual(list(training_driver_rows(*args, timings=timings)), expected)
+        self.assertGreaterEqual(reads.call_count, 3)
+        self.assertEqual(timings["replay_driver_source"], "frozen_shared_archive_then_generation")
+
+        from training_snapshot import TrainingInputChanged
+        with closing(training_driver_rows(*args)) as rows:
+            seed = next(rows)
+            self.assertEqual(seed["ts"], 850.)
+            with self.store.conn() as writer:
+                writer.execute("UPDATE entity_history SET state='changed' WHERE id=?", (seed["id"],))
+            with self.assertRaises(TrainingInputChanged):
+                next(rows)
+
+    def test_ram_index_from_shared_pages_matches_private_index_at_both_sides_of_floor(self):
+        from archive_reads import open_archive_reader
+        from replay import RAMReplayIndex
+
+        entity = "switch.target"
+        self.store.archive_batch([
+            (entity, 850., "off", {}, None, "test", 1200.),
+            (entity, 990., "on", {}, None, "test", 1010.),
+        ])
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        source = (self.store.path, boundary, {entity})
+        self.store.archive_batch([(entity, 975., "external", {}, None, "live")])
+        with closing(open_archive_reader(self.fixture.fixture.destination)) as private:
+            for start in (800., 1000.):
+                params = (private, [entity], start, 2000., 4 * 1024 * 1024)
+                reference = RAMReplayIndex.build(*params)
+                shared = RAMReplayIndex.build(*params, shared_archive=source)
+                self.assertEqual(shared.status()["shared_index_entities"], 1)
+                for stamp in (1000., 1100., 1300., 1950.):
+                    self.assertEqual(shared.bulk_before([entity], stamp, 64),
+                                     reference.bulk_before([entity], stamp, 64))
+                for lo, hi in ((1000, 1100), (1100, 1250), (1250, 1950)):
+                    self.assertEqual(shared.interval_rows([entity], lo, hi),
+                                     reference.interval_rows([entity], lo, hi))
+
     def test_tracker_point_reads_match_private_generation_and_reject_prefix_mutation(self):
         from types import SimpleNamespace
         from replay import SQLiteTemporalTracker

@@ -709,6 +709,7 @@ class ActualWorkerSmoke(unittest.TestCase):
         result=self.run_worker_fixture(samples=480,corruption_recovery=True,
                                        qualify=True,inherit_storage_budget=True, parent_boundary=True)
         self.assertTrue(result['inherited_storage_budget'])
+        self.assertGreater(result["shared_index_entities"], 0)
         self.assertEqual(result['agent_mode'],'shadow')
         self.assertEqual(result['agent_progress'],1.)
 
@@ -717,6 +718,18 @@ class ActualWorkerSmoke(unittest.TestCase):
                                          inherit_storage_budget=True, ram_index_disabled=True)
         self.assertGreater(result["shared_history_lookups"], 0)
         self.assertEqual(result["agent_mode"], "shadow")
+
+    def test_shared_target_driver_preserves_training_result(self):
+        arguments = dict(samples=480, corruption_recovery=True, qualify=True,
+                         inherit_storage_budget=True, ram_index_disabled=True)
+        reference = self.run_worker_fixture(**arguments, private_driver=True)
+        shared = self.run_worker_fixture(**arguments)
+        self.assertEqual(shared["worker_phases"]["replay_driver_source"], "frozen_shared_archive")
+        self.assertEqual(shared["agent_mode"], "shadow")
+        for key in ("learning_hash", "benchmark_counts", "frozen_holdout_counts"):
+            self.assertEqual(shared[key], reference[key])
+        self.assertEqual(shared["worker_phases"]["replay_driver_rows_processed"],
+                         reference["worker_phases"]["replay_driver_rows_processed"])
 
     def test_generation_child_completes_with_real_damaged_context_provenance(self):
         result=self.run_worker_fixture(samples=480,corruption_recovery=True,
@@ -774,7 +787,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                            two_agents=False, http_gap=False, kill_and_restart=False,
                              expect_unavailable=False, large_noise_rows=0, inherit_storage_budget=False, rich_checkpoints=False,
                              corrupt_context_provenance=False,hold_source_writer=False,
-                             parent_boundary=False, ram_index_disabled=False):
+                             parent_boundary=False, ram_index_disabled=False, private_driver=False):
         with tempfile.TemporaryDirectory(prefix="hm-worker-smoke-") as root:
             db = Path(root) / "adaptive_ai.db"
             store = Store(db)
@@ -1079,7 +1092,11 @@ class ActualWorkerSmoke(unittest.TestCase):
                     sys.executable, "-c",
                     "import policy, runpy, sys; stamp = float(sys.argv.pop(1)); "
                     "policy.now_ts = lambda: stamp; "
-                    "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+                    + ("import history; history.training_driver_rows = "
+                       "lambda store, _archive, start, end, entities, **_kwargs: "
+                       "store.archive_iter(start, end, entities, chunk_size=256); "
+                       if private_driver else "")
+                    + "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
                     str(job["end_ts"]), *worker_args,
                 ]
                 env["PYTHONHASHSEED"] = "0"
@@ -1289,6 +1306,7 @@ runpy.run_path(args[0],run_name='__main__')
                 "sequence_chunks_completed": result.get('sequence_chunks_completed'),
                 "stateful_replay": (result.get('temporal_replay') or {}).get('continuation'),
                 "shared_history_lookups": result["temporal_replay"].get("totals", {}).get("shared_history_lookups", 0),
+                "shared_index_entities": (result.get("training_ram_replay_index") or {}).get("shared_index_entities", 0),
                 "training_session_profile": result.get('training_session_profile'),
                 "agent_mode": trained_agent["mode"],
                 "agent_progress": trained_agent["training_progress"],

@@ -339,7 +339,7 @@ def archive_entity_snapshot(connection, boundary, table, entity):
 
 @contextmanager
 def shared_history_page(connection, boundary, entity, lo, hi, *, after=None, limit=512,
-                        causal_seed=False, execute=None):
+                        causal_seed=False, execute=None, received_by=None, received_after=None):
     """Read either an ordered window page or its single pre-window seed."""
     if execute is None:
         execute = connection.execute
@@ -357,6 +357,12 @@ def shared_history_page(connection, boundary, entity, lo, hi, *, after=None, lim
     else:
         sql = "SELECT * FROM entity_history WHERE entity_id=? AND ts>=? AND ts<=? AND id<=?"
         values = [entity, lo, min(hi, boundary["end_ts"]), upper]
+        if received_by is not None:
+            sql += " AND COALESCE(received_ts,ts)<=?"
+            values.append(received_by)
+        if received_after is not None:
+            sql += " AND received_ts>?"
+            values.append(received_after)
     if after is not None:
         sql += " AND (ts,id)>(?,?)"
         values.extend(after)
@@ -367,7 +373,8 @@ def shared_history_page(connection, boundary, entity, lo, hi, *, after=None, lim
             yield cursor
 
 
-def shared_history_before(connection, boundary, entity, ts, count, *, since=None):
+@contextmanager
+def shared_history_asof_page(connection, boundary, entity, ts, count, *, since=None):
     """Match the generation's as-of rows, including only its one pre-window seed."""
     start = boundary["history_window"]["start_ts"]
     upper = boundary["tables"][HISTORY_EVENTS]["upper"]
@@ -405,7 +412,12 @@ def shared_history_before(connection, boundary, entity, ts, count, *, since=None
     sql = " UNION ALL ".join(branches) + " ORDER BY ts DESC,id DESC LIMIT ?"
     with archive_entity_snapshot(connection, boundary, HISTORY_EVENTS, entity):
         with closing(connection.execute(sql, values)) as cursor:
-            return [dict(row) for row in cursor]
+            yield cursor
+
+
+def shared_history_before(connection, boundary, entity, ts, count, *, since=None):
+    with shared_history_asof_page(connection, boundary, entity, ts, count, since=since) as cursor:
+        return [dict(row) for row in cursor]
 
 
 def validate(connection, boundary):

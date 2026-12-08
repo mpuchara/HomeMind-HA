@@ -48,6 +48,52 @@ DISCOVERY_HTTP_500_ENTITY_LIMIT = 16
 TRAINING_HTTP_500_LIMIT = 32
 
 
+def training_driver_rows(store, shared_archive, start, end, entities, *, timings=None):
+    """Stream the selected target from its frozen source when eligible."""
+    from archive_reads import bounded_archive_rows, open_archive_reader
+    from storage import ARCHIVE_REPLAY_PAGE_BYTES
+    from training_snapshot import shared_history_page
+
+    path, boundary, scoped = shared_archive
+    entity = next(iter(entities))
+    floor = boundary["history_window"]["start_ts"]
+    previous = None
+    try:
+        with closing(open_archive_reader(path)) as reader:
+            if start < floor:
+                with shared_history_page(reader, boundary, entity, floor, floor,
+                                         causal_seed=True, limit=1) as page:
+                    seed = page.fetchone()
+                if seed is not None and start <= seed["ts"] <= end:
+                    previous = (float(seed["ts"]), int(seed["id"]))
+                    yield dict(seed)
+            if end < floor:
+                return
+            while True:
+                with shared_history_page(reader, boundary, entity, max(start, floor), end,
+                                         after=previous, limit=256) as page:
+                    rows = bounded_archive_rows(page, ARCHIVE_REPLAY_PAGE_BYTES)
+                if not rows:
+                    return
+                previous = (float(rows[-1]["ts"]), int(rows[-1]["id"]))
+                yield from rows
+    except sqlite3.DatabaseError as exc:
+        if not is_sqlite_corruption(exc):
+            raise
+        # The validated private generation can resume the same keyset after
+        # new corruption. A changed input fence raises separately and aborts.
+        if timings is not None:
+            timings["replay_driver_source"] = (
+                "frozen_shared_archive_then_generation" if previous is not None
+                else "generation_after_source_corruption"
+            )
+        resume = start if previous is None else previous[0]
+        with closing(store.archive_iter(resume, end, entities, chunk_size=256)) as rows:
+            for row in rows:
+                if previous is None or (float(row["ts"]), int(row["id"])) > previous:
+                    yield row
+
+
 class DiscoveryRecorderIncomplete(RuntimeError):
     """A discovery scan may not classify or record completion with missing Recorder slices."""
 
@@ -3819,7 +3865,21 @@ class HistoryManager(threading.Thread):
             "context_entities_reconstructed_by_trackers": len(watched_entities),
             "legacy_outer_stream_entity_count": len(set(watched_entities) | set(target_map.keys())),
         })
-        rows = STORE.archive_iter(scan_start_ts, end_ts, replay_entities, chunk_size=256)
+        shared_archive = getattr(self.engine, "shared_training_archive", None)
+        use_shared_driver = bool(
+            shared_archive and len(replay_entities) == 1
+            and replay_entities.issubset(shared_archive[2])
+            and "start_ts" in (shared_archive[1].get("history_window") or {})
+            and scan_start_ts <= end_ts <= shared_archive[1]["end_ts"]
+        )
+        self.training_phase_timings["replay_driver_source"] = (
+            "frozen_shared_archive" if use_shared_driver else "generation"
+        )
+        rows = (training_driver_rows(STORE, shared_archive, scan_start_ts, end_ts, replay_entities,
+                                     timings=self.training_phase_timings)
+                if use_shared_driver else STORE.archive_iter(
+                    scan_start_ts, end_ts, replay_entities, chunk_size=256,
+                ))
         # Separate onset/anticipation and dwell-persistence cursors. 0.14.24 used one
         # mutable as-of tracker for both roles, so persistence sampling near the end of a
         # dwell was immediately followed by a rewind to the next action's precursor.
@@ -4016,6 +4076,7 @@ class HistoryManager(threading.Thread):
                     ram_cover_start,
                     ram_cover_end,
                     max_bytes=ram_budget_mb * 1024 * 1024,
+                    shared_archive=shared_archive,
                 )
             finally:
                 if owns_index_connection:

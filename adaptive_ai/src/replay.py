@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 from archive_reads import archive_query, archive_read_snapshot, open_archive_reader
 import threading
 import time
@@ -332,6 +332,7 @@ class RAMReplayIndex:
         self.build_seconds = 0.0
         self.sql_queries = 0
         self.rows_loaded = 0
+        self.shared_index_entities = 0
         self.lookup_calls = 0
         self.lookup_rows = 0
         self.fallback_lookups = 0
@@ -410,9 +411,67 @@ class RAMReplayIndex:
         timeline.finalize()
         return timeline
 
+    def _load_shared_entity(self, reader, boundary, eid, remaining_bytes):
+        from training_snapshot import shared_history_asof_page, shared_history_page
+
+        timeline = _RAMEntityTimeline(eid)
+        floor = boundary["history_window"]["start_ts"]
+
+        def append(row):
+            timeline.append(row)
+            self.rows_loaded += 1
+            return timeline.memory_bytes() * 2 <= remaining_bytes
+
+        if floor <= self.cover_start:
+            self.sql_queries += 1
+            with shared_history_asof_page(reader, boundary, eid, self.cover_start, self.seed_rows) as page:
+                for row in page:
+                    if not append(row):
+                        return None
+
+        self.sql_queries += 1
+        with shared_history_page(reader, boundary, eid, floor, floor, causal_seed=True, limit=1) as page:
+            seed = page.fetchone()
+        if seed is not None:
+            stamp = float(seed["ts"])
+            received = seed["received_ts"]
+            available = max(stamp, float(received) if received is not None else stamp)
+            if (available <= self.cover_end
+                    and (self.cover_start < floor or available > self.cover_start)
+                    and not append(seed)):
+                return None
+
+        def load_window(lo, hi, *, late=False):
+            if lo > hi:
+                return True
+            after = None
+            while True:
+                self.sql_queries += 1
+                with shared_history_page(
+                    reader, boundary, eid, lo, hi, after=after, limit=self.FETCH_ROWS,
+                    received_by=self.cover_end, received_after=self.cover_start if late else None,
+                ) as page:
+                    size = 0
+                    for row in page:
+                        after = (float(row["ts"]), int(row["id"]))
+                        size += 1
+                        if not append(row):
+                            return False
+                TRAINING_BUDGET.checkpoint("ram_shared_replay_page")
+                if size < self.FETCH_ROWS:
+                    return True
+
+        # A timestamp at the left boundary belongs to seeds or to the late branch.
+        if not load_window(max(floor, math.nextafter(self.cover_start, math.inf)), self.cover_end):
+            return None
+        if not load_window(floor, self.cover_start, late=True):
+            return None
+        timeline.finalize()
+        return timeline
+
     @classmethod
     def build(cls, connection, entity_ids, cover_start, cover_end, max_bytes,
-              seed_rows=None):
+              seed_rows=None, shared_archive=None):
         index = cls(cover_start, cover_end, max_bytes, seed_rows=seed_rows)
         index.requested_entities = cls._dedupe_entities(entity_ids)
         started = time.perf_counter()
@@ -422,40 +481,61 @@ class RAMReplayIndex:
             index.build_seconds = round(time.perf_counter() - started, 6)
             return index
 
-        for eid in index.requested_entities:
-            remaining = index.max_bytes - index.estimated_bytes
-            if remaining < 256 * 1024:
-                index.budget_exhausted = True
-                index.fallback_entities.append(eid)
-                continue
-            try:
-                timeline = index._load_entity(connection, eid, remaining)
-            except MemoryError:
-                # The validated clean SQLite generation remains authoritative.
-                # Retain already indexed entities if this optimization runs out of RAM.
-                timeline = None
-            except sqlite3.DatabaseError as exc:
-                print('[history] archive_read_failed '+json.dumps(dict(
-                    entity_id=eid, training_phase='ram_replay_index', archive_query_type='entity_timeline',
-                    query_start_ts=index.cover_start, query_end_ts=index.cover_end,
-                    sqlite_errorcode=getattr(exc,'sqlite_errorcode',None),
-                    sqlite_errorname=getattr(exc,'sqlite_errorname',None),
-                    recovery_strategy='clean_generation_required', recovery_result='failed')),flush=True)
-                raise
-            if timeline is None:
-                index.budget_exhausted = True
-                index.fallback_entities.append(eid)
-                continue
-            estimated_entity_bytes = timeline.memory_bytes()
-            if index.estimated_bytes + estimated_entity_bytes > index.max_bytes:
-                index.budget_exhausted = True
-                index.fallback_entities.append(eid)
-                continue
-            index.timelines[eid] = timeline
-            index.rows += len(timeline)
-            index.actual_bytes += timeline.payload_bytes()
-            index.estimated_bytes += estimated_entity_bytes
-            TRAINING_BUDGET.checkpoint("ram_replay_index_entity")
+        from sqlite_background import is_sqlite_corruption
+
+        with ExitStack() as stack:
+            shared_reader = None
+            if (shared_archive and (shared_archive[1].get("history_window") or {}).get("start_ts") is not None
+                    and index.cover_end <= shared_archive[1]["end_ts"]
+                    and index.cover_end >= shared_archive[1]["history_window"]["start_ts"]):
+                shared_reader = stack.enter_context(closing(open_archive_reader(shared_archive[0])))
+            for eid in index.requested_entities:
+                remaining = index.max_bytes - index.estimated_bytes
+                if remaining < 256 * 1024:
+                    index.budget_exhausted = True
+                    index.fallback_entities.append(eid)
+                    continue
+                used_shared = False
+                try:
+                    if shared_reader is not None and eid in shared_archive[2]:
+                        try:
+                            timeline = index._load_shared_entity(shared_reader, shared_archive[1], eid, remaining)
+                        except sqlite3.DatabaseError as exc:
+                            if not is_sqlite_corruption(exc):
+                                raise
+                            timeline = index._load_entity(connection, eid, remaining)
+                        else:
+                            used_shared = True
+                    else:
+                        timeline = index._load_entity(connection, eid, remaining)
+                except MemoryError:
+                    # The validated clean SQLite generation remains authoritative.
+                    # Retain already indexed entities if this optimization runs out of RAM.
+                    timeline = None
+                except sqlite3.DatabaseError as exc:
+                    print('[history] archive_read_failed '+json.dumps(dict(
+                        entity_id=eid, training_phase='ram_replay_index', archive_query_type='entity_timeline',
+                        query_start_ts=index.cover_start, query_end_ts=index.cover_end,
+                        sqlite_errorcode=getattr(exc,'sqlite_errorcode',None),
+                        sqlite_errorname=getattr(exc,'sqlite_errorname',None),
+                        recovery_strategy='clean_generation_required', recovery_result='failed')),flush=True)
+                    raise
+                if timeline is None:
+                    index.budget_exhausted = True
+                    index.fallback_entities.append(eid)
+                    continue
+                estimated_entity_bytes = timeline.memory_bytes()
+                if index.estimated_bytes + estimated_entity_bytes > index.max_bytes:
+                    index.budget_exhausted = True
+                    index.fallback_entities.append(eid)
+                    continue
+                index.timelines[eid] = timeline
+                if used_shared:
+                    index.shared_index_entities += 1
+                index.rows += len(timeline)
+                index.actual_bytes += timeline.payload_bytes()
+                index.estimated_bytes += estimated_entity_bytes
+                TRAINING_BUDGET.checkpoint("ram_replay_index_entity")
 
         indexed = set(index.timelines)
         for eid in index.requested_entities:
@@ -538,6 +618,7 @@ class RAMReplayIndex:
             "build_seconds": float(self.build_seconds),
             "sql_queries": int(self.sql_queries),
             "rows_loaded": int(self.rows_loaded),
+            "shared_index_entities": int(self.shared_index_entities),
             "lookup_calls": int(self.lookup_calls),
             "lookup_rows": int(self.lookup_rows),
             "fallback_lookups": int(self.fallback_lookups),
