@@ -4607,6 +4607,7 @@ class HistoryManager(threading.Thread):
                 "home_render_executes", "home_context_cache_hits",
                 "home_context_cache_misses", "legacy_asof_queries_estimate",
                 "ram_index_lookups", "ram_index_rows", "sqlite_fallback_lookups", "shared_history_lookups",
+                "shared_history_delta_pages", "shared_feature_lookups",
                 "transition_edge_index_lookups", "transition_edge_index_hits",
                 "transition_edge_index_fallbacks", "transition_edge_cursor_rewinds",
                 "transition_edge_rows_applied",

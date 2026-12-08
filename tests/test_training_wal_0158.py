@@ -235,6 +235,110 @@ class TrainingWALTests(unittest.TestCase):
                     self.assertEqual(shared.interval_rows([entity], lo, hi),
                                      reference.interval_rows([entity], lo, hi))
 
+    def test_full_home_belief_window_matches_frozen_copy_across_pages(self):
+        from context_engine import ContextEngine
+        from replay import SQLiteTemporalTracker
+        from settings import DEFAULT_OPTIONS
+        from storage import Store
+        from support import state
+        import training_snapshot
+
+        entity = "switch.target"
+        motion = "binary_sensor.motion"
+        # A dense target makes the shared raw archive read cross a page boundary.
+        self.store.archive_batch([
+            (entity, 850., "off", {}, None, "test", 1015.),
+            (entity, 960., "on", {}, None, "test", 1015.),
+            *((entity, 1010. + i / 1000., str(i % 2), {}, None, "test") for i in range(520)),
+        ])
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        private = Store(self.fixture.fixture.destination)
+        context = ContextEngine(DEFAULT_OPTIONS)
+        context.configure({motion: state(motion, "off", device_class="motion"),
+                           entity: state(entity, "off")},
+                          entities={motion: {"area_id": "home"}, entity: {"area_id": "home"}})
+        with patch.object(context, "relevant_entities", return_value=[entity]):
+            reference = SQLiteTemporalTracker(private, [entity], context, 900, 77000)
+            shared = SQLiteTemporalTracker(private, [entity], context, 900, 77000,
+                                           shared_archive=(self.store.path, boundary, {entity}))
+        try:
+            self.store.archive_batch([(entity, 1012., "external", {}, None, "live")])
+            for stamp in (1014., 1015., 1025., 1015.):
+                reference.advance(stamp)
+                shared.advance(stamp)
+                self.assertEqual(shared._home_seed_rows, reference._home_seed_rows)
+                self.assertEqual(shared._home_window_rows, reference._home_window_rows)
+                self.assertEqual(shared.history.home_context.forecast(entity, stamp),
+                                 reference.history.home_context.forecast(entity, stamp))
+                self.assertFalse(shared._shared_archive_reader.in_transaction)
+            self.assertGreaterEqual(shared.stats()["shared_history_delta_pages"], 3)
+            self.assertGreater(len(shared._home_window_rows), 512)
+            expected = reference._home_interval_rows([entity], 985., 1015.)
+            self.assertEqual({row["ts"] for row in expected if row["ts"] < 985.}, {850., 960.})
+            read = training_snapshot.shared_history_delta_page
+
+            def fail_second_page(*args, **kwargs):
+                if kwargs["after"] is not None:
+                    raise sqlite3.DatabaseError("database disk image is malformed")
+                return read(*args, **kwargs)
+
+            with patch.object(training_snapshot, "shared_history_delta_page", side_effect=fail_second_page) as pages:
+                self.assertEqual(shared._home_interval_rows([entity], 985., 1015.), expected)
+            self.assertEqual(pages.call_count, 2)
+            self.assertFalse(shared._shared_archive_reader.in_transaction)
+        finally:
+            reference.close()
+            shared.close()
+
+    def test_shared_feature_journal_matches_private_causal_merge(self):
+        from observation_contract import FeatureJournal, ObservationSQLiteTemporalTracker
+        from training_snapshot import TrainingInputChanged
+
+        entity = "switch.target"
+        journal = FeatureJournal(self.store, clock=lambda: 1100.)
+        for key, event, receipt, value in (
+            ("before-floor", 899., 905., "on"),
+            ("at-floor", 900., 905., "on"),
+            ("late", 960., 1030., "on"),
+            ("on-time", 1010., 1010., "off"),
+            ("same-event-later", 1010., 1011., "on"),
+            ("future-receipt", 1020., 1200., "off"),
+        ):
+            self.assertEqual(journal.record(
+                entity, support.state(entity, value), event_time=event,
+                received_time=receipt, source="fixture", event_key=key,
+            ), key)
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        private = SimpleNamespace(path=self.fixture.fixture.destination)
+        context = SimpleNamespace(options={}, relevant_entities=lambda: [])
+        reference = ObservationSQLiteTemporalTracker(private, [entity], context, 900, 77000)
+        shared = ObservationSQLiteTemporalTracker(private, [entity], context, 900, 77000,
+                                                  shared_archive=(self.store.path, boundary, {entity}))
+        try:
+            journal.record(entity, support.state(entity, "off"), event_time=1025.,
+                           received_time=1030., source="fixture", event_key="new-after-capture")
+            for stamp in (902., 1000., 1010., 1030., 1200., 995.):
+                self.assertEqual(shared._bulk_before([entity], stamp, 4),
+                                 reference._bulk_before([entity], stamp, 4))
+            for lo, hi in ((900., 1010.), (1010., 1030.), (1030., 1200.)):
+                self.assertEqual(shared._interval_rows([entity], lo, hi),
+                                 reference._interval_rows([entity], lo, hi))
+                self.assertEqual(shared._home_seed_interval_rows([entity], lo, hi),
+                                 reference._home_seed_interval_rows([entity], lo, hi))
+            fast = shared._feature_interval_rows([entity], 1010., 1030.)
+            self.assertEqual([row["id"] for row in fast], ["feature:late", "feature:same-event-later"])
+            self.assertEqual(shared.stats()["shared_feature_lookups"], 13)
+            self.assertFalse(shared._shared_archive_reader.in_transaction)
+            with self.store.conn() as writer:
+                writer.execute("UPDATE feature_observation_events SET state='changed' WHERE event_key='late'")
+            with self.assertRaises(TrainingInputChanged):
+                shared._interval_rows([entity], 1010., 1030.)
+        finally:
+            reference.close()
+            shared.close()
+
     def test_tracker_point_reads_match_private_generation_and_reject_prefix_mutation(self):
         from types import SimpleNamespace
         from replay import SQLiteTemporalTracker

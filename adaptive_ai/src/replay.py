@@ -6,7 +6,7 @@ import json
 import math
 import sqlite3
 from contextlib import ExitStack, closing
-from archive_reads import archive_query, archive_read_snapshot, open_archive_reader
+from archive_reads import archive_query, archive_read_snapshot, bounded_archive_rows, open_archive_reader
 import threading
 import time
 from array import array
@@ -1184,6 +1184,7 @@ class SQLiteTemporalTracker:
             "ram_index_rows": 0,
             "ram_index_lookup_seconds": 0.0,
             "shared_history_lookups": 0,
+            "shared_history_delta_pages": 0,
             "sqlite_fallback_lookups": 0,
             "sqlite_fallback_seconds": 0.0,
             "transition_edge_index_lookups": 0,
@@ -1270,35 +1271,65 @@ class SQLiteTemporalTracker:
         return rows
 
     def _shared_history_asof_rows(self, entity_ids, ts, count, *, since=None):
+        from training_snapshot import shared_history_before
+
+        def read(connection, boundary, entity):
+            return shared_history_before(connection, boundary, entity, ts, count, since=since)
+
+        return self._read_shared_history(entity_ids, ts if since is None else since, ts, read)
+
+    def _shared_history_delta_rows(self, entity_ids, lo, hi):
+        from storage import ARCHIVE_REPLAY_PAGE_BYTES
+        from training_snapshot import shared_history_delta_page
+
+        def read(connection, boundary, entity):
+            rows = []
+            after = None
+            while True:
+                with shared_history_delta_page(connection, boundary, entity, lo, hi, after=after) as cursor:
+                    page = bounded_archive_rows(cursor, ARCHIVE_REPLAY_PAGE_BYTES)
+                self._metrics["sql_queries"] += 1
+                self._metrics["shared_history_delta_pages"] += 1
+                TRAINING_BUDGET.checkpoint("temporal_shared_delta_page")
+                if not page:
+                    return rows
+                rows.extend(page)
+                after = (page[-1]["ts"], page[-1]["id"])
+
+        return self._read_shared_history(entity_ids, lo, hi, read, paged=True)
+
+    def _read_shared_history(self, entity_ids, lo, hi, read, *, paged=False,
+                             window_name="history_window", unreadable=None,
+                             metric="shared_history_lookups"):
         if self.shared_archive is None:
             return [], entity_ids
         from sqlite_background import is_sqlite_corruption
-        from training_snapshot import shared_history_before
 
         path, boundary, scoped_entities = self.shared_archive
-        window = boundary.get("history_window") or {}
-        left = ts if since is None else since
-        if not window.get("start_ts", float("inf")) <= left <= ts <= boundary["end_ts"]:
+        window = boundary.get(window_name) or {}
+        if not window.get("start_ts", float("inf")) <= lo <= hi <= boundary["end_ts"]:
             return [], entity_ids
+        if unreadable is None:
+            unreadable = self._shared_archive_unreadable
         result, remaining = [], []
         for entity in entity_ids:
-            if entity not in scoped_entities or entity in self._shared_archive_unreadable:
+            if entity not in scoped_entities or entity in unreadable:
                 remaining.append(entity)
                 continue
-            if self._shared_archive_reader is None:
-                self._shared_archive_reader = open_archive_reader(path)
             try:
-                rows = shared_history_before(self._shared_archive_reader, boundary, entity, ts, count,
-                                             since=since)
+                if self._shared_archive_reader is None:
+                    self._shared_archive_reader = open_archive_reader(path)
+                rows = read(self._shared_archive_reader, boundary, entity)
             except sqlite3.DatabaseError as exc:
                 if not is_sqlite_corruption(exc):
                     raise
-                self._shared_archive_unreadable.add(entity)
+                unreadable.add(entity)
                 remaining.append(entity)
             else:
                 result.extend(rows)
-                self._metrics["shared_history_lookups"] += 1
-                self._metrics["sql_queries"] += 1
+                self._metrics[metric] += 1
+                if not paged:
+                    self._metrics["sql_queries"] += 1
                 self._metrics["rows_loaded"] += len(rows)
             TRAINING_BUDGET.checkpoint("temporal_shared_before_query")
         return result, remaining
@@ -1329,8 +1360,9 @@ class SQLiteTemporalTracker:
     def _sqlite_base_interval_rows(self, entity_ids, lo, hi, per_entity_limit=None):
         if float(hi) <= float(lo):
             return []
-        result = []
-        if per_entity_limit is not None:
+        if per_entity_limit is None:
+            result, entity_ids = self._shared_history_delta_rows(entity_ids, float(lo), float(hi))
+        else:
             result, entity_ids = self._shared_history_asof_rows(
                 entity_ids, float(hi), max(1, int(per_entity_limit)), since=float(lo),
             )

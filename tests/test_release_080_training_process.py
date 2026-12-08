@@ -717,6 +717,7 @@ class ActualWorkerSmoke(unittest.TestCase):
         result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
                                          inherit_storage_budget=True, ram_index_disabled=True)
         self.assertGreater(result["shared_history_lookups"], 0)
+        self.assertGreater(result["shared_feature_lookups"], 0)
         self.assertEqual(result["agent_mode"], "shadow")
 
     def test_shared_target_driver_preserves_training_result(self):
@@ -1306,6 +1307,7 @@ runpy.run_path(args[0],run_name='__main__')
                 "sequence_chunks_completed": result.get('sequence_chunks_completed'),
                 "stateful_replay": (result.get('temporal_replay') or {}).get('continuation'),
                 "shared_history_lookups": result["temporal_replay"].get("totals", {}).get("shared_history_lookups", 0),
+                "shared_feature_lookups": result["temporal_replay"].get("totals", {}).get("shared_feature_lookups", 0),
                 "shared_index_entities": (result.get("training_ram_replay_index") or {}).get("shared_index_entities", 0),
                 "training_session_profile": result.get('training_session_profile'),
                 "agent_mode": trained_agent["mode"],

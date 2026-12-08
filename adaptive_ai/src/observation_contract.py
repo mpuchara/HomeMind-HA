@@ -11,7 +11,7 @@ from storage_budget import StoragePressure, StorageRetry, require_storage_availa
 
 from bisect import bisect_right
 from collections import deque
-from contextlib import suppress, nullcontext
+from contextlib import closing, suppress, nullcontext
 import hashlib
 import heapq
 import json
@@ -1821,6 +1821,8 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._shared_feature_unreadable = set()
+        self._metrics["shared_feature_lookups"] = 0
         try:
             row = self.conn.execute(
                 "SELECT type FROM sqlite_master "
@@ -1847,11 +1849,43 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
             str(row.get("id") or ""),
         )
 
+    def _shared_feature_rows(self, entity_ids, hi, count, *, lo=None):
+        from training_snapshot import FEATURE_EVENTS, archive_entity_snapshot
+
+        def read(connection, boundary, entity):
+            floor = boundary["feature_window"]["start_ts"]
+            upper = boundary["tables"][FEATURE_EVENTS]["upper"]
+            columns = ("event_key,entity_id,event_time,received_time,state,attributes_json,"
+                       "last_changed,last_updated,source,quality")
+            base = (f"SELECT {columns} FROM feature_observation_events "
+                    "WHERE entity_id=? AND rowid<=? AND event_time>=? ")
+            order = " ORDER BY event_time DESC,received_time DESC,event_key DESC LIMIT ?"
+            causal = "AND event_time<=? AND received_time<=?"
+            common = (entity, upper, floor)
+            sql = base + causal + order
+            params = (*common, hi, hi, count)
+            if lo is not None:
+                # Bound each disjoint branch before merging, just as on private replay.
+                forward = base + causal + " AND event_time>?" + order
+                late = base + causal + " AND received_time>?" + order
+                sql = f"SELECT * FROM ({forward}) UNION ALL SELECT * FROM ({late})"
+                params = (*common, hi, hi, lo, count, *common, lo, hi, lo, count)
+            with archive_entity_snapshot(connection, boundary, FEATURE_EVENTS, entity):
+                with closing(connection.execute(sql, params)) as cursor:
+                    rows = [FeatureJournal.normalized_row(dict(row)) for row in cursor]
+            return rows if lo is None else sorted(rows, key=self._row_order)[-count:]
+
+        return self._read_shared_history(
+            entity_ids, hi if lo is None else lo, hi, read,
+            window_name="feature_window", unreadable=self._shared_feature_unreadable,
+            metric="shared_feature_lookups",
+        )
+
     def _feature_bulk_before(self, entity_ids, ts, count):
         if not getattr(self, "_feature_journal_available", False):
             return []
-        result = []
         count = max(1, int(count))
+        result, entity_ids = self._shared_feature_rows(entity_ids, float(ts), count)
         for ids in self._chunks(entity_ids):
             parts, params = [], []
             for eid in ids:
@@ -1894,7 +1928,7 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
         if hi <= lo:
             return []
         limit = self.HISTORY_SAMPLES if per_entity_limit is None else per_entity_limit
-        result = []
+        result, entity_ids = self._shared_feature_rows(entity_ids, hi, limit, lo=lo)
         for ids in self._chunks(entity_ids):
             parts, params = [], []
             for eid in ids:

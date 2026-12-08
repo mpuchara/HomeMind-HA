@@ -420,6 +420,35 @@ def shared_history_before(connection, boundary, entity, ts, count, *, since=None
         return [dict(row) for row in cursor]
 
 
+@contextmanager
+def shared_history_delta_page(connection, boundary, entity, lo, hi, *, after=None, limit=512):
+    """Page the full causal interval, including newly received older events."""
+    start = boundary["history_window"]["start_ts"]
+    if not start <= lo < hi <= boundary["end_ts"]:
+        raise ValueError("Requested history range falls outside the frozen training window")
+    values = dict(entity=entity, start=start, lo=lo, hi=hi,
+                  upper=boundary["tables"][HISTORY_EVENTS]["upper"], limit=limit)
+    keyset = ""
+    if after is not None:
+        keyset = " AND (ts,id)>(:last_ts,:last_id)"
+        values["last_ts"], values["last_id"] = after
+    columns = "id,entity_id,ts,received_ts,state,attributes_json,context_user_id,source"
+    sql = (
+        f"SELECT {columns} FROM entity_history WHERE entity_id=:entity AND id<=:upper "
+        f"AND ts>:lo AND ts<=:hi AND COALESCE(received_ts,ts)<=:hi{keyset} "
+        "UNION ALL "
+        f"SELECT {columns} FROM entity_history WHERE entity_id=:entity AND id<=:upper "
+        f"AND ts>=:start AND ts<=:lo AND received_ts>:lo AND received_ts<=:hi{keyset} "
+        "UNION ALL "
+        f"SELECT {columns} FROM (SELECT {columns} FROM entity_history WHERE entity_id=:entity "
+        "AND ts<:start AND id<=:upper ORDER BY ts DESC,id DESC LIMIT 1) "
+        f"WHERE received_ts>:lo AND received_ts<=:hi{keyset} ORDER BY ts,id LIMIT :limit"
+    )
+    with archive_entity_snapshot(connection, boundary, HISTORY_EVENTS, entity):
+        with closing(connection.execute(sql, values)) as cursor:
+            yield cursor
+
+
 def validate(connection, boundary):
     if schema_manifest(connection,boundary['schema'])!=boundary['schema']:
         raise RuntimeError('Training source schema/guards changed; previous model retained')
