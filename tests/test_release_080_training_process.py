@@ -718,6 +718,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                                          inherit_storage_budget=True, ram_index_disabled=True)
         self.assertGreater(result["shared_history_lookups"], 0)
         self.assertGreater(result["shared_feature_lookups"], 0)
+        self.assertGreater(result["worker_phases"]["causal_home_statistics"]["shared_pages"], 0)
         self.assertEqual(result["agent_mode"], "shadow")
 
     def test_worker_excludes_linked_own_command_from_durable_experiences(self):

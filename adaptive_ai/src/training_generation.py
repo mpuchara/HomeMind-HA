@@ -489,6 +489,15 @@ class Preparation:
             self.emit(table,strategy)
         self.emit(table,strategy,True)
 
+    def context_checkpoint_floor(self):
+        days = max(1., min(7., float(self.options.get('agent_training_history_days', 7))),
+                   min(7., float(self.options.get('agent_training_long_memory_days', 7))))
+        horizons = str(self.options.get('prediction_horizons_seconds', '1')).replace(';', ',').split(',')
+        guard = max(30., float(self.options.get('temporal_long_seconds', 300)),
+                    float(self.options.get('fast_precursor_off_seconds', 120)),
+                    *[float(value.strip()) for value in horizons if value.strip()])
+        return max(0., min(self.start, self.end - days * 86400.) - guard)
+
     def table_plan(self, item):
         name = item['name']
         columns = {r[1] for r in self.src.execute(f'PRAGMA table_info({quote(name)})')}
@@ -528,13 +537,9 @@ class Preparation:
             # Keep all as-of checkpoints that recent/optional sparse replay can
             # consume, plus its one older seed. A single start checkpoint would
             # silently change later logical chunks and older sparse replay.
-            days=max(1.,min(7.,float(self.options.get('agent_training_history_days',7))),
-                     min(7.,float(self.options.get('agent_training_long_memory_days',7))))
-            horizons=str(self.options.get('prediction_horizons_seconds','1')).replace(';',',').split(',')
-            guard=max(30.,float(self.options.get('temporal_long_seconds',300)),
-                      float(self.options.get('fast_precursor_off_seconds',120)),
-                      *[float(x.strip()) for x in horizons if x.strip()])
-            lower=max(0.,min(self.start,self.end-days*86400.)-guard)
+            lower = self.state.get('boundary', {}).get('context_checkpoint_floor')
+            if lower is None:
+                lower = self.context_checkpoint_floor()
             upper=self.state.get('boundary',{}).get('tables',{}).get(name,{}).get('upper')
             seed_boundary=' AND rowid<=?' if upper is not None else ''
             values=(lower,self.end,lower)+((upper,) if upper is not None else ())
@@ -679,6 +684,7 @@ class Preparation:
                             entity_scopes={'provenance_events':self.target_entities,
                                            'provenance_history_links':self.target_entities},
                             start_ts=self.start, owner=self.agent_id)
+                        self.state['boundary']['context_checkpoint_floor'] = self.context_checkpoint_floor()
                         self.state['source_schema']=[dict(row) for row in fence.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB '__training_*'").fetchall()]
                         self.agent_ids=[row[0] for row in fence.execute('SELECT id FROM agents WHERE target_entity=(SELECT target_entity FROM agents WHERE id=?)',(self.agent_id,))] if self.agent_id else []
                         if wal_mode:

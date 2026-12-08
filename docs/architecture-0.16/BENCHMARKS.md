@@ -11,3 +11,12 @@ Porównanie Windows/Python 3.11 z c69daf32 dla samej iteracji archiwum SQLite. P
 | 5 000 rekordów, atrybut testowy 2 048 znaków | 91,7 ms | 57,7 ms |
 
 Pomiar obejmuje iterację, bez treningu modelu, współdzielonej historii i urządzenia Raspberry Pi.
+
+Porównanie CausalHomeStatistics na Windowsie, 402 rekordy dwóch encji, 100 zapytań na przebieg, mediana trzech przebiegów na wariant. Identyczność modelu i odpowiedzi sprawdzono w każdej parze.
+
+| Źródło | Budowa | 100 zapytań |
+| --- | ---: | ---: |
+| Prywatna generacja | 20,46 ms | 67,81 ms |
+| Wspólna zamrożona historia | 21,30 ms | 87,20 ms |
+
+Wspólny wariant sprawdza granice encji przy każdej porcji i wykonuje odczyt po kluczu dostępności. Próba dotyczy jednego komponentu, więc nie zamyka celu przepustowości treningu na urządzeniu.

@@ -2,7 +2,7 @@ from training_stages import stage_for
 from urllib.error import HTTPError
 from urllib.error import URLError
 from collections import defaultdict, deque
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 import gc
 import json
@@ -25,6 +25,7 @@ from replay import (
 )
 from training_budget import TRAINING_BUDGET
 from training_preparation import preparation_memory, preparation_profile
+from training_snapshot import frozen_training_history_count
 from policy import MultiHorizonPolicy
 from training_balance_audit import TrainingBalanceAudit
 from training_evidence import evidence_weight_for, normalized_dwell_sample_mass
@@ -1832,16 +1833,32 @@ class HistoryManager(threading.Thread):
     def _training_home_statistics(self, connection, start, end, persistent_cache):
         from causal_home_statistics import CausalHomeStatistics
         cached = getattr(self, '_persistent_home_statistics', None) if persistent_cache else None
+        shared_archive = getattr(self.engine, "shared_training_archive", None)
+        reader = None
+        resources = getattr(self, "_training_chunk_resources", None)
+        if shared_archive is not None and resources is not None:
+            from archive_reads import open_archive_reader
+            try:
+                reader = resources.enter_context(closing(open_archive_reader(shared_archive[0])))
+            except sqlite3.DatabaseError as exc:
+                if not is_sqlite_corruption(exc):
+                    raise
+                shared_archive = None
+        if cached is not None:
+            cached.shared_reader = reader
         started = time.perf_counter()
         reused = bool(cached is not None and cached.reusable_for(
-            connection, self.engine.context, start, end))
+            connection, self.engine.context, start, end, shared_archive=shared_archive))
         self.training_phase_timings['causal_home_statistics_validation_seconds'] = round(
             time.perf_counter() - started, 6)
         started = time.perf_counter()
         if reused:
             cached.begin_chunk()
         else:
-            cached = CausalHomeStatistics(connection, self.engine.context, start, end)
+            cached = CausalHomeStatistics(connection, self.engine.context, start, end,
+                                          shared_archive=shared_archive, shared_reader=reader)
+        if resources is not None:
+            resources.callback(setattr, cached, "shared_reader", None)
         if persistent_cache:
             self._persistent_home_statistics = cached
         self.training_phase_timings['causal_home_statistics_reused'] = reused
@@ -3260,15 +3277,20 @@ class HistoryManager(threading.Thread):
         for aid in ids:
             STORE.discard_uncommitted_experiences(aid)
         try:
-            return self._train_from_archive(start_ts, end_ts, **kwargs)
+            with ExitStack() as resources:
+                self._training_chunk_resources = resources
+                return self._train_from_archive(start_ts, end_ts, **kwargs)
         except Exception:
             for aid in ids:
                 STORE.discard_uncommitted_experiences(aid)
                 self.engine.models.pop(aid, None)
             raise
+        finally:
+            self._training_chunk_resources = None
 
     def _train_from_archive(self, start_ts, end_ts, *, qualify=False, agent_ids=None, include_candidates=False, benchmark=None, accumulate_benchmark=False, progress_lo=None, progress_hi=None, progress_label=None, continuation_from_ts=None, include_long_memory=False, long_memory_recent_start_ts=None, long_memory_reference_end_ts=None, finalize_neural=True):
         chunk_wall_started = time.perf_counter()
+        shared_archive = getattr(self.engine, "shared_training_archive", None)
         benchmark = bool(qualify) if benchmark is None else bool(benchmark)
         self.temporal_replay_stats = {}
         self.training_phase_timings = {
@@ -3338,7 +3360,8 @@ class HistoryManager(threading.Thread):
         # Avoid repeating a range COUNT over every unrelated HA sensor on each 6 h
         # logical checkpoint of a seven-day selected-agent pass.
         if screening_required:
-            archive_row_count = STORE.archive_count(
+            archive_row_count = frozen_training_history_count(
+                STORE, shared_archive,
                 start_ts=start_ts, end_ts=end_ts,
                 entity_ids=(seeded_screen_entities | set(screen_target_map)) if scoped_screening else None,
             )
@@ -3410,7 +3433,8 @@ class HistoryManager(threading.Thread):
         if screening_required:
             self._require_agent_history(screening_entities, start_ts, selection_end)
             screening_row_count = max(
-                1, STORE.archive_count(
+                1, frozen_training_history_count(
+                    STORE, shared_archive,
                     start_ts=start_ts, end_ts=selection_end,
                     entity_ids=screening_entities,
                 )
@@ -3886,7 +3910,6 @@ class HistoryManager(threading.Thread):
             "context_entities_reconstructed_by_trackers": len(watched_entities),
             "legacy_outer_stream_entity_count": len(set(watched_entities) | set(target_map.keys())),
         })
-        shared_archive = getattr(self.engine, "shared_training_archive", None)
         use_shared_driver = _can_stream_frozen_target(shared_archive, replay_entities, scan_start_ts, end_ts)
         self.training_phase_timings["replay_driver_source"] = (
             "frozen_shared_archive" if use_shared_driver else "generation"
@@ -5874,7 +5897,9 @@ class HistoryManager(threading.Thread):
         replay_wall_started = time.perf_counter()
         replay_started = now_ts()
         replay_last_report = replay_started
-        replay_total_raw = STORE.archive_count(scan_start_ts, end_ts, replay_entities)
+        replay_total_raw = frozen_training_history_count(
+            STORE, shared_archive, scan_start_ts, end_ts, replay_entities,
+        )
         replay_total = max(1, replay_total_raw)
         self.training_phase_timings["replay_driver_rows_planned"] = int(replay_total_raw)
         replay_done = 0

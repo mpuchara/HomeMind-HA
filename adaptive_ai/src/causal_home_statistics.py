@@ -5,31 +5,40 @@ current live graph are never used as occupancy labels or past trajectory statist
 Compressed internal snapshots bound memory; queries replay only the remaining prefix.
 """
 import bisect
-from contextlib import closing
+from contextlib import closing, nullcontext
 import copy
 import hashlib
 import json
 import sqlite3
-from archive_reads import archive_query
+from archive_reads import archive_query, bounded_archive_batch, open_archive_reader
 import sys
 import zlib
 from collections import OrderedDict
 
 from context import archived_state
 from home_state import RoomBeliefModel
+from sqlite_background import is_sqlite_corruption
 from training_budget import TRAINING_BUDGET
+from training_snapshot import (
+    context_checkpoint_before, shared_causal_history_page, shared_history_before, shared_history_page,
+)
 
 
 class CausalHomeStatistics:
     CONTRACT = 'causal_home_statistics_v1'
     FIELDS = ('values', 'sources', 'hypotheses', 'pending', 'last_ts', 'revision')
     ROLES = {'pir', 'radar_occupancy', 'occupancy_binary', 'tracker'}
+    PAGE_ROWS = 256
 
-    def __init__(self, connection, context, start, end, *, max_bytes=8 * 1024 * 1024):
+    def __init__(self, connection, context, start, end, *, max_bytes=8 * 1024 * 1024,
+                 shared_archive=None, shared_reader=None):
         self.conn, self.context = connection, context
         self.start, self.end = float(start), float(end)
         self.entities = sorted(eid for eid in context.relevant_entities()
                                if context.evidence_metadata(eid).get('role') in self.ROLES)
+        self.shared_archive = self._eligible_archive(shared_archive, self.entities, self.end)
+        self.shared_reader = shared_reader
+        self.shared_pages = 0
         self.times, self.snapshots = [], []
         self.max_bytes = int(max_bytes)
         self.bytes = self.rows = 0
@@ -38,30 +47,14 @@ class CausalHomeStatistics:
         self.query_calls = self.query_rows = self.cursor_hits = self.cursor_restores = 0
         self._build_scope = self._scope(context)
         source_digest = hashlib.sha256()
-        try:
-            checkpoint = connection.execute(
-                'SELECT model FROM home_checkpoints WHERE ts<? ORDER BY ts DESC LIMIT 1',
-                (self.start,),
-            ).fetchone()
-        except sqlite3.OperationalError as exc:
-            if 'no such table' not in str(exc):
-                raise
-            checkpoint = None
+        checkpoint = self._checkpoint()
         source_digest.update(repr(checkpoint[0] if checkpoint else None).encode())
         model = RoomBeliefModel(context.options.get('home_model_half_life_days', 45),
                                json.loads(checkpoint[0]) if checkpoint else None)
         # Existing ON in the initial snapshot is not a fresh arrival.
-        for eid in self.entities:
-            row = archive_query(connection,
-                'SELECT * FROM entity_history WHERE entity_id=? AND ts<=? '
-                'AND COALESCE(received_ts,ts)<=? ORDER BY ts DESC,id DESC LIMIT 1',
-                (eid, self.start, self.start), snapshot=True,
-            ).fetchall()
-            if row:
-                row = row[0]
-                self._fingerprint_row(source_digest, dict(row))
-                self._observe(model, dict(row), learn=False)
-            TRAINING_BUDGET.checkpoint('home_statistics_seed')
+        for row in self._seeds():
+            self._fingerprint_row(source_digest, row)
+            self._observe(model, row, learn=False)
         model.reset_movement_state()
         self._save(model, self.start)
         interval = max(300.0, (self.end - self.start) / 64.0)
@@ -98,30 +91,17 @@ class CausalHomeStatistics:
             'id', 'entity_id', 'ts', 'received_ts', 'state', 'attributes_json',
             'context_user_id', 'source'))).encode())
 
-    def reusable_for(self, connection, context, start, end):
+    def reusable_for(self, connection, context, start, end, *, shared_archive=None):
         if (connection is not self.conn or context is not self.context
                 or float(start) != self.start or float(end) != self.end
-                or self._scope(context) != self._build_scope):
+                or self._scope(context) != self._build_scope
+                or self._eligible_archive(shared_archive, self.entities, end) != self.shared_archive):
             return False
-        try:
-            checkpoint = connection.execute(
-                'SELECT model FROM home_checkpoints WHERE ts<? ORDER BY ts DESC LIMIT 1',
-                (self.start,)).fetchone()
-        except sqlite3.OperationalError as exc:
-            if 'no such table' not in str(exc):
-                raise
-            checkpoint = None
+        checkpoint = self._checkpoint()
         digest = hashlib.sha256()
         digest.update(repr(checkpoint[0] if checkpoint else None).encode())
-        for eid in self.entities:
-            row = archive_query(connection,
-                'SELECT * FROM entity_history WHERE entity_id=? AND ts<=? '
-                'AND COALESCE(received_ts,ts)<=? ORDER BY ts DESC,id DESC LIMIT 1',
-                (eid, self.start, self.start), snapshot=True).fetchall()
-            if row:
-                row = row[0]
-                self._fingerprint_row(digest, dict(row))
-            TRAINING_BUDGET.checkpoint('home_statistics_validate_seed')
+        for row in self._seeds():
+            self._fingerprint_row(digest, row)
         for row in self._rows(self.start, self.end):
             self._fingerprint_row(digest, row)
         return digest.digest() == self.source_fingerprint
@@ -137,9 +117,100 @@ class CausalHomeStatistics:
     def _available(row):
         return max(float(row['ts']), float(row.get('received_ts') or row['ts']))
 
+    @staticmethod
+    def _eligible_archive(shared_archive, entities, end):
+        if shared_archive and entities:
+            _, boundary, scope = shared_archive
+            if boundary.get("history_window") and set(entities).issubset(scope) and end <= boundary["end_ts"]:
+                return shared_archive
+        return None
+
+    def _checkpoint(self):
+        return context_checkpoint_before(
+            self.conn, "home_checkpoints", self.start, self.shared_archive, source=self.shared_reader,
+        )
+
+    def _reader(self, path):
+        if self.shared_reader is not None:
+            return nullcontext(self.shared_reader)
+        return closing(open_archive_reader(path))
+
+    def _seeds(self):
+        completed = 0
+        if self.shared_archive is not None:
+            path, boundary, _ = self.shared_archive
+            floor = boundary["history_window"]["start_ts"]
+            try:
+                with self._reader(path) as reader:
+                    for entity in self.entities:
+                        if self.start < floor:
+                            with shared_history_page(reader, boundary, entity, floor, floor, causal_seed=True) as page:
+                                seed = page.fetchone()
+                            row = dict(seed) if seed is not None else None
+                            rows = [row] if row is not None and self._available(row) <= self.start else []
+                        else:
+                            rows = shared_history_before(reader, boundary, entity, self.start, 1)
+                        completed += 1
+                        yield from rows
+                        TRAINING_BUDGET.checkpoint('home_statistics_seed')
+            except sqlite3.DatabaseError as exc:
+                if not is_sqlite_corruption(exc):
+                    raise
+        for entity in self.entities[completed:]:
+            with closing(archive_query(self.conn,
+                'SELECT * FROM entity_history WHERE entity_id=? AND ts<=? '
+                'AND COALESCE(received_ts,ts)<=? ORDER BY ts DESC,id DESC LIMIT 1',
+                (entity, self.start, self.start), snapshot=True,
+            )) as cursor:
+                row = cursor.fetchone()
+            if row is not None:
+                yield dict(row)
+            TRAINING_BUDGET.checkpoint('home_statistics_seed')
+
     def _rows(self, lo, hi):
         if not self.entities or hi <= lo:
             return
+        after = None
+        if self.shared_archive is not None:
+            from storage import ARCHIVE_REPLAY_PAGE_BYTES
+
+            path, boundary, _ = self.shared_archive
+            try:
+                with self._reader(path) as reader:
+                    while lo < hi:
+                        # Bound the SQLite sort even when no page fills.
+                        end = min(lo + 3600., hi)
+                        after = None
+                        while True:
+                            with shared_causal_history_page(
+                                reader, boundary, self.entities, lo, end, after=after, limit=self.PAGE_ROWS + 1,
+                            ) as cursor:
+                                rows, has_more = bounded_archive_batch(
+                                    cursor, ARCHIVE_REPLAY_PAGE_BYTES, max_rows=self.PAGE_ROWS,
+                                )
+                            self.shared_pages += 1
+                            if not rows:
+                                break
+                            after = self._causal_key(rows[-1])
+                            yield from rows
+                            TRAINING_BUDGET.checkpoint('home_statistics_stream')
+                            if not has_more:
+                                break
+                        lo = end
+                return
+            except sqlite3.DatabaseError as exc:
+                if not is_sqlite_corruption(exc):
+                    raise
+        with closing(self._private_rows(lo, hi)) as rows:
+            for row in rows:
+                if after is None or self._causal_key(row) > after:
+                    yield row
+
+    @staticmethod
+    def _causal_key(row):
+        return row['causal_at'], row['ts'], row['id']
+
+    def _private_rows(self, lo, hi):
         marks = ','.join('?' for _ in self.entities)
         # The source set contains only sparse direct-presence channels, not raw radar
         # samples. Receive ordering also admits late older events at their real time.
@@ -262,7 +333,7 @@ class CausalHomeStatistics:
 
     def status(self):
         return {'contract': self.CONTRACT, 'direct_sources': len(self.entities),
-                'source_rows': self.rows, 'snapshots': len(self.times),
+                'shared_pages': self.shared_pages, 'source_rows': self.rows, 'snapshots': len(self.times),
                 'compressed_bytes': self.bytes,
                 'query_calls': self.query_calls, 'query_rows': self.query_rows,
                 'cursor_hits': self.cursor_hits, 'cursor_restores': self.cursor_restores,

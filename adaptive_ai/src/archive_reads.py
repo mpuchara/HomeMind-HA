@@ -176,18 +176,23 @@ def open_archive_reader(path, *, segment=None):
         raise
 
 
-def bounded_archive_rows(cursor, max_bytes):
-    """Materialize a byte-bounded page with at most one row read-ahead."""
+def bounded_archive_batch(cursor, max_bytes, *, max_rows=None):
+    """Return bounded rows and whether one additional row was read ahead."""
     page = []
     used = 0
     for record in cursor:
         row = dict(record)
         size = sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
-        if page and used + size > max_bytes:
-            break
+        if (max_rows is not None and len(page) == max_rows) or (page and used + size > max_bytes):
+            return page, True
         page.append(row)
         used += size
-    return page
+    return page, False
+
+
+def bounded_archive_rows(cursor, max_bytes):
+    """Materialize a byte-bounded page with at most one row read-ahead."""
+    return bounded_archive_batch(cursor, max_bytes)[0]
 
 
 def archive_page(connection, sql, parameters, max_bytes):

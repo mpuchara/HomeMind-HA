@@ -13,7 +13,7 @@ from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from archive_reads import archive_read_snapshot
+from archive_reads import archive_read_snapshot, open_archive_reader
 from sqlite_background import is_sqlite_corruption
 
 ENTITY_PREFIX_TABLES = {'entity_history':'ts', 'feature_observation_events':'event_time',
@@ -23,6 +23,7 @@ FEATURE_FENCES = '__training_feature_windows'
 HISTORY_EVENTS = 'entity_history'
 HISTORY_FENCES = '__training_history_windows'
 WINDOWS = {FEATURE_EVENTS: ('feature', FEATURE_FENCES), HISTORY_EVENTS: ('history', HISTORY_FENCES)}
+CONTEXT_CHECKPOINTS = {'home_checkpoints': 'model', 'adaptive_presence_checkpoints': 'model_json'}
 
 
 class TrainingInputChanged(RuntimeError):
@@ -477,6 +478,153 @@ def shared_feature_index_page(connection, boundary, entity, lo, hi, *, seed=Fals
     with archive_entity_snapshot(connection, boundary, FEATURE_EVENTS, entity):
         with closing(connection.execute(sql, values)) as cursor:
             yield cursor
+
+
+@contextmanager
+def shared_history_group_snapshot(connection, boundary, entities):
+    """Validate all inputs of a merged history page in its read snapshot."""
+    window = boundary["history_window"]
+    upper = boundary["tables"][HISTORY_EVENTS]["upper"]
+    entities = set(entities)
+    if not entities:
+        yield
+        return
+    with archive_read_snapshot(connection):
+        marks = ",".join("?" for _ in entities)
+        with closing(connection.execute(
+            f"SELECT entity_id,operation FROM {HISTORY_FENCES} "
+            f"WHERE owner=? AND token=? AND boundary=? AND end_ts=? AND entity_id IN ({marks})",
+            (window["owner"], window["token"], upper, boundary["end_ts"], *sorted(entities)),
+        )) as cursor:
+            for entity, operation in cursor:
+                if operation is not None:
+                    raise TrainingInputChanged(HISTORY_EVENTS, f"{operation}; entity={entity}")
+                entities.remove(entity)
+        if entities:
+            raise TrainingInputChanged(HISTORY_EVENTS, f"window superseded; entity={min(entities)}")
+        yield
+
+
+@contextmanager
+def shared_causal_history_page(connection, boundary, entities, lo, hi, *, after=None, limit=256):
+    """Read the generation's global (availability time, event time, ID) order."""
+    floor = boundary["history_window"]["start_ts"]
+    if not entities or not lo < hi <= boundary["end_ts"]:
+        raise ValueError("Invalid frozen causal history range")
+    values = {f"entity_{i}": entity for i, entity in enumerate(entities)}
+    marks = ",".join(":" + name for name in values)
+    values.update(floor=floor, lo=lo, hi=hi, limit=limit,
+                  upper=boundary["tables"][HISTORY_EVENTS]["upper"])
+    keyset = ""
+    if after is not None:
+        values["last_available"], values["last_ts"], values["last_id"] = after
+        keyset = " WHERE (causal_at,ts,id)>(:last_available,:last_ts,:last_id)"
+    causal = "MAX(ts,COALESCE(received_ts,ts))"
+    seed = (
+        "SELECT h.id FROM entity_history h WHERE h.entity_id=scope.entity_id "
+        "AND h.ts<:floor AND h.id<=:upper ORDER BY h.ts DESC,h.id DESC LIMIT 1"
+    )
+    sql = (
+        f"WITH history_delta AS (SELECT *,{causal} AS causal_at FROM entity_history "
+        f"WHERE entity_id IN ({marks}) AND id<=:upper AND ts>=:floor AND ts>:lo "
+        "AND ts<=:hi AND COALESCE(received_ts,ts)<=:hi "
+        "UNION ALL "
+        f"SELECT *,{causal} AS causal_at FROM entity_history WHERE entity_id IN ({marks}) "
+        "AND id<=:upper AND ts>=:floor AND ts<=:lo AND received_ts>:lo AND received_ts<=:hi "
+        "UNION ALL "
+        f"SELECT h.*,{causal} AS causal_at FROM {HISTORY_FENCES} scope "
+        f"JOIN entity_history h ON h.id=({seed}) "
+        f"WHERE scope.entity_id IN ({marks}) AND scope.owner=:owner "
+        f"AND {causal}>:lo AND {causal}<=:hi) "
+        f"SELECT * FROM history_delta{keyset} ORDER BY causal_at,ts,id LIMIT :limit"
+    )
+    values["owner"] = boundary["history_window"]["owner"]
+    with shared_history_group_snapshot(connection, boundary, entities):
+        with closing(connection.execute(sql, values)) as cursor:
+            yield cursor
+
+
+def frozen_training_history_count(store, shared_archive, start_ts, end_ts, entity_ids):
+    """Match the isolated archive count, including its one pre-window row per entity."""
+    if shared_archive is not None:
+        path, boundary, scope = shared_archive
+        floor = (boundary.get("history_window") or {}).get("start_ts")
+        entities = sorted(set(entity_ids or scope))
+        if floor is not None and entities and set(entities).issubset(scope) and start_ts <= end_ts <= boundary["end_ts"]:
+            marks = ",".join("?" for _ in entities)
+            upper = boundary["tables"][HISTORY_EVENTS]["upper"]
+            try:
+                with closing(open_archive_reader(path)) as reader:
+                    total = 0
+                    if start_ts < floor:
+                        with shared_history_group_snapshot(reader, boundary, entities):
+                            total += reader.execute(
+                                f"SELECT COUNT(*) FROM {HISTORY_FENCES} scope "
+                                "JOIN entity_history seed ON seed.id=(SELECT id FROM entity_history "
+                                "WHERE entity_id=scope.entity_id AND ts<? AND id<=? ORDER BY ts DESC,id DESC LIMIT 1) "
+                                f"WHERE scope.owner=? AND scope.entity_id IN ({marks}) AND seed.ts BETWEEN ? AND ?",
+                                (floor, upper, boundary["history_window"]["owner"], *entities, start_ts, end_ts),
+                            ).fetchone()[0]
+                    lo = max(start_ts, floor)
+                    while lo <= end_ts:
+                        hi = min(lo + 21600., end_ts)
+                        # The next slice owns the exact boundary timestamp.
+                        op = "<=" if hi == end_ts else "<"
+                        with shared_history_group_snapshot(reader, boundary, entities):
+                            total += reader.execute(
+                                f"SELECT COUNT(*) FROM entity_history WHERE entity_id IN ({marks}) "
+                                f"AND id<=? AND ts>=? AND ts{op}?",
+                                (*entities, upper, lo, hi),
+                            ).fetchone()[0]
+                        if hi == end_ts:
+                            break
+                        lo = hi
+                    return total
+            except sqlite3.DatabaseError as exc:
+                if not is_sqlite_corruption(exc):
+                    raise
+    return store.archive_count(start_ts, end_ts, entity_ids)
+
+
+def context_checkpoint_before(private, table, at, shared_archive=None, *, source=None):
+    """Return one checkpoint visible to the isolated generation before at."""
+    column = CONTEXT_CHECKPOINTS[table]
+    if shared_archive is not None:
+        path, boundary, _ = shared_archive
+        legacy_floor = (boundary.get("history_window") or {}).get("start_ts", float("inf"))
+        floor = boundary.get("context_checkpoint_floor", legacy_floor)
+        if max(0., floor) <= at <= boundary["end_ts"]:
+            expected = boundary["tables"].get(table)
+            if expected is None:
+                return None
+
+            def read(reader):
+                with archive_read_snapshot(reader):
+                    version = reader.execute(
+                        "SELECT epoch,boundary,end_ts FROM __training_prefix_versions WHERE name=?", (table,)
+                    ).fetchone()
+                    if (version is None or version[0] != expected["epoch"]
+                            or version[1] < expected["upper"] or version[2] < boundary["end_ts"]):
+                        raise TrainingInputChanged(table, "checkpoint prefix changed")
+                    return reader.execute(
+                        f"SELECT {column} FROM {table} WHERE ts<? AND rowid<=? ORDER BY ts DESC LIMIT 1",
+                        (at, expected["upper"]),
+                    ).fetchone()
+
+            try:
+                if source is not None:
+                    return read(source)
+                with closing(open_archive_reader(path)) as reader:
+                    return read(reader)
+            except sqlite3.DatabaseError as exc:
+                if not is_sqlite_corruption(exc):
+                    raise
+    try:
+        return private.execute(f"SELECT {column} FROM {table} WHERE ts<? ORDER BY ts DESC LIMIT 1", (at,)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return None
 
 
 def validate(connection, boundary):

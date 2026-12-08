@@ -1194,32 +1194,32 @@ class SQLiteTemporalTracker:
             "transition_edge_rows_applied": 0,
             "transition_edge_scan_rows_avoided_estimate": 0,
         }
-        try:
-            row = self.conn.execute(
-                'SELECT model FROM home_checkpoints WHERE ts<? ORDER BY ts DESC LIMIT 1',
-                (self.start,),
-            ).fetchone()
-            self._metrics["sql_queries"] += 1
-        except sqlite3.OperationalError:
-            row = None
+        row = self._context_checkpoint("home_checkpoints", "model")
         checkpoint_raw = row[0] if row else None
         self._home_checkpoint_revision = (
             hashlib.sha256(str(checkpoint_raw).encode("utf-8")).hexdigest()[:16]
             if checkpoint_raw is not None else "none"
         )
-        try:
-            adaptive_row = self.conn.execute(
-                'SELECT model_json FROM adaptive_presence_checkpoints '
-                'WHERE ts<? ORDER BY ts DESC LIMIT 1',
-                (self.start,),
-            ).fetchone()
-            self._metrics["sql_queries"] += 1
-        except sqlite3.OperationalError:
-            adaptive_row = None
+        adaptive_row = self._context_checkpoint("adaptive_presence_checkpoints", "model_json")
         self.home_view = HistoricalHomeView(
             context, json.loads(checkpoint_raw) if checkpoint_raw else None,
             json.loads(adaptive_row[0]) if adaptive_row else None,
         )
+
+    def _context_checkpoint(self, table, column):
+        if self.shared_archive is not None:
+            from training_snapshot import context_checkpoint_before
+
+            self._metrics["sql_queries"] += 1
+            return context_checkpoint_before(self.conn, table, self.start, self.shared_archive)
+        try:
+            row = self.conn.execute(
+                f"SELECT {column} FROM {table} WHERE ts<? ORDER BY ts DESC LIMIT 1", (self.start,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        self._metrics["sql_queries"] += 1
+        return row
 
     @classmethod
     def _chunks(cls, entity_ids):

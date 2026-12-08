@@ -291,6 +291,121 @@ class TrainingWALTests(unittest.TestCase):
             reference.close()
             shared.close()
 
+    def test_causal_home_statistics_match_frozen_copy_in_global_receipt_order(self):
+        from archive_reads import open_archive_reader
+        import causal_home_statistics as stats
+        from context_engine import ContextEngine
+        from settings import DEFAULT_OPTIONS
+        from training_snapshot import TrainingInputChanged
+
+        hall, room = "binary_sensor.motion", "binary_sensor.other_room"
+        self.fixture.fixture.entities.append(room)
+        states = {entity: support.state(entity, "off", device_class="motion") for entity in (hall, room)}
+        context = ContextEngine(DEFAULT_OPTIONS)
+        context.configure(states, entities={hall: {"area_id": "hall"}, room: {"area_id": "room"}})
+        attrs = {"device_class": "motion"}
+        self.store.archive_batch([
+            (hall, 850., "on", attrs, None, "test", 885.),
+            (room, 825., "off", attrs, None, "test", 825.),
+            (room, 940., "off", attrs, None, "test", 1021.),
+            (hall, 1019., "on", attrs, None, "test", 1021.),
+            (room, 1019., "off", attrs, None, "test", 1021.),
+            (hall, 4000., "off", attrs, None, "test", 4425.),
+            *((hall if n % 2 else room, 1100. + n / 1000., "on" if n % 3 else "off",
+               attrs, None, "test", 1200.) for n in range(520)),
+        ])
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        source = (self.store.path, boundary, set(self.fixture.fixture.entities))
+        self.store.archive_batch([(hall, 1120., "new", attrs, None, "live", 1200.)])
+        with closing(open_archive_reader(self.fixture.fixture.destination)) as private:
+            legacy = stats.CausalHomeStatistics(private, context, 825., 5000.)
+            shared = stats.CausalHomeStatistics(private, context, 825., 5000., shared_archive=source)
+            self.assertEqual(len(shared.entities), 2)
+            self.assertGreater(shared.status()["shared_pages"], 3)
+            self.assertEqual(shared.source_fingerprint, legacy.source_fingerprint)
+            self.assertEqual(shared.identity, legacy.identity)
+            expected_rows = list(legacy._rows(825., 5000.))
+            self.assertEqual(list(shared._rows(825., 5000.)), expected_rows)
+            for stamp in (884., 885., 1020., 1021., 1200., 1199., 4424., 4425., 4800.):
+                self.assertEqual(shared.statistics_at(stamp), legacy.statistics_at(stamp))
+            self.assertTrue(shared.reusable_for(private, context, 825., 5000., shared_archive=source))
+            read = stats.shared_causal_history_page
+
+            def fail_second_page(*args, **kwargs):
+                if kwargs["after"] is not None:
+                    raise sqlite3.DatabaseError("database disk image is malformed")
+                return read(*args, **kwargs)
+
+            with patch.object(stats, "shared_causal_history_page", side_effect=fail_second_page):
+                self.assertEqual(list(shared._rows(825., 5000.)), expected_rows)
+            with closing(shared._rows(825., 5000.)) as rows:
+                next(rows)
+                with self.store.conn() as writer:
+                    writer.execute("UPDATE entity_history SET state='changed' WHERE entity_id=? AND ts=940", (room,))
+                with self.assertRaises(TrainingInputChanged):
+                    list(rows)
+
+    def test_training_count_matches_copy_across_count_slices(self):
+        from storage import Store
+        from training_snapshot import TrainingInputChanged, frozen_training_history_count
+
+        entity = "switch.target"
+        self.store.archive_batch([(entity, stamp, "on", {}, None, "test")
+                                  for stamp in (810., 820., 22499., 22500., 22501.)])
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        private = Store(self.fixture.fixture.destination)
+        source = (self.store.path, boundary, set(self.fixture.fixture.entities))
+        self.store.archive_batch([(entity, 22500.5, "new", {}, None, "live")])
+        for start, end, scope in ((800., 821., [entity]), (800., 77000., None),
+                                  (900., 77000., [entity]), (22500., 22500., [entity])):
+            expected = private.archive_count(start, end, scope)
+            with patch.object(private, "archive_count", side_effect=AssertionError("private count")):
+                self.assertEqual(frozen_training_history_count(private, source, start, end, scope), expected)
+        with self.store.conn() as writer:
+            writer.execute("UPDATE entity_history SET state='changed' WHERE entity_id=? AND ts=22500", (entity,))
+        with self.assertRaises(TrainingInputChanged):
+            frozen_training_history_count(private, source, 900., 77000., [entity])
+
+    def test_shared_context_checkpoints_ignore_appends_and_reject_prefix_mutation(self):
+        from archive_reads import open_archive_reader
+        from replay import SQLiteTemporalTracker
+        from training_snapshot import TrainingInputChanged, context_checkpoint_before
+
+        with self.store.conn() as writer:
+            writer.execute("CREATE TABLE home_checkpoints(ts REAL PRIMARY KEY,model TEXT)")
+            writer.execute("CREATE TABLE IF NOT EXISTS adaptive_presence_checkpoints(ts REAL PRIMARY KEY,model_json TEXT)")
+            for table in ("home_checkpoints", "adaptive_presence_checkpoints"):
+                writer.executemany(f"INSERT INTO {table} VALUES (?,?)",
+                                   [(850., '{"marker":850}'), (900., '{"marker":900}'), (1010., '{"marker":1010}')])
+        report = self.fixture.prepare()
+        source = (self.store.path, report["snapshot_lifecycle"]["boundary"], {"switch.target"})
+        self.assertLess(source[1]["context_checkpoint_floor"], 875.)
+        with self.store.conn() as writer:
+            for table in ("home_checkpoints", "adaptive_presence_checkpoints"):
+                writer.execute(f"INSERT INTO {table} VALUES (1020.,'{{}}')")
+        path = self.fixture.fixture.destination
+        store = SimpleNamespace(path=path)
+        context = SimpleNamespace(options={}, relevant_entities=lambda: [])
+        with closing(open_archive_reader(path)) as private, closing(open_archive_reader(self.store.path)) as live:
+            for table in ("home_checkpoints", "adaptive_presence_checkpoints"):
+                for stamp in (875., 900., 1010., 1050.):
+                    self.assertEqual(context_checkpoint_before(private, table, stamp, source, source=live),
+                                     context_checkpoint_before(private, table, stamp))
+                    self.assertFalse(live.in_transaction)
+            traced = []
+            private.set_trace_callback(traced.append)
+            for stamp in (875., 1050.):
+                with closing(SQLiteTemporalTracker(store, [], context, stamp, 1200.,
+                                                   connection=private, shared_archive=source)):
+                    self.assertFalse(any("FROM home_checkpoints" in sql or "FROM adaptive_presence_checkpoints" in sql
+                                         for sql in traced))
+            with self.store.conn() as writer:
+                writer.execute("UPDATE home_checkpoints SET model='{}' WHERE ts=1010")
+            with self.assertRaises(TrainingInputChanged):
+                context_checkpoint_before(private, "home_checkpoints", 1050., source, source=live)
+
     def test_shared_feature_journal_matches_private_causal_merge(self):
         from archive_reads import open_archive_reader
         from observation_contract import FeatureJournal, ObservationSQLiteTemporalTracker

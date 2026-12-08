@@ -18,3 +18,5 @@ Pełne okno Home Belief i odczyty dziennika cech trackera używają odrębnych g
 Powiązane provenance celu jest czytane w trybie read-only. Worker filtruje własne potwierdzenia przed istniejącą transakcją zapisu doświadczeń. Licznik wykluczeń zapisuje w dotychczasowym audycie modelu.
 
 Wspólny odczyt indeksu przejść i rekordów początkowych workera również używa trybu read-only. Prywatna generacja nadal przechowuje checkpointy, wyniki i dane potrzebne do odzyskiwania.
+
+CausalHomeStatistics korzysta z połączenia read-only na czas fragmentu treningu. Każda porcja kończy migawkę przed przetworzeniem danych. Checkpointy kontekstu są nadal kopiowane dla odczytów awaryjnych. Granica tych checkpointów jest częścią metadanych rejestrowanych przez proces nadrzędny.
