@@ -1,7 +1,7 @@
 from training_stages import stage_for
 from urllib.error import HTTPError
 from urllib.error import URLError
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import closing
 from datetime import datetime, timezone
 import gc
@@ -37,7 +37,7 @@ from frozen_validation import (
 )
 from long_memory import (
     collect_sparse_dwells, count_completed_dwells, filter_unseen_candidates,
-    replay_window_provenance, selected_history_provenance,
+    frozen_selected_history_provenance, replay_window_provenance,
 )
 
 # Recorder responses can contain many thousands of rows. Bound writer ownership,
@@ -46,6 +46,14 @@ HISTORY_IMPORT_BATCH_ROWS = 128
 DISCOVERY_HTTP_500_LIMIT = 32
 DISCOVERY_HTTP_500_ENTITY_LIMIT = 16
 TRAINING_HTTP_500_LIMIT = 32
+
+
+def _can_stream_frozen_target(shared_archive, entities, start, end):
+    return bool(
+        shared_archive and len(entities) == 1 and set(entities).issubset(shared_archive[2])
+        and "start_ts" in (shared_archive[1].get("history_window") or {})
+        and start <= end <= shared_archive[1]["end_ts"]
+    )
 
 
 def training_driver_rows(store, shared_archive, start, end, entities, *, timings=None):
@@ -92,6 +100,15 @@ def training_driver_rows(store, shared_archive, start, end, entities, *, timings
             for row in rows:
                 if previous is None or (float(row["ts"]), int(row["id"])) > previous:
                     yield row
+
+
+def sparse_replay_reader(store, shared_archive):
+    def read(start, end, entities, *, chunk_size):
+        if _can_stream_frozen_target(shared_archive, entities, start, end):
+            return training_driver_rows(store, shared_archive, start, end, entities)
+        return store.archive_iter(start, end, entities, chunk_size=chunk_size)
+
+    return read
 
 
 class DiscoveryRecorderIncomplete(RuntimeError):
@@ -153,19 +170,23 @@ def stateful_continuation_seed_rows_from_rows(
     return seeds, scanned
 
 
-def stateful_continuation_seed_rows(store, agents, target_map, start_ts, boundary_ts):
+def stateful_continuation_seed_rows(store, agents, target_map, start_ts, boundary_ts, *, shared_archive=None):
     """Return the exact open-target transition state the legacy overlap would leave.
 
     Only target rows are scanned. Context/temporal features are reconstructed later by
     SQLiteTemporalTracker as-of the selected transition, so no unrelated overlap history
     is reprocessed and rows at/after the boundary cannot leak into the seed.
     """
-    rows = store.archive_iter(
-        float(start_ts), float(boundary_ts), target_map.keys(), chunk_size=256
-    )
-    return stateful_continuation_seed_rows_from_rows(
-        rows, agents, target_map, start_ts, boundary_ts
-    )
+    start_ts, boundary_ts = float(start_ts), float(boundary_ts)
+    if boundary_ts <= start_ts:
+        return {}, 0
+    entities = target_map.keys()
+    if _can_stream_frozen_target(shared_archive, entities, start_ts, boundary_ts):
+        rows = training_driver_rows(store, shared_archive, start_ts, boundary_ts, entities)
+    else:
+        rows = store.archive_iter(start_ts, boundary_ts, entities, chunk_size=256)
+    with closing(rows):
+        return stateful_continuation_seed_rows_from_rows(rows, agents, target_map, start_ts, boundary_ts)
 
 
 class HistoryManager(threading.Thread):
@@ -3866,12 +3887,7 @@ class HistoryManager(threading.Thread):
             "legacy_outer_stream_entity_count": len(set(watched_entities) | set(target_map.keys())),
         })
         shared_archive = getattr(self.engine, "shared_training_archive", None)
-        use_shared_driver = bool(
-            shared_archive and len(replay_entities) == 1
-            and replay_entities.issubset(shared_archive[2])
-            and "start_ts" in (shared_archive[1].get("history_window") or {})
-            and scan_start_ts <= end_ts <= shared_archive[1]["end_ts"]
-        )
+        use_shared_driver = _can_stream_frozen_target(shared_archive, replay_entities, scan_start_ts, end_ts)
         self.training_phase_timings["replay_driver_source"] = (
             "frozen_shared_archive" if use_shared_driver else "generation"
         )
@@ -4155,6 +4171,7 @@ class HistoryManager(threading.Thread):
                 ram_cover_end,
                 ram_replay_index=ram_replay_index,
                 connection=replay_connection,
+                shared_archive=shared_archive,
             )
             if persistent_cache:
                 self._persistent_transition_edge_index = transition_edge_index
@@ -4165,7 +4182,8 @@ class HistoryManager(threading.Thread):
             overlay = getattr(transition_edge_index, "for_chunk", None)
             if callable(overlay):
                 transition_edge_index = overlay(
-                    STORE, start_ts, end_ts, connection=replay_connection
+                    STORE, start_ts, end_ts, connection=replay_connection,
+                    shared_archive=shared_archive,
                 )
         edge_index_construction_seconds = (
             0.0 if edge_index_reused and not getattr(transition_edge_index, "chunk_overlay", False)
@@ -5494,6 +5512,7 @@ class HistoryManager(threading.Thread):
             long_end = min(recent_start, reference_end)
 
             if max_long_samples > 0 and long_end > long_start + 1.0:
+                read_sparse_archive = sparse_replay_reader(STORE, shared_archive)
                 for agent in agents:
                     aid = str(agent["id"])
                     policy = policies[agent["id"]]
@@ -5510,6 +5529,7 @@ class HistoryManager(threading.Thread):
                         reference_end,
                         max_long_samples,
                         checkpoint=TRAINING_BUDGET.checkpoint,
+                        archive_reader=read_sparse_archive,
                     )
                     recent_scan = count_completed_dwells(
                         STORE,
@@ -5518,6 +5538,7 @@ class HistoryManager(threading.Thread):
                         recent_start,
                         reference_end,
                         checkpoint=TRAINING_BUDGET.checkpoint,
+                        archive_reader=read_sparse_archive,
                     )
                     aid = str(agent["id"])
                     seen = existing_experience_ids.setdefault(aid, set())
@@ -5530,8 +5551,9 @@ class HistoryManager(threading.Thread):
                     unseen = filter_unseen_candidates(
                         selected, seen_for_selection
                     )
-                    provenance = selected_history_provenance(
-                        STORE, [row["history_id"] for row in unseen]
+                    provenance = frozen_selected_history_provenance(
+                        STORE, {agent["target_entity"]: [row["history_id"] for row in unseen]},
+                        shared_archive,
                     )
                     eligible = []
                     own_command_excluded = 0
@@ -5770,6 +5792,7 @@ class HistoryManager(threading.Thread):
                     stateful_continuation_seed_rows(
                         STORE, agents, target_map,
                         logical_start_ts, scan_start_ts,
+                        shared_archive=shared_archive,
                     )
                 )
             self.training_phase_timings.update({
@@ -5791,12 +5814,14 @@ class HistoryManager(threading.Thread):
             # preserves the old per-chunk own-command classification even if provenance
             # for a seed was durably linked after an earlier logical checkpoint.
             seed_provenance_started = time.perf_counter()
-            seed_history_ids = [
-                int(item[0]["id"]) for item in seed_rows.values() if item
-            ]
+            seed_history_ids = defaultdict(set)
+            for item in seed_rows.values():
+                if item:
+                    row, _ = item
+                    seed_history_ids[row["entity_id"]].add(int(row["id"]))
             if persistent_cache and seed_history_ids:
-                refreshed_seed_provenance = selected_history_provenance(
-                    STORE, seed_history_ids
+                refreshed_seed_provenance = frozen_selected_history_provenance(
+                    STORE, seed_history_ids, shared_archive,
                 )
                 replay_provenance.update(refreshed_seed_provenance)
                 provenance_state = getattr(
@@ -5811,7 +5836,7 @@ class HistoryManager(threading.Thread):
                     time.perf_counter() - seed_provenance_started, 6
                 ),
                 "provenance_seed_refresh_rows": int(
-                    len(seed_history_ids) if persistent_cache else 0
+                    sum(map(len, seed_history_ids.values())) if persistent_cache else 0
                 ),
             })
 

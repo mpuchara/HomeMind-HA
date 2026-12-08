@@ -25,7 +25,7 @@ from functools import lru_cache
 from itertools import islice
 import history as history_module
 import policy as policy_module
-from archive_reads import archive_read_snapshot, open_archive_reader
+from archive_reads import archive_read_snapshot, bounded_archive_rows, open_archive_reader
 import replay as replay_module
 import teaching as teaching_module
 from context import (
@@ -1533,6 +1533,7 @@ class ObservationTransitionEdgeIndex:
         self.fallback_entities = []
         self.sql_queries = 0
         self.rows_loaded = 0
+        self.shared_feature_entities = 0
         self.source_rows = 0
         self.estimated_bytes = 0
         self.build_seconds = 0.0
@@ -1582,7 +1583,8 @@ class ObservationTransitionEdgeIndex:
 
     @classmethod
     def _base_rows(
-        cls, connection, entity_id, start, end, ram_replay_index, maximum
+        cls, connection, entity_id, start, end, ram_replay_index, maximum,
+        *, shared_reader=None, boundary=None,
     ):
         if (
             ram_replay_index is not None
@@ -1594,6 +1596,39 @@ class ObservationTransitionEdgeIndex:
             )
             if rows is not None:
                 return list(rows), 0
+
+        if shared_reader is not None:
+            from sqlite_background import is_sqlite_corruption
+            from storage import ARCHIVE_REPLAY_PAGE_BYTES
+            from training_snapshot import shared_history_before, shared_history_delta_page, shared_history_page
+
+            try:
+                floor = boundary["history_window"]["start_ts"]
+                if start < floor:
+                    with shared_history_page(shared_reader, boundary, entity_id, floor, floor,
+                                             causal_seed=True, limit=1) as cursor:
+                        seed = cursor.fetchone()
+                    seed = dict(seed) if seed is not None else None
+                    rows = [seed] if seed is not None and cls._row_visible_at(seed) <= start else []
+                else:
+                    rows = shared_history_before(shared_reader, boundary, entity_id, start, cls.ROW_CAP)
+                queries = 1
+                after = None
+                while start < end and len(rows) <= maximum:
+                    limit = min(512, maximum + 1 - len(rows))
+                    with shared_history_delta_page(shared_reader, boundary, entity_id, start, end,
+                                                   after=after, limit=limit) as cursor:
+                        page = bounded_archive_rows(cursor, ARCHIVE_REPLAY_PAGE_BYTES)
+                    queries += 1
+                    if not page:
+                        break
+                    rows.extend(page)
+                    after = (page[-1]["ts"], page[-1]["id"])
+                    TRAINING_BUDGET.checkpoint("transition_edge_shared_history_page")
+                return rows, queries
+            except sqlite3.DatabaseError as exc:
+                if not is_sqlite_corruption(exc):
+                    raise
 
         result = []
         queries = 0
@@ -1697,8 +1732,32 @@ class ObservationTransitionEdgeIndex:
         return cls._dedupe_rows(result), queries
 
     @classmethod
+    def _shared_feature_rows(cls, connection, boundary, entity_id, start, end, maximum):
+        from storage import ARCHIVE_REPLAY_PAGE_BYTES
+        from training_snapshot import shared_feature_index_page
+
+        rows = []
+        queries = 0
+        for seed, stop in ((True, cls.ROW_CAP), (False, maximum + 1)):
+            after = None
+            while len(rows) < stop:
+                limit = min(512, stop - len(rows))
+                with shared_feature_index_page(connection, boundary, entity_id, start, end,
+                                               seed=seed, after=after, limit=limit) as cursor:
+                    page = bounded_archive_rows(cursor, ARCHIVE_REPLAY_PAGE_BYTES)
+                queries += 1
+                if not page:
+                    break
+                tail = page[-1]
+                after = (tail["event_time"], tail["received_time"], tail["event_key"])
+                rows.extend(FeatureJournal.normalized_row(row) for row in page)
+                TRAINING_BUDGET.checkpoint("transition_edge_shared_feature_page")
+        return rows, queries
+
+    @classmethod
     def build(cls, store, entity_ids, cover_start, cover_end, *,
-              ram_replay_index=None, connection=None, max_rows_per_entity=None):
+              ram_replay_index=None, connection=None, max_rows_per_entity=None,
+              shared_archive=None):
         index = cls(cover_start, cover_end, entity_ids)
         started = time.perf_counter()
         maximum = max(
@@ -1718,20 +1777,45 @@ class ObservationTransitionEdgeIndex:
         if conn is None:
             reader = getattr(store, "open_archive_reader", None)
             conn = reader() if reader is not None else open_archive_reader(store.path)
+        from sqlite_background import is_sqlite_corruption
+        shared_reader = boundary = None
+        archive_scope = ()
         try:
+            if shared_archive:
+                path, boundary, archive_scope = shared_archive
+                if index.cover_end <= boundary["end_ts"]:
+                    try:
+                        shared_reader = open_archive_reader(path)
+                    except sqlite3.DatabaseError as exc:
+                        if not is_sqlite_corruption(exc):
+                            raise
             for entity_id in index.requested_entities:
+                source = shared_reader if entity_id in archive_scope else None
+                shared_base = source if (boundary or {}).get("history_window") else None
                 base_rows, base_queries = cls._base_rows(
                     conn, entity_id, index.cover_start, index.cover_end,
                     ram_replay_index, maximum,
+                    shared_reader=shared_base, boundary=boundary,
                 )
                 if len(base_rows) > maximum:
                     index.sql_queries += int(base_queries)
                     index.rows_loaded += len(base_rows)
                     index.fallback_entities.append(entity_id)
                     continue
-                feature_rows, feature_queries = cls._feature_rows(
-                    conn, entity_id, index.cover_start, index.cover_end, maximum
-                )
+                feature = None
+                if source is not None and boundary.get("feature_window"):
+                    try:
+                        feature = cls._shared_feature_rows(
+                            source, boundary, entity_id, index.cover_start, index.cover_end, maximum
+                        )
+                    except sqlite3.DatabaseError as exc:
+                        if not is_sqlite_corruption(exc):
+                            raise
+                    else:
+                        index.shared_feature_entities += 1
+                if feature is None:
+                    feature = cls._feature_rows(conn, entity_id, index.cover_start, index.cover_end, maximum)
+                feature_rows, feature_queries = feature
                 index.sql_queries += int(base_queries + feature_queries)
                 index.rows_loaded += len(base_rows) + len(feature_rows)
                 source = cls._dedupe_rows([*base_rows, *feature_rows])
@@ -1750,6 +1834,8 @@ class ObservationTransitionEdgeIndex:
                 index.estimated_bytes += int(len(records) * 160)
                 TRAINING_BUDGET.checkpoint("transition_edge_index_entity")
         finally:
+            if shared_reader is not None:
+                shared_reader.close()
             if owns_connection:
                 conn.close()
         index.build_seconds = round(time.perf_counter() - started, 6)
@@ -1761,7 +1847,7 @@ class ObservationTransitionEdgeIndex:
             and float(hi) <= self.cover_end + 1e-9
         )
 
-    def for_chunk(self, store, lo, hi, *, connection=None):
+    def for_chunk(self, store, lo, hi, *, connection=None, shared_archive=None):
         """Index dense overflow sources for this chunk, retaining sparse tuples.
 
         A full 14-day dense source can exceed the per-entity cap even though a
@@ -1773,6 +1859,7 @@ class ObservationTransitionEdgeIndex:
             return self
         local = type(self).build(store, self.fallback_entities, lo, hi,
                                  connection=connection,
+                                 shared_archive=shared_archive,
                                  max_rows_per_entity=self.max_rows_per_entity)
         local.requested_entities = self.requested_entities
         local.records = {**self.records, **local.records}
@@ -1791,6 +1878,7 @@ class ObservationTransitionEdgeIndex:
     def status(self):
         return {
             "contract": self.CONTRACT,
+            "shared_feature_entities": self.shared_feature_entities,
             "cover_start": self.cover_start,
             "cover_end": self.cover_end,
             "requested_entities": len(self.requested_entities),
@@ -2045,13 +2133,14 @@ class ObservationSQLiteTemporalTracker(replay_module.SQLiteTemporalTracker):
     @classmethod
     def build_transition_edge_index(
         cls, store, entity_ids, cover_start, cover_end, *,
-        ram_replay_index=None, connection=None, max_rows_per_entity=None,
+        ram_replay_index=None, connection=None, max_rows_per_entity=None, shared_archive=None,
     ):
         return ObservationTransitionEdgeIndex.build(
             store, entity_ids, cover_start, cover_end,
             ram_replay_index=ram_replay_index,
             connection=connection,
             max_rows_per_entity=max_rows_per_entity,
+            shared_archive=shared_archive,
         )
 
     def _transition_edge_cursor(self, eid, lo, hi):

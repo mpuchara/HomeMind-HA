@@ -187,6 +187,7 @@ class StatefulReplayEquivalenceTests(unittest.TestCase):
     def _run_path(stateful):
         fixture = executor_fixtures.ExecutorTests(methodName="test_control_dispatch")
         fixture.setUp()
+        manager = None
         try:
             agent_id = fixture.a["id"]
             target = fixture.a["target_entity"]
@@ -309,6 +310,8 @@ class StatefulReplayEquivalenceTests(unittest.TestCase):
                 "predictions": predictions,
             }
         finally:
+            if manager is not None:
+                manager.close_persistent_training_resources()
             fixture.tearDown()
 
     def test_stateful_continuation_matches_legacy_overlap_training_semantics(self):

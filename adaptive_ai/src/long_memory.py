@@ -7,7 +7,7 @@ No clustering or historical feature vectors are stored here.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import math
@@ -218,7 +218,7 @@ class SparseLongMemorySelector:
 
 
 def _scan_completed_dwells(
-    store, agent, actions, start_ts, end_ts, *, visitor=None, checkpoint=None
+    store, agent, actions, start_ts, end_ts, *, visitor=None, checkpoint=None, archive_reader=None
 ):
     actions = [float(value) for value in actions]
     if not actions or float(end_ts) <= float(start_ts):
@@ -229,7 +229,8 @@ def _scan_completed_dwells(
     pending = None
     rows_scanned = 0
     completed = 0
-    for row in store.archive_iter(
+    read = archive_reader if archive_reader is not None else store.archive_iter
+    for row in read(
         float(start_ts), float(end_ts), [target], chunk_size=256
     ):
         rows_scanned += 1
@@ -276,23 +277,23 @@ def _scan_completed_dwells(
 
 def collect_sparse_dwells(
     store, agent, actions, start_ts, end_ts, reference_ts, max_samples,
-    *, checkpoint=None,
+    *, checkpoint=None, archive_reader=None,
 ):
     selector = SparseLongMemorySelector(max_samples, reference_ts)
     scan = _scan_completed_dwells(
         store, agent, actions, start_ts, end_ts,
-        visitor=selector.consider, checkpoint=checkpoint,
+        visitor=selector.consider, checkpoint=checkpoint, archive_reader=archive_reader,
     )
     selected = selector.selected()
     return selected, {**scan, **selector.diagnostics(selected)}
 
 
 def count_completed_dwells(
-    store, agent, actions, start_ts, end_ts, *, checkpoint=None
+    store, agent, actions, start_ts, end_ts, *, checkpoint=None, archive_reader=None
 ):
     return _scan_completed_dwells(
         store, agent, actions, start_ts, end_ts,
-        visitor=None, checkpoint=checkpoint,
+        visitor=None, checkpoint=checkpoint, archive_reader=archive_reader,
     )
 
 
@@ -311,8 +312,42 @@ _PROVENANCE_JOIN = """
     FROM entity_history h
     JOIN provenance_history_links l ON l.entity_id=h.entity_id AND l.event_time=h.ts
     JOIN provenance_events e ON e.event_id=l.event_id
-    WHERE h.entity_id=:entity AND h.ts BETWEEN :lo AND :hi
+    WHERE h.entity_id=:entity
 """
+_CAPTURED_SEED = (
+    "SELECT id,ts FROM entity_history WHERE entity_id=:entity "
+    "AND ts<:floor AND id<=:history_upper ORDER BY ts DESC,id DESC LIMIT 1"
+)
+
+
+def _frozen_provenance_scope(boundary, archive_scope):
+    scopes = boundary.get("entity_scope", {})
+    return (set(archive_scope) & scopes.get(_PROVENANCE_LINKS, {}).keys()
+            & scopes.get(_PROVENANCE_EVENTS, {}).keys())
+
+
+def _frozen_provenance_predicate(boundary):
+    params = {name: boundary["tables"][table]["upper"] for name, table in (
+        ("history_upper", HISTORY_EVENTS), ("links_upper", _PROVENANCE_LINKS),
+        ("events_upper", _PROVENANCE_EVENTS),
+    )}
+    params.update(floor=boundary["history_window"]["start_ts"], hi_boundary=boundary["end_ts"])
+    sql = """
+        AND h.id<=:history_upper AND l.rowid<=:links_upper AND e.rowid<=:events_upper
+        AND e.entity_id=:entity
+        AND (e.event_time BETWEEN :floor AND :hi_boundary OR e.event_time=(SELECT ts FROM seed))
+    """
+    return sql, params
+
+
+@contextmanager
+def _provenance_snapshot(connection, boundary, entity):
+    with ExitStack() as snapshots:
+        snapshots.enter_context(archive_read_snapshot(connection))
+        if boundary is not None:
+            for table in (HISTORY_EVENTS, _PROVENANCE_LINKS, _PROVENANCE_EVENTS):
+                snapshots.enter_context(archive_entity_snapshot(connection, boundary, table, entity))
+        yield
 
 
 def replay_window_provenance(store, start, end, entity_ids, shared_archive=None):
@@ -334,10 +369,8 @@ def replay_window_provenance(store, start, end, entity_ids, shared_archive=None)
         if shared_archive:
             path, boundary, archive_scope = shared_archive
             floor = (boundary.get("history_window") or {}).get("start_ts", float("inf"))
-            scopes = boundary.get("entity_scope", {})
             if floor <= start <= end <= boundary["end_ts"]:
-                scoped = set(ids) & set(archive_scope) & scopes.get(_PROVENANCE_LINKS, {}).keys()
-                scoped &= scopes.get(_PROVENANCE_EVENTS, {}).keys()
+                scoped = set(ids) & _frozen_provenance_scope(boundary, archive_scope)
             if scoped:
                 try:
                     shared = connections.enter_context(closing(open_archive_reader(path)))
@@ -359,30 +392,15 @@ def replay_window_provenance(store, start, end, entity_ids, shared_archive=None)
 
 def _replay_provenance_pages(connection, entity, start, end, boundary=None):
     params = dict(entity=entity, lo=start, hi=end)
-    sql = _PROVENANCE_JOIN
+    sql = _PROVENANCE_JOIN + " AND h.ts BETWEEN :lo AND :hi"
     if boundary is not None:
-        params.update({name: boundary["tables"][table]["upper"] for name, table in (
-            ("history_upper", HISTORY_EVENTS), ("links_upper", _PROVENANCE_LINKS),
-            ("events_upper", _PROVENANCE_EVENTS),
-        )})
-        params["floor"] = boundary["history_window"]["start_ts"]
-        # A generation has the scoped event window plus provenance at its one
-        # pre-floor history seed. The originating event need not share h.ts.
-        sql += """
-            AND h.id<=:history_upper AND l.rowid<=:links_upper AND e.rowid<=:events_upper
-            AND e.entity_id=:entity AND (e.event_time BETWEEN :floor AND :hi_boundary
-                OR e.event_time=(SELECT ts FROM entity_history WHERE entity_id=:entity
-                    AND ts<:floor AND id<=:history_upper ORDER BY ts DESC,id DESC LIMIT 1))
-        """
-        params["hi_boundary"] = boundary["end_ts"]
+        predicate, frozen_params = _frozen_provenance_predicate(boundary)
+        params.update(frozen_params)
+        sql = f"WITH seed AS ({_CAPTURED_SEED}) " + sql + predicate
     result = {}
     after = ""
     while True:
-        with ExitStack() as snapshots:
-            snapshots.enter_context(archive_read_snapshot(connection))
-            if boundary is not None:
-                for table in (HISTORY_EVENTS, _PROVENANCE_LINKS, _PROVENANCE_EVENTS):
-                    snapshots.enter_context(archive_entity_snapshot(connection, boundary, table, entity))
+        with _provenance_snapshot(connection, boundary, entity):
             with closing(connection.execute(sql + after + " ORDER BY h.ts,h.id LIMIT 512", params)) as cursor:
                 rows = cursor.fetchall()
         if not rows:
@@ -398,6 +416,52 @@ def _replay_provenance_pages(connection, entity, start, end, boundary=None):
 def _provenance_values(row):
     return {"event_id": row["event_id"], "origin": str(row["origin"] or "unknown"),
             "source": str(row["source"] or "unknown")}
+
+
+def frozen_selected_history_provenance(store, ids_by_entity, shared_archive=None):
+    """Resolve exact replay IDs, including at most the captured pre-window seed."""
+    ids_by_entity = {entity: sorted({int(item) for item in ids})
+                     for entity, ids in ids_by_entity.items() if ids}
+    if not ids_by_entity:
+        return {}
+    if shared_archive is None:
+        return selected_history_provenance(store, (item for ids in ids_by_entity.values() for item in ids))
+    path, boundary, archive_scope = shared_archive
+    scoped = (_frozen_provenance_scope(boundary, archive_scope) & ids_by_entity.keys()
+              if "start_ts" in (boundary.get("history_window") or {}) else set())
+    private_ids = [item for entity, ids in ids_by_entity.items() if entity not in scoped for item in ids]
+    result = {}
+    if scoped:
+        try:
+            with closing(open_archive_reader(path)) as reader:
+                for entity in sorted(scoped):
+                    ids = ids_by_entity[entity]
+                    result.update(_frozen_provenance_ids(reader, boundary, entity, ids))
+        except sqlite3.DatabaseError as exc:
+            if not is_sqlite_corruption(exc):
+                raise
+            result.clear()
+            private_ids.extend(item for entity in scoped for item in ids_by_entity[entity])
+    result.update(selected_history_provenance(store, private_ids))
+    return result
+
+
+def _frozen_provenance_ids(connection, boundary, entity, ids):
+    predicate, params = _frozen_provenance_predicate(boundary)
+    params["entity"] = entity
+    sql = (f"WITH seed AS ({_CAPTURED_SEED}) " + _PROVENANCE_JOIN + predicate +
+           " AND (h.ts BETWEEN :floor AND :hi_boundary OR h.id=(SELECT id FROM seed))")
+    result = {item: _provenance_values({"event_id": None, "origin": None, "source": None})
+              for item in ids}
+    for offset in range(0, len(ids), 200):
+        id_params = {f"id_{index}": item for index, item in enumerate(ids[offset:offset + 200])}
+        marks = ",".join(":" + name for name in id_params)
+        with _provenance_snapshot(connection, boundary, entity):
+            with closing(connection.execute(sql + f" AND h.id IN ({marks})", params | id_params)) as cursor:
+                for row in cursor:
+                    result[row["target_history_id"]] = _provenance_values(row)
+        TRAINING_BUDGET.checkpoint("replay_provenance_ids")
+    return result
 
 
 def selected_history_provenance(store, history_ids):

@@ -292,10 +292,12 @@ class TrainingWALTests(unittest.TestCase):
             shared.close()
 
     def test_shared_feature_journal_matches_private_causal_merge(self):
+        from archive_reads import open_archive_reader
         from observation_contract import FeatureJournal, ObservationSQLiteTemporalTracker
         from training_snapshot import TrainingInputChanged
 
         entity = "switch.target"
+        self.store.archive_batch([(entity, 850., "on", {}, None, "test", 885.)])
         journal = FeatureJournal(self.store, clock=lambda: 1100.)
         for key, event, receipt, value in (
             ("before-floor", 899., 905., "on"),
@@ -331,22 +333,42 @@ class TrainingWALTests(unittest.TestCase):
             self.assertEqual([row["id"] for row in fast], ["feature:late", "feature:same-event-later"])
             self.assertEqual(shared.stats()["shared_feature_lookups"], 13)
             self.assertFalse(shared._shared_archive_reader.in_transaction)
+            for start in (880., 990.):
+                builder = ObservationSQLiteTemporalTracker.build_transition_edge_index
+                private_index = builder(private, [entity], start, 1250.)
+                traced = []
+                with closing(open_archive_reader(private.path)) as conn:
+                    conn.set_trace_callback(traced.append)
+                    shared_index = builder(private, [entity], start, 1250., connection=conn,
+                                           shared_archive=shared.shared_archive)
+                self.assertEqual(private_index.records, shared_index.records)
+                self.assertEqual(shared_index.status()["shared_feature_entities"], 1)
+                self.assertEqual(traced, [])
+            with patch("training_snapshot.shared_feature_index_page",
+                       side_effect=sqlite3.DatabaseError("database disk image is malformed")):
+                fallback = builder(private, [entity], 990., 1250., shared_archive=shared.shared_archive)
+            self.assertEqual(fallback.records, private_index.records)
+            self.assertEqual(fallback.status()["shared_feature_entities"], 0)
             with self.store.conn() as writer:
                 writer.execute("UPDATE feature_observation_events SET state='changed' WHERE event_key='late'")
             with self.assertRaises(TrainingInputChanged):
                 shared._interval_rows([entity], 1010., 1030.)
+            with self.assertRaises(TrainingInputChanged):
+                builder(private, [entity], 990., 1250., shared_archive=shared.shared_archive)
         finally:
             reference.close()
             shared.close()
 
     def test_shared_target_provenance_matches_frozen_generation(self):
         import long_memory
+        from history import sparse_replay_reader, stateful_continuation_seed_rows
         from provenance import ProvenanceJournal
         from storage import Store
         from training_snapshot import TrainingInputChanged
 
         entity = "switch.target"
         self.store.archive_batch([
+            (entity, 825., "on", {}, None, "test"),
             (entity, 850., "off", {}, None, "test"),
             (entity, 995., "on", {}, None, "test"),
             (entity, 996., "off", {}, None, "test"),
@@ -364,6 +386,13 @@ class TrainingWALTests(unittest.TestCase):
                                (entity, archive_time, name))
 
         link("seed-link", 995., 850.)
+        link("causal-seed", 850., 850.)
+        link("excluded-prefix", 825., 825.)
+        with self.store.conn() as reader:
+            ids = {row["ts"]: row["id"] for row in reader.execute(
+                "SELECT ts,id FROM entity_history WHERE entity_id=? AND ts IN (825,850,995,996)",
+                (entity,),
+            )}
         report = self.fixture.prepare()
         boundary = report["snapshot_lifecycle"]["boundary"]
         private = Store(self.fixture.fixture.destination)
@@ -377,10 +406,30 @@ class TrainingWALTests(unittest.TestCase):
             self.assertEqual(read(private, 900., 1100., [entity], source), expected)
         self.assertEqual(pages.call_count, 1)
         self.assertIs(pages.call_args.args[-1], boundary)
+        expected_ids = long_memory.selected_history_provenance(private, ids.values())
+        self.assertEqual(expected_ids[ids[850.]]["event_id"], "causal-seed")
+        self.assertIsNone(expected_ids[ids[825.]]["event_id"])
+        self.assertIsNone(expected_ids[ids[996.]]["event_id"])
+        with patch.object(long_memory, "selected_history_provenance", wraps=long_memory.selected_history_provenance) as local:
+            self.assertEqual(long_memory.frozen_selected_history_provenance(
+                private, {entity: ids.values()}, source), expected_ids)
+        local.assert_called_once_with(private, [])
+        args = (private, [self.fixture.agent], {entity: [self.fixture.agent]}, 825., 996.)
+        expected_seed = stateful_continuation_seed_rows(*args)
+        with patch.object(private, "archive_iter", side_effect=AssertionError("private continuation scan")):
+            self.assertEqual(stateful_continuation_seed_rows(*args, shared_archive=source), expected_seed)
+        scan = (private, self.fixture.agent, [0., 1.], 825., 2000., 2000., 10)
+        expected = long_memory.collect_sparse_dwells(*scan)
+        self.assertTrue(expected[0])
+        with patch.object(private, "archive_iter", side_effect=AssertionError("private sparse scan")):
+            self.assertEqual(long_memory.collect_sparse_dwells(
+                *scan, archive_reader=sparse_replay_reader(private, source)), expected)
         with self.store.conn() as writer:
             writer.execute("UPDATE provenance_events SET origin='user' WHERE event_id='seed-link'")
         with self.assertRaises(TrainingInputChanged):
             read(private, 900., 1100., [entity], source)
+        with self.assertRaises(TrainingInputChanged):
+            long_memory.frozen_selected_history_provenance(private, {entity: [ids[995.]]}, source)
 
     def test_tracker_point_reads_match_private_generation_and_reject_prefix_mutation(self):
         from types import SimpleNamespace

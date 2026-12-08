@@ -422,9 +422,9 @@ def shared_history_before(connection, boundary, entity, ts, count, *, since=None
 
 @contextmanager
 def shared_history_delta_page(connection, boundary, entity, lo, hi, *, after=None, limit=512):
-    """Page the full causal interval, including newly received older events."""
+    """Page the generation's causal interval, including newly received older events."""
     start = boundary["history_window"]["start_ts"]
-    if not start <= lo < hi <= boundary["end_ts"]:
+    if not lo < hi <= boundary["end_ts"]:
         raise ValueError("Requested history range falls outside the frozen training window")
     values = dict(entity=entity, start=start, lo=lo, hi=hi,
                   upper=boundary["tables"][HISTORY_EVENTS]["upper"], limit=limit)
@@ -435,16 +435,46 @@ def shared_history_delta_page(connection, boundary, entity, lo, hi, *, after=Non
     columns = "id,entity_id,ts,received_ts,state,attributes_json,context_user_id,source"
     sql = (
         f"SELECT {columns} FROM entity_history WHERE entity_id=:entity AND id<=:upper "
-        f"AND ts>:lo AND ts<=:hi AND COALESCE(received_ts,ts)<=:hi{keyset} "
+        f"AND ts>=:start AND ts>:lo AND ts<=:hi AND COALESCE(received_ts,ts)<=:hi{keyset} "
         "UNION ALL "
         f"SELECT {columns} FROM entity_history WHERE entity_id=:entity AND id<=:upper "
         f"AND ts>=:start AND ts<=:lo AND received_ts>:lo AND received_ts<=:hi{keyset} "
         "UNION ALL "
         f"SELECT {columns} FROM (SELECT {columns} FROM entity_history WHERE entity_id=:entity "
         "AND ts<:start AND id<=:upper ORDER BY ts DESC,id DESC LIMIT 1) "
-        f"WHERE received_ts>:lo AND received_ts<=:hi{keyset} ORDER BY ts,id LIMIT :limit"
+        "WHERE ((ts>:lo AND ts<=:hi AND COALESCE(received_ts,ts)<=:hi) "
+        f"OR (ts<=:lo AND received_ts>:lo AND received_ts<=:hi)){keyset} ORDER BY ts,id LIMIT :limit"
     )
     with archive_entity_snapshot(connection, boundary, HISTORY_EVENTS, entity):
+        with closing(connection.execute(sql, values)) as cursor:
+            yield cursor
+
+
+@contextmanager
+def shared_feature_index_page(connection, boundary, entity, lo, hi, *, seed=False, after=None, limit=512):
+    """Read bounded chronological feature inputs or the transition index seed."""
+    floor = boundary["feature_window"]["start_ts"]
+    if not lo <= hi <= boundary["end_ts"]:
+        raise ValueError("Requested feature range falls outside the frozen training window")
+    values = dict(entity=entity, floor=floor, lo=lo, hi=hi, limit=limit,
+                  upper=boundary["tables"][FEATURE_EVENTS]["upper"])
+    columns = ("event_key,entity_id,event_time,received_time,state,attributes_json,"
+               "last_changed,last_updated,source,quality")
+    base = (f"SELECT {columns} FROM feature_observation_events "
+            "WHERE entity_id=:entity AND event_time>=:floor AND rowid<=:upper")
+    keyset = ""
+    if after is not None:
+        values["event"], values["received"], values["key"] = after
+        comparison = "<" if seed else ">"
+        keyset = f" AND (event_time,received_time,event_key){comparison}(:event,:received,:key)"
+    if seed:
+        sql = (base + " AND event_time<=:lo AND received_time<=:lo" + keyset
+               + " ORDER BY event_time DESC,received_time DESC,event_key DESC LIMIT :limit")
+    else:
+        sql = (base + " AND event_time>:lo AND event_time<=:hi AND received_time<=:hi" + keyset
+               + " UNION ALL " + base + " AND event_time<=:lo AND received_time>:lo AND received_time<=:hi"
+               + keyset + " ORDER BY event_time,received_time,event_key LIMIT :limit")
+    with archive_entity_snapshot(connection, boundary, FEATURE_EVENTS, entity):
         with closing(connection.execute(sql, values)) as cursor:
             yield cursor
 

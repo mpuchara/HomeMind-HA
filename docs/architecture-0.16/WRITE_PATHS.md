@@ -16,3 +16,5 @@ WebSocket przekazuje ramki do `StateEventTransport`. Sesja używana przez złoż
 Pełne okno Home Belief i odczyty dziennika cech trackera używają odrębnych granic historii i obserwacji w głównej bazie, przez połączenie workera w trybie read-only. Ich odczyt nadal ma do dyspozycji uprzednio zweryfikowaną kopię.
 
 Powiązane provenance celu jest czytane w trybie read-only. Worker filtruje własne potwierdzenia przed istniejącą transakcją zapisu doświadczeń. Licznik wykluczeń zapisuje w dotychczasowym audycie modelu.
+
+Wspólny odczyt indeksu przejść i rekordów początkowych workera również używa trybu read-only. Prywatna generacja nadal przechowuje checkpointy, wyniki i dane potrzebne do odzyskiwania.
