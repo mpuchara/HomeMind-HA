@@ -7,6 +7,7 @@ it, including between processes or across a crash. No original payload is change
 """
 import hashlib
 import json
+import math
 import sqlite3
 import uuid
 from collections import Counter
@@ -381,18 +382,18 @@ def shared_history_asof_page(connection, boundary, entity, ts, count, *, since=N
     upper = boundary["tables"][HISTORY_EVENTS]["upper"]
     ts = float(ts)
     since = float(since) if since is not None else None
-    if not start <= (ts if since is None else since) <= ts <= boundary["end_ts"]:
+    if not (ts if since is None else since) <= ts <= boundary["end_ts"]:
         raise ValueError("As-of lookup falls outside the frozen training window")
     count = max(1, int(count))
     columns = "id,entity_id,ts,received_ts,state,attributes_json,context_user_id,source"
-    event_lower = "ts>=?" if since is None else "ts>?"
-    lower = start if since is None else since
+    event_lower = "ts>=?" if since is None else "ts>=? AND ts>?"
+    lower = [start] if since is None else [start, since]
     branches = [
         f"SELECT * FROM (SELECT {columns} FROM entity_history "
         f"WHERE entity_id=? AND {event_lower} AND ts<=? AND id<=? "
         "AND COALESCE(received_ts,ts)<=? ORDER BY ts DESC,id DESC LIMIT ?)"
     ]
-    values = [entity, lower, ts, upper, ts, count]
+    values = [entity, *lower, ts, upper, ts, count]
     if since is not None:
         branches.append(
             f"SELECT * FROM (SELECT {columns} FROM entity_history "
@@ -400,15 +401,15 @@ def shared_history_asof_page(connection, boundary, entity, ts, count, *, since=N
             "ORDER BY ts DESC,id DESC LIMIT ?)"
         )
         values.extend((entity, start, since, upper, since, ts, count))
-    seed_delta = " AND received_ts>?" if since is not None else ""
+    seed_delta = " AND (ts>? OR received_ts>?)" if since is not None else ""
     branches.append(
         f"SELECT * FROM (SELECT {columns} FROM entity_history WHERE entity_id=? AND ts<? AND id<=? "
         "ORDER BY ts DESC,id DESC LIMIT 1) "
-        f"WHERE COALESCE(received_ts,ts)<=?{seed_delta}"
+        f"WHERE ts<=? AND COALESCE(received_ts,ts)<=?{seed_delta}"
     )
-    values.extend((entity, start, upper, ts))
+    values.extend((entity, start, upper, ts, ts))
     if since is not None:
-        values.append(since)
+        values.extend((since, since))
     values.append(count)
     sql = " UNION ALL ".join(branches) + " ORDER BY ts DESC,id DESC LIMIT ?"
     with archive_entity_snapshot(connection, boundary, HISTORY_EVENTS, entity):
@@ -506,6 +507,34 @@ def shared_history_group_snapshot(connection, boundary, entities):
 
 
 @contextmanager
+def shared_history_group_page(connection, boundary, entities, lo, hi, *, after=None, seed=False, limit=257):
+    """Page multiple captured entities in the archive's original (ts, id) order."""
+    floor = boundary["history_window"]["start_ts"]
+    if not entities or not lo <= hi <= boundary["end_ts"] or (not seed and lo < floor):
+        raise ValueError("Invalid frozen history group range")
+    values = {f"entity_{index}": entity for index, entity in enumerate(entities)}
+    marks = ",".join(":" + name for name in values)
+    values.update(lo=lo, hi=hi, upper=boundary["tables"][HISTORY_EVENTS]["upper"], limit=limit)
+    if seed:
+        sql = (
+            f"SELECT h.* FROM {HISTORY_FENCES} scope JOIN entity_history h ON h.id=("
+            "SELECT id FROM entity_history WHERE entity_id=scope.entity_id AND ts<:floor AND id<=:upper "
+            "ORDER BY ts DESC,id DESC LIMIT 1) "
+            f"WHERE scope.owner=:owner AND scope.entity_id IN ({marks}) AND h.ts BETWEEN :lo AND :hi"
+        )
+        values.update(floor=floor, owner=boundary["history_window"]["owner"])
+    else:
+        sql = (f"SELECT * FROM entity_history WHERE entity_id IN ({marks}) "
+               "AND ts BETWEEN :lo AND :hi AND id<=:upper")
+    if after is not None:
+        sql += " AND (ts,id)>(:last_ts,:last_id)"
+        values["last_ts"], values["last_id"] = after
+    with shared_history_group_snapshot(connection, boundary, entities):
+        with closing(connection.execute(sql + " ORDER BY ts,id LIMIT :limit", values)) as cursor:
+            yield cursor
+
+
+@contextmanager
 def shared_causal_history_page(connection, boundary, entities, lo, hi, *, after=None, limit=256):
     """Read the generation's global (availability time, event time, ID) order."""
     floor = boundary["history_window"]["start_ts"]
@@ -545,45 +574,67 @@ def shared_causal_history_page(connection, boundary, entities, lo, hi, *, after=
 
 
 def frozen_training_history_count(store, shared_archive, start_ts, end_ts, entity_ids):
-    """Match the isolated archive count, including its one pre-window row per entity."""
-    if shared_archive is not None:
-        path, boundary, scope = shared_archive
-        floor = (boundary.get("history_window") or {}).get("start_ts")
-        entities = sorted(set(entity_ids or scope))
-        if floor is not None and entities and set(entities).issubset(scope) and start_ts <= end_ts <= boundary["end_ts"]:
-            marks = ",".join("?" for _ in entities)
-            upper = boundary["tables"][HISTORY_EVENTS]["upper"]
-            try:
-                with closing(open_archive_reader(path)) as reader:
-                    total = 0
-                    if start_ts < floor:
-                        with shared_history_group_snapshot(reader, boundary, entities):
-                            total += reader.execute(
-                                f"SELECT COUNT(*) FROM {HISTORY_FENCES} scope "
-                                "JOIN entity_history seed ON seed.id=(SELECT id FROM entity_history "
-                                "WHERE entity_id=scope.entity_id AND ts<? AND id<=? ORDER BY ts DESC,id DESC LIMIT 1) "
-                                f"WHERE scope.owner=? AND scope.entity_id IN ({marks}) AND seed.ts BETWEEN ? AND ?",
-                                (floor, upper, boundary["history_window"]["owner"], *entities, start_ts, end_ts),
-                            ).fetchone()[0]
-                    lo = max(start_ts, floor)
-                    while lo <= end_ts:
-                        hi = min(lo + 21600., end_ts)
-                        # The next slice owns the exact boundary timestamp.
-                        op = "<=" if hi == end_ts else "<"
-                        with shared_history_group_snapshot(reader, boundary, entities):
-                            total += reader.execute(
-                                f"SELECT COUNT(*) FROM entity_history WHERE entity_id IN ({marks}) "
-                                f"AND id<=? AND ts>=? AND ts{op}?",
-                                (*entities, upper, lo, hi),
-                            ).fetchone()[0]
-                        if hi == end_ts:
-                            break
-                        lo = hi
-                    return total
-            except sqlite3.DatabaseError as exc:
-                if not is_sqlite_corruption(exc):
-                    raise
-    return store.archive_count(start_ts, end_ts, entity_ids)
+    result = _frozen_history_aggregate(shared_archive, start_ts, end_ts, entity_ids)
+    return store.archive_count(start_ts, end_ts, entity_ids) if result is None else result[0]
+
+
+def frozen_archive_window_fingerprint(store, shared_archive, entity_ids, start_ts, end_ts):
+    """Match the continuation overlap's half-open count and mutation revision."""
+    if not entity_ids or end_ts <= start_ts:
+        return 0, 0
+    result = _frozen_history_aggregate(
+        shared_archive, start_ts, math.nextafter(float(end_ts), -math.inf), entity_ids,
+        include_revision=True,
+    )
+    return store.archive_window_fingerprint(entity_ids, start_ts, end_ts) if result is None else result
+
+
+def _frozen_history_aggregate(shared_archive, start_ts, end_ts, entity_ids, *, include_revision=False):
+    """Count captured rows and optionally read their greatest mutation revision."""
+    if shared_archive is None:
+        return None
+    path, boundary, scope = shared_archive
+    floor = (boundary.get("history_window") or {}).get("start_ts")
+    entities = sorted(set(entity_ids or scope))
+    if (floor is None or not entities or not set(entities).issubset(scope)
+            or not start_ts <= end_ts <= boundary["end_ts"]):
+        return None
+    marks = ",".join("?" for _ in entities)
+    upper = boundary["tables"][HISTORY_EVENTS]["upper"]
+    projection = "COUNT(*), COALESCE(MAX(mutation_revision),0)" if include_revision else "COUNT(*), 0"
+    try:
+        with closing(open_archive_reader(path)) as reader:
+            total = revision = 0
+            if start_ts < floor:
+                with shared_history_group_snapshot(reader, boundary, entities):
+                    total, revision = reader.execute(
+                        f"SELECT {projection} FROM {HISTORY_FENCES} scope "
+                        "JOIN entity_history seed ON seed.id=(SELECT id FROM entity_history "
+                        "WHERE entity_id=scope.entity_id AND ts<? AND id<=? ORDER BY ts DESC,id DESC LIMIT 1) "
+                        f"WHERE scope.owner=? AND scope.entity_id IN ({marks}) AND seed.ts BETWEEN ? AND ?",
+                        (floor, upper, boundary["history_window"]["owner"], *entities, start_ts, end_ts),
+                    ).fetchone()
+            lo = max(start_ts, floor)
+            while lo <= end_ts:
+                hi = min(lo + 21600., end_ts)
+                # The next slice owns the exact boundary timestamp.
+                op = "<=" if hi == end_ts else "<"
+                with shared_history_group_snapshot(reader, boundary, entities):
+                    rows, latest = reader.execute(
+                        f"SELECT {projection} FROM entity_history WHERE entity_id IN ({marks}) "
+                        f"AND id<=? AND ts>=? AND ts{op}?",
+                        (*entities, upper, lo, hi),
+                    ).fetchone()
+                total += rows
+                revision = max(revision, latest)
+                if hi == end_ts:
+                    break
+                lo = hi
+            return total, revision
+    except sqlite3.DatabaseError as exc:
+        if not is_sqlite_corruption(exc):
+            raise
+    return None
 
 
 def context_checkpoint_before(private, table, at, shared_archive=None, *, source=None):
@@ -593,7 +644,8 @@ def context_checkpoint_before(private, table, at, shared_archive=None, *, source
         path, boundary, _ = shared_archive
         legacy_floor = (boundary.get("history_window") or {}).get("start_ts", float("inf"))
         floor = boundary.get("context_checkpoint_floor", legacy_floor)
-        if max(0., floor) <= at <= boundary["end_ts"]:
+        earliest = float("-inf") if "context_checkpoint_floor" in boundary else max(0., floor)
+        if earliest <= at <= boundary["end_ts"]:
             expected = boundary["tables"].get(table)
             if expected is None:
                 return None
@@ -606,10 +658,12 @@ def context_checkpoint_before(private, table, at, shared_archive=None, *, source
                     if (version is None or version[0] != expected["epoch"]
                             or version[1] < expected["upper"] or version[2] < boundary["end_ts"]):
                         raise TrainingInputChanged(table, "checkpoint prefix changed")
-                    return reader.execute(
-                        f"SELECT {column} FROM {table} WHERE ts<? AND rowid<=? ORDER BY ts DESC LIMIT 1",
-                        (at, expected["upper"]),
-                    ).fetchone()
+                    sql = f"SELECT {column} FROM {table} WHERE ts<? AND rowid<=?"
+                    values = [at, expected["upper"]]
+                    if at < floor:
+                        sql += f" AND ts=(SELECT MAX(ts) FROM {table} WHERE ts<? AND rowid<=?)"
+                        values.extend((floor, expected["upper"]))
+                    return reader.execute(sql + " ORDER BY ts DESC LIMIT 1", values).fetchone()
 
             try:
                 if source is not None:

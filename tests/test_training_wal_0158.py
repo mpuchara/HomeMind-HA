@@ -209,6 +209,52 @@ class TrainingWALTests(unittest.TestCase):
             with self.assertRaises(TrainingInputChanged):
                 next(rows)
 
+    def test_group_replay_matches_private_archive_across_ties_pages_and_slices(self):
+        from history import training_driver_rows
+        from storage import Store
+        import training_snapshot
+
+        target, motion = self.fixture.fixture.entities
+        self.store.archive_batch([
+            (target, 850., "on", {}, None, "test"),
+            (motion, 850., "off", {}, None, "test"),
+            (target, 4500., "on", {}, None, "test"),
+            (motion, 4500., "off", {}, None, "test"),
+            *((target if n % 2 else motion, 1100. + n // 2, str(n % 3), {}, None, "test")
+              for n in range(520)),
+        ])
+        report = self.fixture.prepare()
+        boundary = report["snapshot_lifecycle"]["boundary"]
+        private = Store(self.fixture.fixture.destination)
+        private.checkpointed_archive_reads = True
+        self.store.archive_batch([(motion, 1120.25, "external", {}, None, "live")])
+        entities = {target, motion}
+        source = (self.store.path, boundary, entities)
+        for start, end in ((800., 851.), (800., 5000.), (4500., 4500.)):
+            expected = list(private.archive_iter(start, end, entities))
+            self.assertEqual(list(training_driver_rows(private, source, start, end, entities)), expected)
+        expected = list(private.archive_iter(800., 5000., entities))
+        page = training_snapshot.shared_history_group_page
+
+        def fail_second_history_page(*args, **kwargs):
+            if not kwargs["seed"] and kwargs["after"] is not None and kwargs["after"][0] > 900.:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return page(*args, **kwargs)
+
+        timings = {}
+        with patch.object(training_snapshot, "shared_history_group_page", side_effect=fail_second_history_page):
+            self.assertEqual(list(training_driver_rows(
+                private, source, 800., 5000., entities, timings=timings,
+                source_metric="screening_history_source",
+            )), expected)
+        self.assertEqual(timings["screening_history_source"], "frozen_shared_archive_then_generation")
+        with closing(training_driver_rows(private, source, 800., 5000., entities)) as rows:
+            next(rows)
+            with self.store.conn() as writer:
+                writer.execute("UPDATE entity_history SET state='changed' WHERE entity_id=? AND ts=1100", (motion,))
+            with self.assertRaises(training_snapshot.TrainingInputChanged):
+                list(rows)
+
     def test_ram_index_from_shared_pages_matches_private_index_at_both_sides_of_floor(self):
         from archive_reads import open_archive_reader
         from replay import RAMReplayIndex
@@ -348,7 +394,7 @@ class TrainingWALTests(unittest.TestCase):
 
     def test_training_count_matches_copy_across_count_slices(self):
         from storage import Store
-        from training_snapshot import TrainingInputChanged, frozen_training_history_count
+        from training_snapshot import TrainingInputChanged, frozen_archive_window_fingerprint, frozen_training_history_count
 
         entity = "switch.target"
         self.store.archive_batch([(entity, stamp, "on", {}, None, "test")
@@ -363,6 +409,10 @@ class TrainingWALTests(unittest.TestCase):
             expected = private.archive_count(start, end, scope)
             with patch.object(private, "archive_count", side_effect=AssertionError("private count")):
                 self.assertEqual(frozen_training_history_count(private, source, start, end, scope), expected)
+        for start, end in ((800., 821.), (800., 77000.), (900., 22500.), (22500., 22500.)):
+            expected = private.archive_window_fingerprint([entity], start, end)
+            with patch.object(private, "archive_window_fingerprint", side_effect=AssertionError("private fingerprint")):
+                self.assertEqual(frozen_archive_window_fingerprint(private, source, [entity], start, end), expected)
         with self.store.conn() as writer:
             writer.execute("UPDATE entity_history SET state='changed' WHERE entity_id=? AND ts=22500", (entity,))
         with self.assertRaises(TrainingInputChanged):
@@ -378,7 +428,8 @@ class TrainingWALTests(unittest.TestCase):
             writer.execute("CREATE TABLE IF NOT EXISTS adaptive_presence_checkpoints(ts REAL PRIMARY KEY,model_json TEXT)")
             for table in ("home_checkpoints", "adaptive_presence_checkpoints"):
                 writer.executemany(f"INSERT INTO {table} VALUES (?,?)",
-                                   [(850., '{"marker":850}'), (900., '{"marker":900}'), (1010., '{"marker":1010}')])
+                                   [(-40., '{"marker":-40}'), (-30., '{"marker":-30}'),
+                                    (850., '{"marker":850}'), (900., '{"marker":900}'), (1010., '{"marker":1010}')])
         report = self.fixture.prepare()
         source = (self.store.path, report["snapshot_lifecycle"]["boundary"], {"switch.target"})
         self.assertLess(source[1]["context_checkpoint_floor"], 875.)
@@ -390,7 +441,7 @@ class TrainingWALTests(unittest.TestCase):
         context = SimpleNamespace(options={}, relevant_entities=lambda: [])
         with closing(open_archive_reader(path)) as private, closing(open_archive_reader(self.store.path)) as live:
             for table in ("home_checkpoints", "adaptive_presence_checkpoints"):
-                for stamp in (875., 900., 1010., 1050.):
+                for stamp in (-35., -20., 875., 900., 1010., 1050.):
                     self.assertEqual(context_checkpoint_before(private, table, stamp, source, source=live),
                                      context_checkpoint_before(private, table, stamp))
                     self.assertFalse(live.in_transaction)
@@ -476,7 +527,7 @@ class TrainingWALTests(unittest.TestCase):
 
     def test_shared_target_provenance_matches_frozen_generation(self):
         import long_memory
-        from history import sparse_replay_reader, stateful_continuation_seed_rows
+        from history import stateful_continuation_seed_rows, training_history_reader
         from provenance import ProvenanceJournal
         from storage import Store
         from training_snapshot import TrainingInputChanged
@@ -519,8 +570,10 @@ class TrainingWALTests(unittest.TestCase):
         with patch.object(long_memory, "_replay_provenance_pages",
                           wraps=long_memory._replay_provenance_pages) as pages:
             self.assertEqual(read(private, 900., 1100., [entity], source), expected)
-        self.assertEqual(pages.call_count, 1)
-        self.assertIs(pages.call_args.args[-1], boundary)
+            self.assertEqual(read(private, 800., 1100., [entity], source),
+                             read(private, 800., 1100., [entity]))
+        self.assertEqual(pages.call_count, 3)
+        self.assertIs(pages.call_args_list[1].args[-1], boundary)
         expected_ids = long_memory.selected_history_provenance(private, ids.values())
         self.assertEqual(expected_ids[ids[850.]]["event_id"], "causal-seed")
         self.assertIsNone(expected_ids[ids[825.]]["event_id"])
@@ -538,7 +591,7 @@ class TrainingWALTests(unittest.TestCase):
         self.assertTrue(expected[0])
         with patch.object(private, "archive_iter", side_effect=AssertionError("private sparse scan")):
             self.assertEqual(long_memory.collect_sparse_dwells(
-                *scan, archive_reader=sparse_replay_reader(private, source)), expected)
+                *scan, archive_reader=training_history_reader(private, source)), expected)
         with self.store.conn() as writer:
             writer.execute("UPDATE provenance_events SET origin='user' WHERE event_id='seed-link'")
         with self.assertRaises(TrainingInputChanged):

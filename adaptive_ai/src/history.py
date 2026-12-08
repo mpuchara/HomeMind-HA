@@ -25,7 +25,7 @@ from replay import (
 )
 from training_budget import TRAINING_BUDGET
 from training_preparation import preparation_memory, preparation_profile
-from training_snapshot import frozen_training_history_count
+from training_snapshot import frozen_archive_window_fingerprint, frozen_training_history_count
 from policy import MultiHorizonPolicy
 from training_balance_audit import TrainingBalanceAudit
 from training_evidence import evidence_weight_for, normalized_dwell_sample_mass
@@ -49,26 +49,54 @@ DISCOVERY_HTTP_500_ENTITY_LIMIT = 16
 TRAINING_HTTP_500_LIMIT = 32
 
 
-def _can_stream_frozen_target(shared_archive, entities, start, end):
+def _can_stream_frozen_history(shared_archive, entities, start, end):
     return bool(
-        shared_archive and len(entities) == 1 and set(entities).issubset(shared_archive[2])
+        shared_archive and entities and set(entities).issubset(shared_archive[2])
         and "start_ts" in (shared_archive[1].get("history_window") or {})
         and start <= end <= shared_archive[1]["end_ts"]
     )
 
 
-def training_driver_rows(store, shared_archive, start, end, entities, *, timings=None):
-    """Stream the selected target from its frozen source when eligible."""
-    from archive_reads import bounded_archive_rows, open_archive_reader
-    from storage import ARCHIVE_REPLAY_PAGE_BYTES
-    from training_snapshot import shared_history_page
+def _group_replay_ranges(start, end, floor):
+    if start < floor:
+        yield start, min(floor, end), True
+    lo = max(start, floor)
+    while lo <= end:
+        hi = min(end, lo + 3600.)
+        yield lo, hi, False
+        lo = math.nextafter(hi, math.inf)
 
-    path, boundary, scoped = shared_archive
-    entity = next(iter(entities))
+
+def training_driver_rows(store, shared_archive, start, end, entities, *, timings=None,
+                         source_metric="replay_driver_source"):
+    """Stream selected entities from their frozen source in archive order."""
+    from archive_reads import bounded_archive_batch, open_archive_reader
+    from storage import ARCHIVE_REPLAY_PAGE_BYTES
+    from training_snapshot import shared_history_group_page, shared_history_page
+
+    path, boundary, _ = shared_archive
+    entities = tuple(sorted(set(entities)))
     floor = boundary["history_window"]["start_ts"]
     previous = None
     try:
         with closing(open_archive_reader(path)) as reader:
+            if len(entities) > 1:
+                # Slice the SQL range so a sparse scope does not force a full-window
+                # sort or scan of unrelated sensors before the first page.
+                for lower, upper, seed in _group_replay_ranges(start, end, floor):
+                    while True:
+                        with shared_history_group_page(
+                            reader, boundary, entities, lower, upper, after=previous, seed=seed,
+                        ) as page:
+                            rows, has_more = bounded_archive_batch(page, ARCHIVE_REPLAY_PAGE_BYTES, max_rows=256)
+                        if rows:
+                            previous = (float(rows[-1]["ts"]), int(rows[-1]["id"]))
+                            yield from rows
+                        if not has_more:
+                            break
+                return
+
+            entity = entities[0]
             if start < floor:
                 with shared_history_page(reader, boundary, entity, floor, floor,
                                          causal_seed=True, limit=1) as page:
@@ -80,19 +108,21 @@ def training_driver_rows(store, shared_archive, start, end, entities, *, timings
                 return
             while True:
                 with shared_history_page(reader, boundary, entity, max(start, floor), end,
-                                         after=previous, limit=256) as page:
-                    rows = bounded_archive_rows(page, ARCHIVE_REPLAY_PAGE_BYTES)
+                                         after=previous, limit=257) as page:
+                    rows, has_more = bounded_archive_batch(page, ARCHIVE_REPLAY_PAGE_BYTES, max_rows=256)
                 if not rows:
                     return
                 previous = (float(rows[-1]["ts"]), int(rows[-1]["id"]))
                 yield from rows
+                if not has_more:
+                    return
     except sqlite3.DatabaseError as exc:
         if not is_sqlite_corruption(exc):
             raise
         # The validated private generation can resume the same keyset after
         # new corruption. A changed input fence raises separately and aborts.
         if timings is not None:
-            timings["replay_driver_source"] = (
+            timings[source_metric] = (
                 "frozen_shared_archive_then_generation" if previous is not None
                 else "generation_after_source_corruption"
             )
@@ -103,11 +133,11 @@ def training_driver_rows(store, shared_archive, start, end, entities, *, timings
                     yield row
 
 
-def sparse_replay_reader(store, shared_archive):
-    def read(start, end, entities, *, chunk_size):
-        if _can_stream_frozen_target(shared_archive, entities, start, end):
-            return training_driver_rows(store, shared_archive, start, end, entities)
-        return store.archive_iter(start, end, entities, chunk_size=chunk_size)
+def training_history_reader(store, shared_archive):
+    def read(start_ts, end_ts, entity_ids, *, chunk_size):
+        if _can_stream_frozen_history(shared_archive, entity_ids, start_ts, end_ts):
+            return training_driver_rows(store, shared_archive, start_ts, end_ts, entity_ids)
+        return store.archive_iter(start_ts, end_ts, entity_ids, chunk_size=chunk_size)
 
     return read
 
@@ -182,7 +212,7 @@ def stateful_continuation_seed_rows(store, agents, target_map, start_ts, boundar
     if boundary_ts <= start_ts:
         return {}, 0
     entities = target_map.keys()
-    if _can_stream_frozen_target(shared_archive, entities, start_ts, boundary_ts):
+    if _can_stream_frozen_history(shared_archive, entities, start_ts, boundary_ts):
         rows = training_driver_rows(store, shared_archive, start_ts, boundary_ts, entities)
     else:
         rows = store.archive_iter(start_ts, boundary_ts, entities, chunk_size=256)
@@ -1921,8 +1951,9 @@ class HistoryManager(threading.Thread):
         # overlap do not invalidate the cache.
         cached_fingerprint = state.get("history_fingerprint")
         if cached_fingerprint is not None:
-            current_fingerprint = STORE.archive_window_fingerprint(
-                target_map.keys(), start_ts, boundary_ts
+            current_fingerprint = frozen_archive_window_fingerprint(
+                STORE, getattr(getattr(self, "engine", None), "shared_training_archive", None),
+                target_map.keys(), start_ts, boundary_ts,
             )
             if tuple(cached_fingerprint) != tuple(current_fingerprint):
                 return None
@@ -3453,13 +3484,29 @@ class HistoryManager(threading.Thread):
         # first row, leaving the UI at 0% and holding the only HEAVY_JOBS slot. Streaming
         # by the existing ts index starts yielding immediately and stays cooperative.
         screening_wall_started = time.perf_counter()
-        screening_rows = (
-            STORE.archive_iter(
+        screening_end_inclusive = math.nextafter(selection_end, -math.inf)
+        use_shared_screening = screening_required and _can_stream_frozen_history(
+            shared_archive, screening_entities, start_ts, screening_end_inclusive,
+        )
+        self.training_phase_timings["screening_history_source"] = (
+            "frozen_shared_archive" if use_shared_screening else ("generation" if screening_required else "skipped")
+        )
+        if use_shared_screening:
+            screening_rows = training_driver_rows(
+                STORE, shared_archive, start_ts, screening_end_inclusive, screening_entities,
+                timings=self.training_phase_timings, source_metric="screening_history_source",
+            )
+        elif screening_required:
+            screening_rows = STORE.archive_iter(
                 start_ts=start_ts, end_ts=selection_end,
                 entity_ids=screening_entities, chunk_size=512,
             )
-            if screening_required else ()
-        )
+        else:
+            screening_rows = ()
+        resources = getattr(self, "_training_chunk_resources", None)
+        close_screening = getattr(screening_rows, "close", None)
+        if close_screening is not None and resources is not None:
+            resources.callback(close_screening)
         screening_checkpoint_rows = max(
             8, min(128, int(OPTIONS.get("training_archive_batch_rows", 64)))
         )
@@ -3541,6 +3588,8 @@ class HistoryManager(threading.Thread):
             TRAINING_BUDGET.checkpoint("context_screen_change_row")
 
         if screening_required:
+            if close_screening is not None:
+                close_screening()
             TRAINING_BUDGET.checkpoint("context_screen_complete", force=True)
         self.training_phase_timings["screening_seconds"] = round(
             time.perf_counter() - screening_wall_started, 4
@@ -3673,10 +3722,12 @@ class HistoryManager(threading.Thread):
         assessment_end = float(end_ts) - max(
             1800.0, archive_span * float(OPTIONS.get("confidence_validation_fraction", .2)))
         if assessment_end > float(start_ts):
+            read_history = training_history_reader(STORE, shared_archive)
             for agent in agents:
                 if select_training_context(policies[agent["id"]], agent,
                                            discovery_states, discovery_registry, STORE,
-                                           float(start_ts), assessment_end):
+                                           float(start_ts), assessment_end,
+                                           archive_reader=read_history, shared_archive=shared_archive):
                     assessment = policies[agent["id"]].selection_meta["training_context_assessment"]
                     STORE.event(agent["id"], "info", "training_context_assessed",
                                 "Assessed pre-action lighting dependency and radar context before learning",
@@ -3910,7 +3961,7 @@ class HistoryManager(threading.Thread):
             "context_entities_reconstructed_by_trackers": len(watched_entities),
             "legacy_outer_stream_entity_count": len(set(watched_entities) | set(target_map.keys())),
         })
-        use_shared_driver = _can_stream_frozen_target(shared_archive, replay_entities, scan_start_ts, end_ts)
+        use_shared_driver = _can_stream_frozen_history(shared_archive, replay_entities, scan_start_ts, end_ts)
         self.training_phase_timings["replay_driver_source"] = (
             "frozen_shared_archive" if use_shared_driver else "generation"
         )
@@ -5535,7 +5586,7 @@ class HistoryManager(threading.Thread):
             long_end = min(recent_start, reference_end)
 
             if max_long_samples > 0 and long_end > long_start + 1.0:
-                read_sparse_archive = sparse_replay_reader(STORE, shared_archive)
+                read_sparse_archive = training_history_reader(STORE, shared_archive)
                 for agent in agents:
                     aid = str(agent["id"])
                     policy = policies[agent["id"]]

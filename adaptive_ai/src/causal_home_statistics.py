@@ -20,7 +20,7 @@ from home_state import RoomBeliefModel
 from sqlite_background import is_sqlite_corruption
 from training_budget import TRAINING_BUDGET
 from training_snapshot import (
-    context_checkpoint_before, shared_causal_history_page, shared_history_before, shared_history_page,
+    context_checkpoint_before, shared_causal_history_page, shared_history_before,
 )
 
 
@@ -139,17 +139,10 @@ class CausalHomeStatistics:
         completed = 0
         if self.shared_archive is not None:
             path, boundary, _ = self.shared_archive
-            floor = boundary["history_window"]["start_ts"]
             try:
                 with self._reader(path) as reader:
                     for entity in self.entities:
-                        if self.start < floor:
-                            with shared_history_page(reader, boundary, entity, floor, floor, causal_seed=True) as page:
-                                seed = page.fetchone()
-                            row = dict(seed) if seed is not None else None
-                            rows = [row] if row is not None and self._available(row) <= self.start else []
-                        else:
-                            rows = shared_history_before(reader, boundary, entity, self.start, 1)
+                        rows = shared_history_before(reader, boundary, entity, self.start, 1)
                         completed += 1
                         yield from rows
                         TRAINING_BUDGET.checkpoint('home_statistics_seed')

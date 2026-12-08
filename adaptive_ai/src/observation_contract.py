@@ -1600,18 +1600,10 @@ class ObservationTransitionEdgeIndex:
         if shared_reader is not None:
             from sqlite_background import is_sqlite_corruption
             from storage import ARCHIVE_REPLAY_PAGE_BYTES
-            from training_snapshot import shared_history_before, shared_history_delta_page, shared_history_page
+            from training_snapshot import shared_history_before, shared_history_delta_page
 
             try:
-                floor = boundary["history_window"]["start_ts"]
-                if start < floor:
-                    with shared_history_page(shared_reader, boundary, entity_id, floor, floor,
-                                             causal_seed=True, limit=1) as cursor:
-                        seed = cursor.fetchone()
-                    seed = dict(seed) if seed is not None else None
-                    rows = [seed] if seed is not None and cls._row_visible_at(seed) <= start else []
-                else:
-                    rows = shared_history_before(shared_reader, boundary, entity_id, start, cls.ROW_CAP)
+                rows = shared_history_before(shared_reader, boundary, entity_id, start, cls.ROW_CAP)
                 queries = 1
                 after = None
                 while start < end and len(rows) <= maximum:

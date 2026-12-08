@@ -182,23 +182,30 @@ def assess(rows, agent, meta, states, *, end_ts, provenance=None):
             "basis": "pre_arrival_target_off; chronological_training_slice"}
 
 
-def select_training_context(policy, agent, states, registry, store, start_ts, end_ts):
+def select_training_context(policy, agent, states, registry, store, start_ts, end_ts, *,
+                            archive_reader=None, shared_archive=None):
     """Resolve an empty automatic schema once; trained feature slots stay fixed."""
     if (not is_fast_reactive_agent(agent) or "*" not in set(agent.get("input_entities") or ["*"])
             or policy.total_updates or policy.selection_meta.get("training_context_assessment")):
         return False
     from additional_signal import entities as additional_entities
     from observation_contract import FeatureSchemaV12, FEATURE_CONTRACT_VERSION
-    from long_memory import selected_history_provenance
+    from long_memory import frozen_selected_history_provenance
     meta = policy.selection_meta
     ids = [eid for eid in candidates(agent, meta, states, registry, policy.schema.entities)
            if eid not in policy.excluded_context_entities and eid != agent["target_entity"]]
     snapshot = {eid: states[eid] for eid in ids if eid in states}
-    rows = store.archive_iter(start_ts=start_ts, end_ts=end_ts,
-                              entity_ids=ids + [agent["target_entity"]], chunk_size=256)
+    def provenance(row):
+        history_id = int(row["id"])
+        return frozen_selected_history_provenance(
+            store, {agent["target_entity"]: [history_id]}, shared_archive,
+        ).get(history_id, {})
+
+    read = archive_reader if archive_reader is not None else store.archive_iter
+    rows = read(start_ts=start_ts, end_ts=end_ts,
+                entity_ids=ids + [agent["target_entity"]], chunk_size=256)
     try:
-        result = assess(rows, agent, meta, snapshot, end_ts=end_ts,
-                        provenance=lambda row: selected_history_provenance(store, [row["id"]]).get(row["id"], {}))
+        result = assess(rows, agent, meta, snapshot, end_ts=end_ts, provenance=provenance)
     finally:
         close = getattr(rows, "close", None)
         if close:

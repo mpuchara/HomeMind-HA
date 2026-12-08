@@ -368,8 +368,7 @@ def replay_window_provenance(store, start, end, entity_ids, shared_archive=None)
         scoped = set()
         if shared_archive:
             path, boundary, archive_scope = shared_archive
-            floor = (boundary.get("history_window") or {}).get("start_ts", float("inf"))
-            if floor <= start <= end <= boundary["end_ts"]:
+            if (boundary.get("history_window") or {}).get("start_ts") is not None and start <= end <= boundary["end_ts"]:
                 scoped = set(ids) & _frozen_provenance_scope(boundary, archive_scope)
             if scoped:
                 try:
@@ -396,7 +395,8 @@ def _replay_provenance_pages(connection, entity, start, end, boundary=None):
     if boundary is not None:
         predicate, frozen_params = _frozen_provenance_predicate(boundary)
         params.update(frozen_params)
-        sql = f"WITH seed AS ({_CAPTURED_SEED}) " + sql + predicate
+        sql = (f"WITH seed AS ({_CAPTURED_SEED}) " + sql + predicate +
+               " AND (h.ts>=:floor OR h.id=(SELECT id FROM seed))")
     result = {}
     after = ""
     while True:

@@ -1307,7 +1307,7 @@ class SQLiteTemporalTracker:
 
         path, boundary, scoped_entities = self.shared_archive
         window = boundary.get(window_name) or {}
-        if not window.get("start_ts", float("inf")) <= lo <= hi <= boundary["end_ts"]:
+        if "start_ts" not in window or not lo <= hi <= boundary["end_ts"]:
             return [], entity_ids
         if unreadable is None:
             unreadable = self._shared_archive_unreadable

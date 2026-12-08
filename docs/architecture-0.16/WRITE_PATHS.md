@@ -20,3 +20,5 @@ Powiązane provenance celu jest czytane w trybie read-only. Worker filtruje wła
 Wspólny odczyt indeksu przejść i rekordów początkowych workera również używa trybu read-only. Prywatna generacja nadal przechowuje checkpointy, wyniki i dane potrzebne do odzyskiwania.
 
 CausalHomeStatistics korzysta z połączenia read-only na czas fragmentu treningu. Każda porcja kończy migawkę przed przetworzeniem danych. Checkpointy kontekstu są nadal kopiowane dla odczytów awaryjnych. Granica tych checkpointów jest częścią metadanych rejestrowanych przez proces nadrzędny.
+
+Selekcja cech, ocena kontekstu i odcisk zakresu wznowienia czytają główną bazę w trybie read-only. Test z pominięciem ładunku historycznego zachowuje istniejące transakcje prywatnej bazy dla konfiguracji i wyników, w tym publikację przez proces nadrzędny.

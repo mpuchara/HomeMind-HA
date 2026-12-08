@@ -58,4 +58,8 @@ CausalHomeStatistics używa wspólnej historii, gdy zamrożona granica obejmuje 
 
 Proces nadrzędny zapisuje dolną granicę checkpointów Home Belief i Adaptive Presence. Worker pobiera checkpoint as-of ze wspólnego źródła, sprawdzając wersję tabeli i limit rowid w tej samej migawce. Starsze zapisane zadania zachowują odczyt z kopii dla zapytań sprzed granicy historii.
 
-Licznik zakresu przy selekcji cech i licznik planowanego replayu używają tej samej granicy. Zapytania liczą po sześciogodzinnych przedziałach i uwzględniają pojedynczy zachowany rekord sprzed okna. Strumień selekcji cech dla wielu encji nadal korzysta z prywatnego źródła.
+Licznik zakresu przy selekcji cech i licznik planowanego replayu używają tej samej granicy. Zapytania liczą po sześciogodzinnych przedziałach i uwzględniają pojedynczy zachowany rekord sprzed okna.
+
+Selekcja cech i ocena kontekstu czytają wiele encji ze wspólnej historii. Każda porcja zachowuje globalną kolejność `(ts,id)` i w swojej migawce sprawdza granice wszystkich encji. Po uszkodzeniu odczytu istniejąca kopia może wznowić strumień po ostatnim kluczu. Wznowienie treningu odczytuje ze wspólnego źródła także liczebność i najwyższą rewizję dokładnego półotwartego okna.
+
+Test z rzeczywistym workerem pominął kopiowanie historii, dziennika cech, provenance i checkpointów kontekstu. Dwa kroki treningu, publikacja Shadow i wynik modelu odpowiadały wariantowi z kopią. Test zachował prywatną bazę dla konfiguracji, doświadczeń, modelu i kontroli publikacji. Domyślne przygotowanie generacji nadal kopiuje historię.

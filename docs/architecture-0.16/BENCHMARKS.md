@@ -20,3 +20,12 @@ Porównanie CausalHomeStatistics na Windowsie, 402 rekordy dwóch encji, 100 zap
 | Wspólna zamrożona historia | 21,30 ms | 87,20 ms |
 
 Wspólny wariant sprawdza granice encji przy każdej porcji i wykonuje odczyt po kluczu dostępności. Próba dotyczy jednego komponentu, więc nie zamyka celu przepustowości treningu na urządzeniu.
+
+Jedna para dwuczęściowych treningów na Windowsie, 960 wejściowych rekordów archiwum, automatyczna selekcja cech i publikacja do Shadow. Wariant testowy pomija kopiowanie ładunku historycznego w przygotowaniu.
+
+| Wariant | Rekordy historii zapisane w kopii | Przygotowanie | Cały proces potomny |
+| --- | ---: | ---: | ---: |
+| Domyślne kopiowanie | 960 | 0,172 s | 7,158 s |
+| Pominięcie kopii w teście | 0 | 0,125 s | 5,904 s |
+
+Odciski nauczonych modeli były identyczne. To pojedyncza para na małym zbiorze. Model, konfiguracja i doświadczenia nadal używały prywatnej bazy.

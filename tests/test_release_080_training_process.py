@@ -739,6 +739,31 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(shared["worker_phases"]["replay_driver_rows_processed"],
                          reference["worker_phases"]["replay_driver_rows_processed"])
 
+    def test_shared_multi_entity_screening_preserves_worker_training_result(self):
+        arguments = dict(samples=480, corruption_recovery=True, qualify=True,
+                         inherit_storage_budget=True, automatic_screening=True)
+        reference = self.run_worker_fixture(**arguments, private_driver=True)
+        shared = self.run_worker_fixture(**arguments)
+        phases = shared["worker_phases"]
+        self.assertEqual(phases["screening_history_source"], "frozen_shared_archive")
+        self.assertEqual(reference["worker_phases"]["screening_history_source"], "generation")
+        self.assertGreater(phases["screening_rows"], phases["replay_driver_rows_processed"])
+        self.assertEqual(phases["screening_rows"], reference["worker_phases"]["screening_rows"])
+        for key in ("learning_hash", "benchmark_counts", "frozen_holdout_counts", "agent_mode"):
+            self.assertEqual(shared[key], reference[key])
+
+    def test_clean_worker_uses_shared_history_with_empty_private_payload_tables(self):
+        arguments = dict(samples=480, corruption_recovery=True, qualify=True, automatic_screening=True,
+                         inherit_storage_budget=True, linked_own_command=True, context_payload=True,
+                         split_sequence=True)
+        reference = self.run_worker_fixture(**arguments)
+        shared = self.run_worker_fixture(**arguments, skip_payload_copy=True)
+        self.assertEqual(shared["history_recovery"]["recovered_records"], 0)
+        self.assertEqual(shared["sequence_chunks_completed"], 2)
+        self.assertEqual(shared["agent_mode"], "shadow")
+        for key in ("learning_hash", "benchmark_counts", "frozen_holdout_counts"):
+            self.assertEqual(shared[key], reference[key])
+
     def test_generation_child_completes_with_real_damaged_context_provenance(self):
         result=self.run_worker_fixture(samples=480,corruption_recovery=True,
             qualify=True,inherit_storage_budget=True,corrupt_context_provenance=True)
@@ -796,7 +821,8 @@ class ActualWorkerSmoke(unittest.TestCase):
                              expect_unavailable=False, large_noise_rows=0, inherit_storage_budget=False, rich_checkpoints=False,
                              corrupt_context_provenance=False,hold_source_writer=False,
                              parent_boundary=False, ram_index_disabled=False, private_driver=False,
-                             linked_own_command=False):
+                             linked_own_command=False, automatic_screening=False, skip_payload_copy=False,
+                             context_payload=False, split_sequence=False):
         with tempfile.TemporaryDirectory(prefix="hm-worker-smoke-") as root:
             db = Path(root) / "adaptive_ai.db"
             store = Store(db)
@@ -826,7 +852,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                 "deadband": .5, "exploration_step": 1,
                 "confidence_threshold": .78,
                 "action_interval": 30,
-                "input_entities": ["binary_sensor.motion"],
+                "input_entities": ["*"] if automatic_screening else ["binary_sensor.motion"],
             })
             base = 1_700_000_000.0
             rows = []
@@ -843,6 +869,22 @@ class ActualWorkerSmoke(unittest.TestCase):
                     {}, None, "test",
                 ))
             store.archive_batch(rows)
+            if context_payload:
+                from adaptive_presence import AdaptivePresenceModel
+                from home_state import RoomBeliefModel
+                with store.conn() as conn:
+                    conn.execute("CREATE TABLE IF NOT EXISTS home_checkpoints(ts REAL PRIMARY KEY,model TEXT)")
+                    conn.execute("CREATE TABLE IF NOT EXISTS adaptive_presence_checkpoints(ts REAL PRIMARY KEY,model_json TEXT)")
+                    conn.execute("INSERT INTO home_checkpoints VALUES(?,?)",
+                                 (base - 60., json.dumps(RoomBeliefModel().export())))
+                    conn.execute("INSERT INTO adaptive_presence_checkpoints VALUES(?,?)",
+                                 (base - 60., json.dumps(AdaptivePresenceModel().export())))
+                    stamp = base + 3001.
+                    conn.execute(
+                        "INSERT INTO feature_observation_events VALUES "
+                        "('fast:motion',12,'binary_sensor.motion',?,?,'on','{}',NULL,NULL,'fixture',1.,0.)",
+                        (stamp, stamp + 1.),
+                    )
             own_history_id = None
             if linked_own_command:
                 from provenance import ProvenanceJournal
@@ -1024,7 +1066,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                 job['checksum'] = descriptor_checksum(job)
                 job_path.write_text(json.dumps(job), encoding='utf-8')
 
-            if rich_checkpoints:
+            if rich_checkpoints or split_sequence:
                 middle=base+samples*15
                 job['sequence_start_ts']=job['start_ts']
                 job['sequence_target_end_ts']=job['end_ts']
@@ -1112,6 +1154,29 @@ class ActualWorkerSmoke(unittest.TestCase):
             worker_args = [training_process.__file__, "--worker", str(job_path)]
             command = [sys.executable, *worker_args]
             if samples > 24:
+                skip_payload_setup = """
+import training_generation
+from training_snapshot import shared_history_page
+
+original_copy = training_generation.Preparation.copy
+payload_tables = {
+    'entity_history', 'feature_observation_events', 'provenance_events',
+    'provenance_history_links', 'home_checkpoints', 'adaptive_presence_checkpoints',
+}
+def skip_payload(prep, table, *args, **kwargs):
+    if table not in payload_tables:
+        return original_copy(prep, table, *args, **kwargs)
+    if kwargs.get('history_range') and not kwargs.get('causal_seed'):
+        # Preserve the preparation check for a real target event without persisting it.
+        with shared_history_page(prep.src, prep.state['boundary'], kwargs['fence_entity'],
+                                 *kwargs['history_range'], limit=1) as page:
+            row = page.fetchone()
+        prep.state['queries'][kwargs['query_key']] = {
+            'done': True, 'last': [row['ts'], row['id']] if row is not None else None,
+        }
+
+training_generation.Preparation.copy = skip_payload
+"""
                 # Policy decay uses the wall clock even for replayed samples.
                 # Hold that clock constant across benchmark runs.
                 command = [
@@ -1119,9 +1184,11 @@ class ActualWorkerSmoke(unittest.TestCase):
                     "import policy, runpy, sys; stamp = float(sys.argv.pop(1)); "
                     "policy.now_ts = lambda: stamp; "
                     + ("import history; history.training_driver_rows = "
-                       "lambda store, _archive, start, end, entities, **_kwargs: "
-                       "store.archive_iter(start, end, entities, chunk_size=256); "
+                       "lambda store, _archive, start, end, entities, **kwargs: "
+                       "((kwargs.get('timings') or {}).__setitem__(kwargs.get('source_metric', 'replay_driver_source'), "
+                       "'generation'), store.archive_iter(start, end, entities, chunk_size=256))[1]; "
                        if private_driver else "")
+                    + (f"exec({skip_payload_setup!r}); " if skip_payload_copy else "")
                     + "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
                     str(job["end_ts"]), *worker_args,
                 ]
@@ -1292,6 +1359,14 @@ runpy.run_path(args[0],run_name='__main__')
                 self.assertTrue((result.get('history_recovery') or {}).get('resumed'),result)
             if corruption_recovery:
                 from history_recovery import publish_generation
+                if skip_payload_copy:
+                    with closing(sqlite3.connect(result["generation_path"])) as generation:
+                        names = {row[0] for row in generation.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        for table in {
+                            "entity_history", "feature_observation_events", "provenance_events",
+                            "provenance_history_links", "home_checkpoints", "adaptive_presence_checkpoints",
+                        } & names:
+                            self.assertEqual(generation.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
                 if http_gap:
                     with closing(sqlite3.connect(result['generation_path'])) as generation:
                         self.assertIsNone(generation.execute(
