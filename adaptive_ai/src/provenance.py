@@ -947,7 +947,7 @@ class ProvenanceJournal:
                          (str(experience_key),)).fetchone():
                 return False
             model["_history_watermark"] = c.execute(
-                "SELECT COALESCE(MAX(id),0) FROM historical_experiences WHERE agent_id=?",
+                "SELECT COALESCE(MAX(id),0) FROM active_historical_experiences WHERE agent_id=?",
                 (str(agent_id),),
             ).fetchone()[0]
             previous = c.execute("SELECT model_json FROM rl_models WHERE agent_id=?", (str(agent_id),)).fetchone()

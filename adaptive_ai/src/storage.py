@@ -17,6 +17,7 @@ from storage_budget import BudgetConnection, StorageBudget, StoragePressure
 from archive_reads import archive_page, archive_query, install_replay_segment, open_archive_reader
 from sqlite_background import is_sqlite_busy
 from sqlite_health import SQLiteHealth
+from model_generations import ACTIVE_EXPERIENCE, install_experience_generations
 
 ARCHIVE_REPLAY_PAGE_BYTES = 2 * 1024 * 1024
 
@@ -725,20 +726,6 @@ class Store:
                     revision INTEGER NOT NULL DEFAULT 0
                 );
                 INSERT OR IGNORE INTO entity_history_revision(id,revision) VALUES(1,0);
-                CREATE TABLE IF NOT EXISTS historical_experiences (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    agent_id TEXT NOT NULL,
-                    target_history_id INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    action_index INTEGER NOT NULL,
-                    action_value REAL NOT NULL,
-                    reward REAL NOT NULL,
-                    dwell_seconds REAL NOT NULL,
-                    features_json TEXT NOT NULL,
-                    user_id TEXT,
-                    UNIQUE(agent_id, target_history_id)
-                );
-                CREATE INDEX IF NOT EXISTS idx_hist_exp_agent ON historical_experiences(agent_id, id);
                 CREATE TABLE IF NOT EXISTS app_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -834,6 +821,8 @@ class Store:
                           (bounds[0], bounds[1], bounds[1], iso_now()))
 
             from training_snapshot import install
+            self._ensure_column(c, "agents", "training_experience_generation", "TEXT NOT NULL DEFAULT ''")
+            install_experience_generations(c)
             install(c)
 
     def _load_meta_cache(self):
@@ -888,7 +877,7 @@ class Store:
                     SELECT agent_id,
                            COUNT(*) AS historical_count,
                            AVG(reward) AS historical_average_reward
-                    FROM historical_experiences
+                    FROM active_historical_experiences
                     GROUP BY agent_id
                 ) h ON h.agent_id=a.id
                 ORDER BY a.created_at
@@ -924,8 +913,8 @@ class Store:
                        (SELECT COUNT(*) FROM rl_feedback f WHERE f.agent_id=a.id AND f.reward > 0) AS positive_count,
                        (SELECT COUNT(*) FROM rl_feedback f WHERE f.agent_id=a.id AND f.reward < 0) AS negative_count,
                        (SELECT AVG(f.reward) FROM rl_feedback f WHERE f.agent_id=a.id) AS average_reward,
-                       (SELECT COUNT(*) FROM historical_experiences h WHERE h.agent_id=a.id) AS historical_count,
-                       (SELECT AVG(h.reward) FROM historical_experiences h WHERE h.agent_id=a.id) AS historical_average_reward
+                       (SELECT COUNT(*) FROM active_historical_experiences h WHERE h.agent_id=a.id) AS historical_count,
+                       (SELECT AVG(h.reward) FROM active_historical_experiences h WHERE h.agent_id=a.id) AS historical_average_reward
                 FROM agents a WHERE a.id=?
                 """,
                 (agent_id,),
@@ -1062,6 +1051,7 @@ class Store:
         with self.lock, self.conn() as c:
             c.execute("DELETE FROM rl_feedback WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (agent_id,))
+            c.execute("DELETE FROM training_model_generations WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM rl_models WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM agents WHERE id=?", (agent_id,))
             for table in ('teaching_labels', 'decision_history'):
@@ -1117,7 +1107,7 @@ class Store:
                 str(row["agent_id"]): int(row["watermark"] or 0)
                 for row in c.execute(
                     f"""SELECT agent_id,COALESCE(MAX(id),0) AS watermark
-                        FROM historical_experiences WHERE agent_id IN ({placeholders})
+                        FROM active_historical_experiences WHERE agent_id IN ({placeholders})
                         GROUP BY agent_id""",
                     ids,
                 ).fetchall()
@@ -1213,10 +1203,12 @@ class Store:
         self.touch_agent_index()
 
     def discard_uncommitted_experiences(self, agent_id):
-        model = self.get_model(agent_id) or {}
         with self.lock, self.conn() as c:
-            c.execute('DELETE FROM historical_experiences WHERE agent_id=? AND id>?',
-                      (agent_id, int(model.get('_history_watermark', 0))))
+            c.execute("BEGIN IMMEDIATE")
+            model = c.execute("SELECT model_json FROM rl_models WHERE agent_id=?", (agent_id,)).fetchone()
+            watermark = int(json.loads(model[0]).get('_history_watermark', 0)) if model else 0
+            c.execute(f'DELETE FROM historical_experiences WHERE agent_id=? AND id>? AND generation_id={ACTIVE_EXPERIENCE}',
+                      (agent_id, watermark))
 
     def clear_learning(self, agent_id):
         """Full rebuild reset. Raw entity_history is intentionally retained."""
@@ -1224,7 +1216,9 @@ class Store:
             # User feedback is an audit/preference record, retained across rebuilds.
             c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM rl_models WHERE agent_id=?", (agent_id,))
+            c.execute("DELETE FROM training_model_generations WHERE agent_id=?", (agent_id,))
             c.execute("""UPDATE agents SET training_state='training', mode='paused', benchmark_score=NULL, benchmark_samples=0,
+                       training_experience_generation='',
                        benchmark_source=NULL, benchmark_detail_json='{}', benchmark_updated_at=NULL,
                        training_cursor_ts=NULL, training_window_start_ts=NULL, training_window_end_ts=NULL,
                        training_progress=0, training_updated_at=? WHERE id=?""", (iso_now(), agent_id))
@@ -1310,7 +1304,9 @@ class Store:
         with self.lock, self.conn() as c:
             c.execute("DELETE FROM historical_experiences")
             c.execute("DELETE FROM rl_models")
+            c.execute("DELETE FROM training_model_generations")
             c.execute("""UPDATE agents SET training_state='training', mode='paused', benchmark_score=NULL, benchmark_samples=0,
+                       training_experience_generation='',
                        benchmark_source=NULL, benchmark_detail_json='{}', benchmark_updated_at=NULL,
                        training_cursor_ts=NULL, training_window_start_ts=NULL, training_window_end_ts=NULL,
                        training_progress=0, training_updated_at=?""", (iso_now(),))
@@ -1732,7 +1728,7 @@ class Store:
         with self.conn() as c:
             return {
                 int(row[0]) for row in c.execute(
-                    "SELECT target_history_id FROM historical_experiences WHERE agent_id=?",
+                    "SELECT target_history_id FROM active_historical_experiences WHERE agent_id=?",
                     (str(agent_id),),
                 ).fetchall()
             }
@@ -1759,9 +1755,9 @@ class Store:
             before = int(c.total_changes)
             c.executemany(
                 """INSERT OR IGNORE INTO historical_experiences
-                   (agent_id,target_history_id,created_at,action_index,action_value,reward,dwell_seconds,features_json,user_id)
-                   VALUES(?,?,?,?,?,?,?,?,?)""",
-                packed,
+                   (agent_id,target_history_id,created_at,action_index,action_value,reward,dwell_seconds,features_json,user_id,generation_id)
+                   VALUES(?,?,?,?,?,?,?,?,?,COALESCE((SELECT training_experience_generation FROM agents WHERE id=?),''))""",
+                [(*row, row[0]) for row in packed],
             )
             return max(0, int(c.total_changes) - before)
 
@@ -1773,15 +1769,15 @@ class Store:
         with self.lock, self.conn() as c:
             cur = c.execute(
                 """INSERT OR IGNORE INTO historical_experiences
-                   (agent_id,target_history_id,created_at,action_index,action_value,reward,dwell_seconds,features_json,user_id)
-                   VALUES(?,?,?,?,?,?,?,?,?)""",
-                packed,
+                   (agent_id,target_history_id,created_at,action_index,action_value,reward,dwell_seconds,features_json,user_id,generation_id)
+                   VALUES(?,?,?,?,?,?,?,?,?,COALESCE((SELECT training_experience_generation FROM agents WHERE id=?),''))""",
+                (*packed, packed[0]),
             )
             return cur.rowcount > 0
 
     def list_historical_experiences(self, agent_id, limit=1000):
         with self.conn() as c:
-            rows = c.execute("SELECT * FROM historical_experiences WHERE agent_id=? ORDER BY id DESC LIMIT ?", (agent_id, min(10000, max(1, int(limit))))).fetchall()
+            rows = c.execute("SELECT * FROM active_historical_experiences WHERE agent_id=? ORDER BY id DESC LIMIT ?", (agent_id, min(10000, max(1, int(limit))))).fetchall()
         out=[]
         for r in rows:
             d=dict(r); d["features"]={int(k):v for k,v in json.loads(d.pop("features_json")).items()}; out.append(d)

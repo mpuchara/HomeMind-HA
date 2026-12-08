@@ -62,3 +62,5 @@ Domyślna walidacja wspólnej historii: 128 testów i 6 podtestów na Windows/Py
 Dodatkowe przypadki potwierdziły trzy kolejne publikacje Shadow na tej samej bazie i odczyt modeli po ponownym otwarciu Store. Testy przerwania procesu i sześciu odroczeń przez WAL potwierdziły wznowienie z kursorów walidacji bez ponownego liczenia zatwierdzonych wierszy.
 
 Po podłączeniu postępu walidacji do nadzorcy przeszło 31 przypadków ukierunkowanych na kolejkę, limit SQLite, kontencję i ponowne próby po WAL. Wariant z archiwum ponad miliona rekordów opublikował Shadow po zweryfikowaniu 960 rekordów z wybranego zakresu i bez kopiowania historii.
+
+Wersjonowana publikacja modeli i doświadczeń: 154 testy i 7 podtestów na Windows/Python 3.11. Testy przerwały drugi zapis porcji i transakcję aktywacji. Po ponownym otwarciu Store widoczny był nadal poprzedni model. Wznowienie wykorzystało zapisane wiersze, a kompletna generacja została aktywowana bez pliku bazy workera i bez modyfikacji tabeli doświadczeń. Osobne regresje sprawdziły nowy Correct po zapisie porcji, drugą publikację i odczyt wyłącznie aktywnej generacji, deduplikację oraz zachowanie ID i sekwencji przy zmianie schematu.

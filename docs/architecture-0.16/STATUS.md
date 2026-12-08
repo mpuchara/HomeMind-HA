@@ -65,3 +65,7 @@ Selekcja cech i ocena kontekstu czytają wiele encji ze wspólnej historii. Każ
 Domyślne przygotowanie zdrowego workera waliduje historię, dziennik cech, provenance i checkpointy kontekstu porcjami bez kopiowania tych danych. Prywatna baza przechowuje metadane, trwałe kursory walidacji, konfigurację, doświadczenia i wynik. Tryb shared_verified blokuje próbę odczytu pustego ładunku z prywatnej bazy i odrzuca wynik, gdy wspólne wejście przestaje być dostępne.
 
 Znana luka Recorder lub wykryte podczas walidacji uszkodzenie uruchamia istniejące izolowane odzyskiwanie. Kursor kopiowania jest wtedy niezależny od kursora walidacji. Prywatna baza wynikowa oraz baza używana do odzyskiwania nadal powstają na dysku.
+
+Proces nadrzędny zapisuje nową generację doświadczeń porcjami do trwałego rejestru. W trakcie zapisu widoczne pozostają model i doświadczenia poprzedniej generacji. Aktywacja przełącza w jednej transakcji wskaźnik doświadczeń, model, wynik walidacji, stan Shadow i powiązany model neuronowy. Correct, odczyty Candidate, deduplikacja oraz wznowienie korzystają z aktywnego zakresu.
+
+Po przerwaniu zapisu proces nadrzędny wznawia po ostatnim zatwierdzonym ID workera. Po zakończonym zapisie może aktywować generację z rejestru także bez pliku bazy workera, jeśli zachował się sprawdzony deskryptor i wynik. Przed aktywacją ponownie sprawdza konfigurację, topologię, granicę wejścia, Correct i poprzednie modele. Przygotowanie nadal zapisuje cały zestaw doświadczeń dla nowej generacji.

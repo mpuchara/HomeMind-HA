@@ -80,7 +80,7 @@ def _real_origin_counts(store, journal, agent_id):
     with store.conn() as c:
         rows = c.execute(
             """SELECT h.target_history_id,e.entity_id,e.ts
-               FROM historical_experiences h JOIN entity_history e ON e.id=h.target_history_id
+               FROM active_historical_experiences h JOIN entity_history e ON e.id=h.target_history_id
                WHERE h.agent_id=?""",
             (str(agent_id),),
         ).fetchall()

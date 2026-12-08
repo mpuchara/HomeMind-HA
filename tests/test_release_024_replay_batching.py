@@ -1,6 +1,7 @@
+import sqlite3
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import storage
@@ -89,6 +90,23 @@ class HistoricalExperienceBatchTests(unittest.TestCase):
         self.assertEqual(rows[0]["target_history_id"], 7)
         self.assertEqual(rows[0]["features"], {1: .25})
 
+    def test_existing_experience_ids_and_sequence_survive_schema_migration(self):
+        path = Path(self.temp.name) / "legacy.db"
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("""CREATE TABLE historical_experiences (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL,
+                target_history_id INTEGER NOT NULL, created_at TEXT NOT NULL,
+                action_index INTEGER NOT NULL, action_value REAL NOT NULL, reward REAL NOT NULL,
+                dwell_seconds REAL NOT NULL, features_json TEXT NOT NULL, user_id TEXT,
+                UNIQUE(agent_id,target_history_id))""")
+            conn.execute("""INSERT INTO historical_experiences VALUES(
+                7,'a',1,'2026-12-01',0,0.,1.,30.,'{"0":1.0}',NULL)""")
+            conn.execute("UPDATE sqlite_sequence SET seq=100 WHERE name='historical_experiences'")
+        migrated = storage.Store(path)
+        self.assertEqual(migrated.list_historical_experiences("a")[0]["id"], 7)
+        self.assertEqual(migrated.add_historical_experiences_batch(self.rows(start=2, count=1)), 1)
+        self.assertEqual([row["id"] for row in migrated.list_historical_experiences("a")], [101, 7])
+
 
 class Release024SourceContractTests(unittest.TestCase):
     def source(self, name):
@@ -119,7 +137,7 @@ class Release024SourceContractTests(unittest.TestCase):
         self.assertIn("saved_models =", source)
         self.assertIn("screen_agents = [", source)
         self.assertIn('"*" in set(a.get("input_entities") or ["*"])', source)
-        self.assertIn("if screening_required else ()", source)
+        self.assertIn("screening_rows = ()", source)
         self.assertIn("STORE.archive_iter(", source)
         self.assertIn("screening_last_signature", source)
         self.assertIn("persisted feature schema reused", source)

@@ -24,3 +24,5 @@ CausalHomeStatistics korzysta z połączenia read-only na czas fragmentu trening
 Selekcja cech, ocena kontekstu i odcisk zakresu wznowienia czytają główną bazę w trybie read-only. Test z pominięciem ładunku historycznego zachowuje istniejące transakcje prywatnej bazy dla konfiguracji i wyników, w tym publikację przez proces nadrzędny.
 
 W trybie shared_verified worker zapisuje w prywatnej bazie kursory walidacji i wyniki treningu. Przygotowanie czyta ładunek historyczny w trybie read-only i nie zapisuje go w prywatnej bazie. Ścieżka odzyskiwania zapisuje dane według własnych kursorów. Proces nadrzędny nadal zatwierdza publikację modelu.
+
+Proces nadrzędny zapisuje doświadczenia przygotowywanej generacji w transakcjach do 128 rekordów z limitem szacowanego ładunku 2 MiB. Większy pojedynczy rekord ma osobną porcję. Stronę z pliku workera odczytuje przed wejściem pod blokadę zapisu. Transakcja aktywacji zmienia wskaźnik, model, cykl życia i potwierdzenie publikacji. Retencja pomija aktywnie przygotowywane wyniki.

@@ -16,6 +16,7 @@ import sqlite3
 import time
 
 from history_recovery import CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint, correct_predicate
+from model_generations import ACTIVE_EXPERIENCE, active_experience_generation, install_active_experience_view
 from sqlite_background import is_sqlite_corruption, is_sqlite_busy
 from training_budget import TRAINING_BUDGET
 from training_snapshot import CONTEXT_CHECKPOINTS, HISTORY_EVENTS, REPLAY_PAYLOAD_TABLES, TrainingInputChanged, archive_entity_snapshot, shared_history_page
@@ -573,10 +574,15 @@ class Preparation:
             if self.rebuild and name in ('rl_models','historical_experiences'):
                 return None  # a rebuild clears these only inside the generation
             if 'agent_id' in columns and ids:
+                if name == 'historical_experiences':
+                    active = active_experience_generation(self.dst, self.agent_id)
+                    return 'agent_id=? AND generation_id=?', (self.agent_id, active), 'selected_agent_generation'
                 if name in ('rl_models','historical_experiences','tiny_mlp_shadow_models'):
                     return 'agent_id=?',(self.agent_id,),'selected_agent'
                 return f'agent_id IN ({marks})',ids,'agent_family'
             if self.agent_id is None:
+                if name == 'historical_experiences':
+                    return f'generation_id={ACTIVE_EXPERIENCE}', (), 'active_generations'
                 return '',(),'legacy_fixture_scope'
             # No guessing a relation: keep schema, do not silently mis-scope Correct.
             if name in CORRECT_TABLES:
@@ -854,6 +860,7 @@ class Preparation:
                 self.dst.execute('CREATE TABLE __training_source_schema(id INTEGER PRIMARY KEY,payload TEXT NOT NULL)')
                 self.dst.execute('INSERT INTO __training_source_schema VALUES(1,?)',(json.dumps(self.state['source_schema']),))
                 self.save()
+            install_active_experience_view(self.dst)
             from training_snapshot import validate
             # A bounded initial transaction captures mutable controller/context
             # metadata together. Large immutable prefixes use persisted fences.

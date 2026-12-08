@@ -1349,11 +1349,209 @@ def preparation_progress_token(preparation):
     return (preparation.get('query_key'), preparation.get('current_cursor'), preparation.get('copy_strategy'))
 
 
+def _validate_completed_worker_context(history, store, job, result):
+    agent_id = job['agent_id']
+    if result.get("job_id") != job["job_id"]:
+        raise RuntimeError("isolated training result job id mismatch")
+
+    current_agent = store.get_agent_config(agent_id)
+    if agent_config_fingerprint(current_agent) != job["agent_fingerprint"]:
+        raise StaleTrainingJob(
+            "agent configuration changed while isolated training was running",
+            preserve_lifecycle=True,
+        )
+    current_state, current_registry, _ = _snapshot_parent_context(history, agent_id)
+
+    expected_options = job.get("options_fingerprint")
+    if expected_options is None:
+        expected_options = training_options_fingerprint(
+            job.get("options") or dict(OPTIONS)
+        )
+    current_options = training_options_fingerprint(dict(OPTIONS))
+    if current_options != expected_options:
+        raise StaleTrainingJob(
+            "training-semantic options changed while isolated training was running",
+            preserve_lifecycle=False,
+        )
+
+    # Long Pi training jobs routinely overlap harmless HA Entity Registry refreshes.
+    # Validate only topology that can affect the model actually produced by this
+    # worker, plus device siblings used by controllable-context exclusion.
+    model_after = result.get('generation_model') or store.get_model(agent_id) or {}
+    schema_item_after = result.get("schema_cache_item") or {}
+    neural_artifact = (
+        (dict(result.get("neural_training_artifacts") or {})).get(agent_id)
+        or {}
+    )
+    relevant_entities = training_relevant_entities(
+        current_agent,
+        model=model_after,
+        schema_item=schema_item_after,
+        neural_artifact=neural_artifact,
+    )
+    if relevant_entities and "state_map" in job and "entity_registry" in job:
+        scope = _expand_topology_scope(
+            relevant_entities, job.get("entity_registry"), current_registry
+        )
+        before_topology = runtime_topology_fingerprint(
+            job.get("state_map"), job.get("entity_registry"), scope
+        )
+        after_topology = runtime_topology_fingerprint(
+            current_state, current_registry, scope
+        )
+        changed_entities = topology_changed_entities(
+            job.get("state_map"), job.get("entity_registry"),
+            current_state, current_registry, scope,
+        )
+        history.training_process_status["context_validation"] = {
+            "mode": "selected_entities_plus_device_siblings",
+            "relevant_entities": len(relevant_entities),
+            "scope_entities": len(scope),
+            "changed_entities": changed_entities[:32],
+            "unrelated_registry_refreshes_tolerated": True,
+        }
+        if before_topology != after_topology:
+            detail = ",".join(changed_entities[:8]) or "unknown"
+            raise StaleTrainingJob(
+                "training-relevant topology changed while isolated training was "
+                f"running: {detail}",
+                preserve_lifecycle=False,
+            )
+    else:
+        # Compatibility fallback for hand-built/legacy descriptors that do not carry
+        # the snapshot needed for scoped validation.
+        current_context = runtime_context_fingerprint(
+            current_state, current_registry, dict(OPTIONS)
+        )
+        if current_context != job["context_fingerprint"]:
+            raise StaleTrainingJob(
+                "runtime topology/options changed while isolated training was running",
+                preserve_lifecycle=False,
+            )
+
+
+def _publish_completed_generation(history, store, job, result):
+    agent_id = job['agent_id']
+    from history_recovery import publish_generation
+    from storage_budget import run_storage_write
+    from sqlite_background import background_sqlite
+    publish_stop = getattr(history, 'stop_event', threading.Event())
+    publish_cancel = getattr(history, 'job_cancel_event', None)
+
+    def publication_cancelled():
+        return publish_stop.is_set() or (publish_cancel is not None and publish_cancel.is_set())
+
+    def publish_once():
+        # The transaction rolls back on BUSY. Release Store.lock before
+        # backoff; do not rerun the already successful training.
+        with background_sqlite(store, retryable=False):
+            return publish_generation(store,result['generation_path'],agent_id,
+                job['agent_fingerprint'],agent_config_fingerprint,job_id=job['job_id'],
+                publication_token=(result.get('history_recovery') or {}).get('publication_token'),
+                cancelled=publication_cancelled,
+                before_activation=lambda: _validate_completed_worker_context(history, store, job, result))
+    run_storage_write(store,publish_once,
+        publish_stop, publish_cancel,
+        busy_timeout=90.)
+    neural_service = getattr(history.engine,'tiny_mlp_shadow',None)
+    if neural_service is not None and callable(getattr(neural_service,'invalidate',None)):
+        neural_service.invalidate(agent_id)
+    history.training_process_status['history_recovery'] = result.get('history_recovery')
+    recovery = result.get('history_recovery') or {}
+    if recovery.get('gaps'):
+        store.event(agent_id,'warning','training_partial_history',
+            'Training used synchronized trustworthy intervals; missing record count is unknown', recovery.get('quality'))
+    if recovery.get('sqlite_errorcode') is not None:
+        store.event(agent_id,'warning','training_corruption_detected',
+            'Local archive corruption isolated in the training generation', recovery)
+    for gap in list(recovery.get('gaps') or ())[:16]:
+        store.event(agent_id,'warning','training_history_range_skipped',
+            'Untrusted history excluded from replay', gap)
+    store.event(agent_id, 'warning' if recovery.get('gaps') else 'info',
+                'training_completed_with_gaps' if recovery.get('gaps') else 'training_history_recovered',
+                'Training generation committed atomically', recovery)
+
+
+def _retained_worker_result(store, job, job_path):
+    """Recognize the same completed worker artifact after a parent restart."""
+    descriptor = _read_json(job_path, None)
+    if not isinstance(descriptor, dict) or descriptor.get("checksum") != descriptor_checksum(descriptor):
+        return None
+    identity = (
+        "job_id", "agent_id", "agent_fingerprint", "app_version", "training_revision", "result_path",
+        "context_fingerprint", "options_fingerprint", "state_map", "entity_registry",
+        "automation_infos", "train_kwargs", "sequence_chunks", "start_ts", "end_ts",
+    )
+    if any(descriptor.get(key) != job.get(key) for key in identity):
+        return None
+    result = _read_json(job["result_path"], None)
+    if (not isinstance(result, dict) or result.get("ok") is not True
+            or result.get("format") != RESULT_FORMAT or result.get("version") != RESULT_VERSION
+            or result.get("job_id") != job["job_id"]):
+        return None
+    generation = _generation_path(job)
+    if (not result.get("generation_path") or Path(result["generation_path"]).resolve() != generation
+            or generation.is_symlink()):
+        return None
+    from contextlib import closing
+    from archive_reads import archive_read_snapshot, open_archive_reader
+    from history_recovery import RecoveryUnavailable, staged_generation_matches
+
+    token = (result.get("history_recovery") or {}).get("publication_token")
+    if not generation.is_file():
+        return result if staged_generation_matches(
+            store, job["agent_id"], job["job_id"], token, result.get("generation_model"),
+        ) else None
+    with closing(open_archive_reader(generation)) as reader, archive_read_snapshot(reader):
+        manifest = json.loads(reader.execute("SELECT payload FROM recovery_manifest").fetchone()[0])
+        model = reader.execute(
+            "SELECT model_json FROM rl_models WHERE agent_id=?", (job["agent_id"],),
+        ).fetchone()
+    if (not token or token != manifest.get("publication_token")
+            or manifest["status"] != "TRAINED" or manifest.get("agent_id") != job["agent_id"]
+            or model is None or json.loads(model[0]) != result.get("generation_model")):
+        raise RecoveryUnavailable("Retained worker result does not match the saved generation")
+    return result
+
+
+def _remove_worker_generation(job):
+    generation = _generation_path(job)
+    if generation.parent.parent != Path(job['result_path']).resolve().parent:
+        return
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        try:
+            Path(str(generation) + suffix).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _publish_retained_worker_result(history, store, job, result):
+    _validate_completed_worker_context(history, store, job, result)
+    _publish_completed_generation(history, store, job, result)
+    aid = job["agent_id"]
+    history.engine.models.pop(aid, None)
+    if isinstance(result.get("context_relevance"), dict):
+        history.engine.context_relevance[aid] = result["context_relevance"]
+    if isinstance(result.get("schema_cache_item"), dict) and result["schema_cache_item"]:
+        history.training_schema_cache[aid] = result["schema_cache_item"]
+    history.temporal_replay_stats = dict(result.get("temporal_replay") or {})
+    history.training_phase_timings = dict(result.get("training_phase_timings") or {})
+    history.engine.agent_index_at = 0.0
+    history.engine.agent_index_revision = -1
+    history.engine.wake_event.set()
+    history.training_process_status.update(state="complete", resumed_publication=True)
+    _remove_worker_generation(job)
+    return int(result.get("return_value") or 0)
+
+
 def _run_isolated_training_attempt(history,start_ts,end_ts,job,job_path):
     from storage import STORE
     from training_snapshot import protect_training_inputs
     if job.get('training_generation'):
         with protect_training_inputs(STORE, str(job['agent_id'])):
+            result = _retained_worker_result(STORE, job, job_path)
+            if result is not None:
+                return _publish_retained_worker_result(history, STORE, job, result)
             return _run_isolated_training_attempt_impl(history,start_ts,end_ts,job,job_path)
     return _run_isolated_training_attempt_impl(history,start_ts,end_ts,job,job_path)
 
@@ -1489,6 +1687,8 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
     preparation_log_stage = None
     cancelled = False
     memory_exceeded = False
+    preserve_generation = False
+    result = None
     history.training_process_status = {
         "enabled": True,
         "state": "running",
@@ -1670,114 +1870,9 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
             raise RuntimeError(
                 detail or f"isolated training worker exited with code {return_code}"
             )
-        if result.get("job_id") != job["job_id"]:
-            raise RuntimeError("isolated training result job id mismatch")
-
-        current_agent = STORE.get_agent_config(agent_id)
-        if agent_config_fingerprint(current_agent) != job["agent_fingerprint"]:
-            raise StaleTrainingJob(
-                "agent configuration changed while isolated training was running",
-                preserve_lifecycle=True,
-            )
-        current_state, current_registry, _ = _snapshot_parent_context(history, agent_id)
-
-        expected_options = job.get("options_fingerprint")
-        if expected_options is None:
-            expected_options = training_options_fingerprint(
-                job.get("options") or dict(OPTIONS)
-            )
-        current_options = training_options_fingerprint(dict(OPTIONS))
-        if current_options != expected_options:
-            raise StaleTrainingJob(
-                "training-semantic options changed while isolated training was running",
-                preserve_lifecycle=False,
-            )
-
-        # Long Pi training jobs routinely overlap harmless HA Entity Registry refreshes.
-        # Validate only topology that can affect the model actually produced by this
-        # worker, plus device siblings used by controllable-context exclusion.
-        model_after = result.get('generation_model') or STORE.get_model(agent_id) or {}
-        schema_item_after = result.get("schema_cache_item") or {}
-        neural_artifact = (
-            (dict(result.get("neural_training_artifacts") or {})).get(agent_id)
-            or {}
-        )
-        relevant_entities = training_relevant_entities(
-            current_agent,
-            model=model_after,
-            schema_item=schema_item_after,
-            neural_artifact=neural_artifact,
-        )
-        if relevant_entities and "state_map" in job and "entity_registry" in job:
-            scope = _expand_topology_scope(
-                relevant_entities, job.get("entity_registry"), current_registry
-            )
-            before_topology = runtime_topology_fingerprint(
-                job.get("state_map"), job.get("entity_registry"), scope
-            )
-            after_topology = runtime_topology_fingerprint(
-                current_state, current_registry, scope
-            )
-            changed_entities = topology_changed_entities(
-                job.get("state_map"), job.get("entity_registry"),
-                current_state, current_registry, scope,
-            )
-            history.training_process_status["context_validation"] = {
-                "mode": "selected_entities_plus_device_siblings",
-                "relevant_entities": len(relevant_entities),
-                "scope_entities": len(scope),
-                "changed_entities": changed_entities[:32],
-                "unrelated_registry_refreshes_tolerated": True,
-            }
-            if before_topology != after_topology:
-                detail = ",".join(changed_entities[:8]) or "unknown"
-                raise StaleTrainingJob(
-                    "training-relevant topology changed while isolated training was "
-                    f"running: {detail}",
-                    preserve_lifecycle=False,
-                )
-        else:
-            # Compatibility fallback for hand-built/legacy descriptors that do not carry
-            # the snapshot needed for scoped validation.
-            current_context = runtime_context_fingerprint(
-                current_state, current_registry, dict(OPTIONS)
-            )
-            if current_context != job["context_fingerprint"]:
-                raise StaleTrainingJob(
-                    "runtime topology/options changed while isolated training was running",
-                    preserve_lifecycle=False,
-                )
-
+        _validate_completed_worker_context(history, STORE, job, result)
         if result.get('generation_path'):
-            from history_recovery import publish_generation
-            from storage_budget import run_storage_write
-            from sqlite_background import background_sqlite
-            def publish_once():
-                # The transaction rolls back on BUSY. Release Store.lock before
-                # backoff; do not rerun the already successful training.
-                with background_sqlite(STORE, retryable=False):
-                    return publish_generation(STORE,result['generation_path'],agent_id,
-                        job['agent_fingerprint'],agent_config_fingerprint,job_id=job['job_id'])
-            run_storage_write(STORE,publish_once,
-                getattr(history,'stop_event',threading.Event()),getattr(history,'job_cancel_event',None),
-                busy_timeout=90.)
-            neural_service = getattr(history.engine,'tiny_mlp_shadow',None)
-            if neural_service is not None and callable(getattr(neural_service,'invalidate',None)):
-                neural_service.invalidate(agent_id)
-            history.training_process_status['history_recovery'] = result.get('history_recovery')
-            recovery = result.get('history_recovery') or {}
-            if recovery.get('gaps'):
-                STORE.event(agent_id,'warning','training_partial_history',
-                    'Training used synchronized trustworthy intervals; missing record count is unknown', recovery.get('quality'))
-            if recovery.get('sqlite_errorcode') is not None:
-                STORE.event(agent_id,'warning','training_corruption_detected',
-                    'Local archive corruption isolated in the training generation', recovery)
-            for gap in list(recovery.get('gaps') or ())[:16]:
-                STORE.event(agent_id,'warning','training_history_range_skipped',
-                    'Untrusted history excluded from replay', gap)
-            STORE.event(agent_id, 'warning' if recovery.get('gaps') else 'info',
-                        'training_completed_with_gaps' if recovery.get('gaps') else 'training_history_recovered',
-                        'Training generation committed atomically', recovery)
+            _publish_completed_generation(history, STORE, job, result)
 
         # Child writes are durable, but all parent runtime caches are process-local.
         history.engine.models.pop(agent_id, None)
@@ -1878,6 +1973,8 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
         }
         return int(result.get("return_value") or 0)
     except Exception as exc:
+        preserve_generation = bool(isinstance(exc, StoragePressure) and isinstance(result, dict)
+                                   and result.get("ok") is True and result.get("generation_path"))
         rollback_agent = agent_before
         rollback_model = model_before
         rollback_neural = neural_before
@@ -1926,15 +2023,9 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
         if log_writer is not None and process.poll() is not None:
             log_writer.join(1)
         history.active_training_process = None
-        if job.get('training_generation') and process.poll() is not None:
-            generation = _generation_path(job)
+        if job.get('training_generation') and process.poll() is not None and not preserve_generation:
             # Only this job's disposable generation is removed, never source DB/WAL.
-            if generation.parent.parent == Path(job['result_path']).resolve().parent:
-                for suffix in ('','-wal','-shm','-journal'):
-                    try:
-                        Path(str(generation)+suffix).unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            _remove_worker_generation(job)
 
 
 class TrainingWorkerEngine:
@@ -2455,7 +2546,7 @@ def _worker_main(job, transport):
             from history_recovery import RecoveryUnavailable
             model = STORE.get_model(aid)
             with STORE.conn() as conn:
-                experiences = conn.execute('SELECT COUNT(*) FROM historical_experiences WHERE agent_id=?', (aid,)).fetchone()[0]
+                experiences = conn.execute('SELECT COUNT(*) FROM active_historical_experiences WHERE agent_id=?', (aid,)).fetchone()[0]
             trained_agent = STORE.get_agent_config(aid)
             result["history_quality"] = dict(
                 saved_model=bool(model), persisted_experiences=experiences,
@@ -2474,6 +2565,7 @@ def _worker_main(job, transport):
             generation_report['quality'] = dict(experiences=experiences, benchmark_samples=trained_agent.get('benchmark_samples'),
                 segments=len(chunks), status='SUFFICIENT', skipped_records=None)
             generation_report['status'] = 'TRAINED'
+            generation_report['publication_token'] = uuid.uuid4().hex
             result.pop("history_quality")
             with STORE.conn() as conn:
                 conn.execute('UPDATE recovery_manifest SET payload=?', (json.dumps(generation_report),))

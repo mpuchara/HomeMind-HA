@@ -7,6 +7,12 @@ index; physical row order is never interpreted as chronological order.
 import json
 import hashlib
 import math
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+from archive_reads import archive_read_snapshot, open_archive_reader
+from model_generations import active_experience_generation, stage_experiences
 
 CONTRACT = "training-history-generation-v2"
 CORRECT_TABLES = ('rl_feedback', 'teaching_labels', 'teaching_rl_labels',
@@ -97,72 +103,193 @@ def generation_already_published(store, agent_id, job_id):
     if not job_id:
         return False
     with store.conn() as conn:
-        return bool(
-            conn.execute("SELECT 1 FROM sqlite_master WHERE name='__training_published_jobs'").fetchone()
+        return _publication_receipt(conn, agent_id, job_id)
+
+
+def _publication_receipt(conn, agent_id, job_id):
+    if not job_id:
+        return False
+    return bool(
+        conn.execute("""SELECT 1 FROM training_model_generations
+                     WHERE agent_id=? AND job_id=? AND status IN ('active','previous') LIMIT 1""",
+                     (agent_id, job_id)).fetchone()
+        or (conn.execute("SELECT 1 FROM sqlite_master WHERE name='__training_published_jobs'").fetchone()
             and conn.execute('SELECT 1 FROM __training_published_jobs WHERE agent_id=? AND job_id=?',
-                             (agent_id, job_id)).fetchone()
-        )
+                             (agent_id, job_id)).fetchone())
+    )
 
 
-def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint, *, job_id=None):
-    """Publish policy, experiences, cursor, benchmark and neural record in ONE WAL transaction.
+def _validate_publication(store, conn, manifest, agent_id, expected_fingerprint, fingerprint):
+    current_row = conn.execute('SELECT * FROM agents WHERE id=?', (agent_id,)).fetchone()
+    current = store._agent_dict(current_row) if current_row is not None else None
+    if current is None or fingerprint(current) != expected_fingerprint:
+        raise RecoveryUnavailable("Agent changed before atomic publication")
+    if manifest.get("agent_id") not in (None, agent_id):
+        raise RecoveryUnavailable("Training generation belongs to a different agent")
+    boundary = (manifest.get('snapshot_lifecycle') or {}).get('boundary')
+    if boundary:
+        from training_snapshot import validate
 
-    Correct/config/candidates/other agents are never replaced by stale worker copies.
-    Metadata write corruption aborts the transaction; source repair is a separate task.
-    """
+        validate(conn, boundary)
+    if correct_fingerprint(conn, manifest.get('correct_agent_ids')) != manifest.get('correct_fingerprint'):
+        raise RecoveryUnavailable('Correct changed during training; previous model retained, retry with new labels')
+    previous_model = conn.execute('SELECT model_json FROM rl_models WHERE agent_id=?', (agent_id,)).fetchone()
+    current_digest = hashlib.sha256(previous_model[0].encode()).hexdigest() if previous_model else None
+    if manifest.get('agent_id') and current_digest != manifest.get('model_fingerprint'):
+        raise RecoveryUnavailable('Live model changed during training; previous state retained, retry required')
+    previous_neural = conn.execute('SELECT * FROM tiny_mlp_shadow_models WHERE agent_id=?', (agent_id,)).fetchone()
+    if 'neural_fingerprint' in manifest:
+        digest = hashlib.sha256(json.dumps(tuple(previous_neural), default=str).encode()).hexdigest() if previous_neural else None
+        if digest != manifest['neural_fingerprint']:
+            raise RecoveryUnavailable('Live neural model changed during training; previous state retained')
+    return current, previous_model, previous_neural
+
+
+def _result_generation_id(agent_id, job_id, token):
+    return hashlib.sha256(json.dumps([agent_id, job_id, token]).encode()).hexdigest()
+
+
+def staged_generation_matches(store, agent_id, job_id, token, model):
+    if not job_id or not token or not isinstance(model, dict):
+        return False
+    with store.conn() as conn:
+        row = conn.execute(
+            """SELECT model_json FROM training_model_generations
+               WHERE generation_id=? AND agent_id=? AND job_id=? AND status='ready'""",
+            (_result_generation_id(agent_id, job_id, token), agent_id, job_id),
+        ).fetchone()
+    return row is not None and json.loads(row[0]) == model
+
+
+def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint, *, job_id=None,
+                       publication_token=None, cancelled=lambda: False, before_activation=None):
+    """Stage historical experiences in short transactions, then switch the active model atomically."""
     from tiny_mlp_shadow import ensure_tables
+
+    if generation_already_published(store, agent_id, job_id):
+        return
     ensure_tables(store)
     with store.lock, store.conn() as conn:
         conn.execute('CREATE TABLE IF NOT EXISTS training_generation_backup(agent_id TEXT PRIMARY KEY,agent_json TEXT,model_json TEXT,neural_json TEXT)')
         if job_id:
             conn.execute('CREATE TABLE IF NOT EXISTS __training_published_jobs ('
                          'agent_id TEXT PRIMARY KEY, job_id TEXT NOT NULL)')
-    with store.lock, store.conn() as conn:
-        conn.execute("ATTACH DATABASE ? AS trained", (str(path),))
-        conn.execute("BEGIN IMMEDIATE")
-        if job_id and conn.execute('SELECT 1 FROM __training_published_jobs WHERE agent_id=? AND job_id=?',
-                                   (agent_id, job_id)).fetchone():
-            return
-        current = store.get_agent_config(agent_id)
-        if fingerprint(current) != expected_fingerprint:
-            raise RecoveryUnavailable("Agent changed before atomic publication")
-        manifest = json.loads(conn.execute("SELECT payload FROM trained.recovery_manifest").fetchone()[0])
+    if not Path(path).is_file() and job_id and publication_token:
+        if before_activation is not None:
+            before_activation()
+        return _activate_generation(
+            store, agent_id, expected_fingerprint, fingerprint,
+            _result_generation_id(agent_id, job_id, publication_token), job_id, cancelled,
+        )
+    with closing(open_archive_reader(path)) as trained, archive_read_snapshot(trained):
+        manifest = json.loads(trained.execute("SELECT payload FROM recovery_manifest").fetchone()[0])
         if manifest['status'] != 'TRAINED':
             raise RecoveryUnavailable("Incomplete training generation")
-        boundary=(manifest.get('snapshot_lifecycle') or {}).get('boundary')
-        if boundary:
-            from training_snapshot import validate
-            validate(conn,boundary)
-        if correct_fingerprint(conn, manifest.get('correct_agent_ids')) != manifest.get('correct_fingerprint'):
-            raise RecoveryUnavailable('Correct changed during training; previous model retained, retry with new labels')
-        previous_model = conn.execute('SELECT model_json FROM rl_models WHERE agent_id=?', (agent_id,)).fetchone()
-        current_digest = hashlib.sha256(previous_model[0].encode()).hexdigest() if previous_model else None
-        if manifest.get('agent_id') and current_digest != manifest.get('model_fingerprint'):
-            raise RecoveryUnavailable('Live model changed during training; previous state retained, retry required')
-        previous_neural = conn.execute('SELECT * FROM tiny_mlp_shadow_models WHERE agent_id=?', (agent_id,)).fetchone()
-        if 'neural_fingerprint' in manifest:
-            digest=hashlib.sha256(json.dumps(tuple(previous_neural),default=str).encode()).hexdigest() if previous_neural else None
-            if digest!=manifest['neural_fingerprint']:
-                raise RecoveryUnavailable('Live neural model changed during training; previous state retained')
-        conn.execute('INSERT OR REPLACE INTO training_generation_backup VALUES(?,?,?,?)', (agent_id,json.dumps(current),
-            previous_model[0] if previous_model else None,json.dumps(dict(previous_neural)) if previous_neural else None))
-        row = conn.execute("SELECT model_json FROM trained.rl_models WHERE agent_id=?", (agent_id,)).fetchone()
-        if row is None:
-            raise RecoveryUnavailable("No saved trained model; previous model retained")
-        model = json.loads(row[0])
-        conn.execute("DELETE FROM historical_experiences WHERE agent_id=?", (agent_id,))
-        columns = [r[1] for r in conn.execute('PRAGMA table_info(historical_experiences)') if r[1] != 'id']
-        names = ','.join(map(quote, columns))
-        conn.execute(f"INSERT INTO historical_experiences ({names}) SELECT {names} FROM trained.historical_experiences WHERE agent_id=? ORDER BY id", (agent_id,))
-        model['_history_watermark'] = conn.execute("SELECT COALESCE(MAX(id),0) FROM historical_experiences WHERE agent_id=?", (agent_id,)).fetchone()[0]
-        conn.execute("INSERT OR REPLACE INTO rl_models SELECT agent_id,?,updated_at FROM trained.rl_models WHERE agent_id=?", (json.dumps(model), agent_id))
-        values = conn.execute('SELECT '+','.join(LIFECYCLE_COLUMNS)+' FROM trained.agents WHERE id=?', (agent_id,)).fetchone()
-        conn.execute('UPDATE agents SET '+','.join(x+'=?' for x in LIFECYCLE_COLUMNS)+' WHERE id=?', (*values, agent_id))
-        if conn.execute("SELECT 1 FROM trained.sqlite_master WHERE name='tiny_mlp_shadow_models'").fetchone():
+        if publication_token and manifest.get("publication_token") != publication_token:
+            raise RecoveryUnavailable("Worker result and generation identity differ")
+        with store.conn() as conn, archive_read_snapshot(conn):
+            if _publication_receipt(conn, agent_id, job_id):
+                return
+            _validate_publication(store, conn, manifest, agent_id, expected_fingerprint, fingerprint)
+            base_generation = active_experience_generation(conn, agent_id)
+
+        model_row = trained.execute(
+            "SELECT model_json,updated_at FROM rl_models WHERE agent_id=?", (agent_id,),
+        ).fetchone()
+        lifecycle = trained.execute(
+            'SELECT '+','.join(LIFECYCLE_COLUMNS)+' FROM agents WHERE id=?', (agent_id,),
+        ).fetchone()
+        if model_row is None or lifecycle is None:
+            raise RecoveryUnavailable("No saved trained model or lifecycle; previous model retained")
+        model = json.loads(model_row["model_json"])
+        expected_count, source_watermark = trained.execute(
+            "SELECT COUNT(*),COALESCE(MAX(id),0) FROM active_historical_experiences WHERE agent_id=?", (agent_id,),
+        ).fetchone()
+        if '_history_watermark' in model and model['_history_watermark'] != source_watermark:
+            raise RecoveryUnavailable("Trained model does not cover the staged experiences")
+        neural = None
+        neural_available = trained.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='tiny_mlp_shadow_models' AND type='table'"
+        ).fetchone() is not None
+        if neural_available:
+            neural = trained.execute("SELECT * FROM tiny_mlp_shadow_models WHERE agent_id=?", (agent_id,)).fetchone()
+        neural_json = json.dumps(dict(neural)) if neural is not None else None
+        token = manifest.get("publication_token") or uuid.uuid4().hex
+        generation_id = _result_generation_id(agent_id, job_id, token)
+        publication = dict(
+            manifest={key: manifest[key] for key in ("agent_id", "snapshot_lifecycle", "correct_agent_ids",
+                       "correct_fingerprint", "model_fingerprint", "neural_fingerprint") if key in manifest},
+            expected_fingerprint=expected_fingerprint, expected_count=expected_count,
+            source_watermark=source_watermark, updated_at=model_row["updated_at"],
+            neural_available=neural_available,
+        )
+        try:
+            stage_experiences(store, trained, agent_id, generation_id, job_id, base_generation,
+                              model_row["model_json"], json.dumps(tuple(lifecycle)), neural_json,
+                              json.dumps(publication),
+                              cancelled=cancelled)
+        except RecoveryUnavailable:
+            if generation_already_published(store, agent_id, job_id):
+                return
+            raise
+
+    if before_activation is not None:
+        before_activation()
+    _activate_generation(store, agent_id, expected_fingerprint, fingerprint, generation_id, job_id, cancelled)
+
+
+def _activate_generation(store, agent_id, expected_fingerprint, fingerprint, generation_id, job_id, cancelled):
+    from training_snapshot import release_training_windows
+
+    with store.lock, store.conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _publication_receipt(conn, agent_id, job_id):
+            return
+        if cancelled():
+            raise InterruptedError("Training generation activation cancelled")
+        staged = conn.execute(
+            "SELECT * FROM training_model_generations WHERE generation_id=? AND agent_id=?",
+            (generation_id, agent_id),
+        ).fetchone()
+        if staged is None or staged["status"] != "ready" or staged["job_id"] != job_id:
+            raise RecoveryUnavailable("Incomplete staged experiences; previous model retained")
+        publication = json.loads(staged["publication_json"])
+        if (publication["expected_fingerprint"] != expected_fingerprint
+                or publication["expected_count"] != staged["experience_count"]
+                or publication["source_watermark"] != staged["source_cursor"]):
+            raise RecoveryUnavailable("Staged experience evidence does not match the worker result")
+        if active_experience_generation(conn, agent_id) != staged["base_generation"]:
+            raise RecoveryUnavailable("Active experience generation changed before publication")
+        manifest = publication["manifest"]
+        current, previous_model, previous_neural = _validate_publication(
+            store, conn, manifest, agent_id, expected_fingerprint, fingerprint,
+        )
+        conn.execute('INSERT OR REPLACE INTO training_generation_backup VALUES(?,?,?,?)', (
+            agent_id, json.dumps(current), previous_model[0] if previous_model else None,
+            json.dumps(dict(previous_neural)) if previous_neural else None,
+        ))
+        model = json.loads(staged["model_json"])
+        model['_history_watermark'] = staged["watermark"]
+        encoded = json.dumps(model)
+        conn.execute("INSERT OR REPLACE INTO rl_models(agent_id,model_json,updated_at) VALUES(?,?,?)",
+                     (agent_id, encoded, publication["updated_at"]))
+        values = json.loads(staged["lifecycle_json"])
+        conn.execute('UPDATE agents SET training_experience_generation=?,'
+                     + ','.join(column+'=?' for column in LIFECYCLE_COLUMNS)+' WHERE id=?',
+                     (generation_id, *values, agent_id))
+        if publication["neural_available"]:
             conn.execute("DELETE FROM tiny_mlp_shadow_models WHERE agent_id=?", (agent_id,))
-            conn.execute("INSERT INTO tiny_mlp_shadow_models SELECT * FROM trained.tiny_mlp_shadow_models WHERE agent_id=?", (agent_id,))
-        from training_snapshot import release_training_windows
-        release_training_windows(conn, boundary)
+            if staged["neural_json"] is not None:
+                neural_payload = json.loads(staged["neural_json"])
+                names = ",".join(map(quote, neural_payload))
+                placeholders = ",".join("?" for _ in neural_payload)
+                conn.execute(f"INSERT INTO tiny_mlp_shadow_models ({names}) VALUES ({placeholders})",
+                             tuple(neural_payload.values()))
+        conn.execute("UPDATE training_model_generations SET status='previous' WHERE generation_id=? AND agent_id=?",
+                     (staged["base_generation"], agent_id))
+        conn.execute("UPDATE training_model_generations SET status='active', model_json=? WHERE generation_id=?",
+                     (encoded, generation_id))
+        release_training_windows(conn, (manifest.get('snapshot_lifecycle') or {}).get('boundary'))
         if job_id:
             conn.execute('INSERT OR REPLACE INTO __training_published_jobs VALUES(?,?)', (agent_id, job_id))
     store.touch_agent_index()

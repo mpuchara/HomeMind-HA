@@ -53,7 +53,7 @@ def _anchor_pool(manager, candidate, policy, teach_times):
     with manager.store.conn() as c:
         rows = [dict(r) for r in c.execute(
             """SELECT h.target_history_id,h.action_index,h.action_value,h.reward,h.features_json,e.ts
-               FROM historical_experiences h
+               FROM active_historical_experiences h
                LEFT JOIN entity_history e ON e.id=h.target_history_id
                WHERE h.agent_id=? AND h.reward>0 ORDER BY e.ts,h.id""",
             (str(candidate["id"]),),

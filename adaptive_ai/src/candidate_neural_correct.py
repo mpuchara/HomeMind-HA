@@ -283,7 +283,7 @@ def _experience_rows(store, agent_id, correction_times):
             for row in c.execute(
                 """
                 SELECT h.id,h.action_index,h.action_value,e.ts
-                FROM historical_experiences h
+                FROM active_historical_experiences h
                 JOIN entity_history e ON e.id=h.target_history_id
                 WHERE h.agent_id=? AND e.ts IS NOT NULL
                 ORDER BY h.id DESC LIMIT ?

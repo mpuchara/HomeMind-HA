@@ -202,13 +202,29 @@ class StorageRetention:
                     bound = (datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
                              if text_time else cutoff)
                     extra = ''
+                    parameters = (bound,)
                     if table == 'entity_history':
                         # One causal seed per entity is enough to reconstruct a
                         # state unchanged beyond the retained window at the replay boundary.
                         extra = ' AND EXISTS (SELECT 1 FROM entity_history newer WHERE newer.entity_id=entity_history.entity_id AND newer.ts>entity_history.ts AND newer.ts<?)'
+                        parameters = (bound, bound)
                     elif table == 'home_checkpoints':
                         extra = ' AND ts < (SELECT MAX(ts) FROM home_checkpoints WHERE ts<?)'
-                    parameters = (bound, bound) if extra else (bound,)
+                        parameters = (bound, bound)
+                    elif table == 'historical_experiences' and 'training_model_generations' in tables:
+                        c.execute("""UPDATE training_model_generations SET status='abandoned'
+                            WHERE generation_id IN (SELECT generation_id FROM training_model_generations
+                                WHERE status IN ('staging','ready') AND created_at<? LIMIT ?)""",
+                                  (cutoff, self.BATCH_ROWS))
+                        c.execute("""DELETE FROM training_model_generations WHERE generation_id IN (
+                            SELECT g.generation_id FROM training_model_generations g
+                            WHERE g.status IN ('abandoned','previous') AND g.created_at<?
+                            AND NOT EXISTS (SELECT 1 FROM historical_experiences h
+                                WHERE h.agent_id=g.agent_id AND h.generation_id=g.generation_id)
+                            LIMIT ?)""", (cutoff, self.BATCH_ROWS))
+                        extra = """ AND NOT EXISTS (SELECT 1 FROM training_model_generations pending
+                            WHERE pending.generation_id=historical_experiences.generation_id
+                            AND pending.status IN ('staging','ready'))"""
                     predicate = f'{expression} < '+('julianday(?)' if text_time else '?')+extra
                     removed = self._delete_batch(c, table, predicate, parameters, expression, tables)
                     deleted += removed

@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -299,7 +300,7 @@ class RealRecoveryTests(unittest.TestCase):
         self.store.add_historical_experience(agent['id'],1,0,0.,1.,30.,{0:1.})
         self.store.save_model(agent['id'],dict(version=11,marker='previous-approved'))
         before = self.store.get_model(agent['id'])
-        self.recover()
+        self.recover(agent_id=agent["id"])
         with patch.dict('os.environ', ADAPTIVE_AI_TRAINING_WORKER='1'):
             staged = Store(self.destination)
         staged.add_historical_experience(agent['id'],4000,1,1.,1.,30.,{0:1.})
@@ -308,6 +309,7 @@ class RealRecoveryTests(unittest.TestCase):
         with staged.conn() as conn:
             manifest = json.loads(conn.execute('SELECT payload FROM recovery_manifest').fetchone()[0])
             manifest['status'] = 'TRAINED'
+            manifest['publication_token'] = 'trained-fixture'
             conn.execute('UPDATE recovery_manifest SET payload=?',(json.dumps(manifest),))
         return agent,before
 
@@ -326,6 +328,153 @@ class RealRecoveryTests(unittest.TestCase):
         self.assertEqual(self.store.get_agent_config(agent['id'])['mode'],'shadow')
         with self.store.conn() as conn:
             self.assertEqual(json.loads(conn.execute('SELECT model_json FROM training_generation_backup').fetchone()[0]),before)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM historical_experiences WHERE agent_id=? AND generation_id=''",
+                (agent['id'],),
+            ).fetchone()[0], 1)
+
+    def test_interrupted_publication_resumes_staging_without_exposing_partial_rows(self):
+        import storage
+        import training_process as process
+        from settings import APP_VERSION, TRAINING_REVISION
+
+        agent, before = self._trained_generation()
+        aid = agent["id"]
+        with patch.dict('os.environ', ADAPTIVE_AI_TRAINING_WORKER='1'):
+            trained = Store(self.destination)
+        trained.add_historical_experiences_batch([
+            dict(agent_id=aid, target_history_id=5000 + index, action_index=1,
+                 action_value=1., reward=1., dwell_seconds=30., features={0: 1.})
+            for index in range(300)
+        ])
+        trained.save_model(aid, dict(version=11, marker='trained'))
+        with self.store.conn() as conn:
+            conn.execute("""CREATE TRIGGER stop_stage BEFORE INSERT ON historical_experiences
+                WHEN NEW.generation_id<>'' AND NEW.target_history_id=5150
+                BEGIN SELECT RAISE(ABORT,'interrupted page'); END""")
+        job = dict(job_id="resume-publication", agent_id=aid, agent_fingerprint=agent_config_fingerprint(agent),
+                   training_generation=True, app_version=APP_VERSION, training_revision=TRAINING_REVISION,
+                   result_path=str(self.root / "ready.result.json"),
+                   context_fingerprint=process.runtime_context_fingerprint({}, {}, dict(process.OPTIONS)))
+        job_path = self.root / "ready.job.json"
+        job["checksum"] = process.descriptor_checksum(job)
+        process._atomic_json(job_path, job)
+        generation_path = process._generation_path(job)
+        generation_path.parent.mkdir()
+        trained_model = trained.get_model(aid)
+        self.destination.replace(generation_path)
+        process._atomic_json(job["result_path"], dict(
+            ok=True, format=process.RESULT_FORMAT, version=process.RESULT_VERSION, job_id=job["job_id"],
+            generation_path=str(generation_path), generation_model=trained_model,
+            history_recovery={"publication_token": "trained-fixture"}, return_value=301,
+        ))
+        arguments = (self.store, generation_path, aid, agent_config_fingerprint(agent), agent_config_fingerprint)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'interrupted page'):
+            publish_generation(*arguments, job_id='resume-publication')
+        reopened = Store(self.source)
+        self.assertEqual(reopened.get_model(aid), before)
+        self.assertEqual([row["target_history_id"] for row in reopened.list_historical_experiences(aid)], [1])
+        with reopened.conn() as conn:
+            generation, count = conn.execute(
+                "SELECT generation_id,experience_count FROM training_model_generations WHERE status='staging'",
+            ).fetchone()
+            self.assertEqual(count, 128)
+            before_rows = [tuple(row) for row in conn.execute(
+                "SELECT id,target_history_id FROM historical_experiences WHERE generation_id=? ORDER BY id", (generation,),
+            )]
+            conn.execute('DROP TRIGGER stop_stage')
+            conn.execute("""CREATE TRIGGER stop_activation BEFORE UPDATE OF training_experience_generation ON agents
+                BEGIN SELECT RAISE(ABORT,'interrupted activation'); END""")
+        history = SimpleNamespace(training_process_status={}, training_schema_cache={},
+            engine=SimpleNamespace(models={}, context_relevance={}, wake_event=threading.Event()))
+        with (
+            patch.object(storage, "STORE", reopened),
+            patch.object(process, "_snapshot_parent_context", return_value=({}, {}, {})),
+            patch.object(process, "_run_isolated_training_attempt_impl") as start_worker,
+        ):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'interrupted activation'):
+                process._run_isolated_training_attempt(history, 900, 77000, job, job_path)
+            self.assertEqual(reopened.get_model(aid), before)
+            self.assertEqual([row["target_history_id"] for row in reopened.list_historical_experiences(aid)], [1])
+            with reopened.conn() as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT status,experience_count FROM training_model_generations WHERE generation_id=?",
+                    (generation,),
+                ).fetchone()[:], ("ready", 302))
+                conn.execute('DROP TRIGGER stop_activation')
+                conn.execute("""CREATE TRIGGER no_payload_insert_on_activation BEFORE INSERT ON historical_experiences
+                    BEGIN SELECT RAISE(ABORT,'activation wrote replay rows'); END""")
+                conn.execute("""CREATE TRIGGER no_payload_delete_on_activation BEFORE DELETE ON historical_experiences
+                    BEGIN SELECT RAISE(ABORT,'activation deleted replay rows'); END""")
+            generation_path.unlink()
+            self.assertEqual(process._run_isolated_training_attempt(history, 900, 77000, job, job_path), 301)
+        start_worker.assert_not_called()
+        self.assertTrue(history.training_process_status["resumed_publication"])
+        self.assertFalse(generation_path.exists())
+        active = reopened.list_historical_experiences(aid)
+        self.assertEqual(len(active), 302)
+        self.assertEqual(reopened.get_model(aid)["_history_watermark"], active[0]["id"])
+        self.assertEqual(reopened.get_agent(aid)["historical_count"], len(active))
+        with reopened.conn() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT training_experience_generation FROM agents WHERE id=?", (aid,),
+            ).fetchone()[0], generation)
+            self.assertEqual([tuple(row) for row in conn.execute(
+                "SELECT id,target_history_id FROM historical_experiences WHERE generation_id=? ORDER BY id LIMIT 128",
+                (generation,),
+            )], before_rows)
+
+    def test_correct_arriving_after_staging_prevents_activation(self):
+        import history_recovery
+
+        agent, before = self._trained_generation()
+        aid = agent["id"]
+        stage = history_recovery.stage_experiences
+
+        def late_correct(*args, **kwargs):
+            stage(*args, **kwargs)
+            self.store.add_feedback(aid, 1, 1., -1., 'Correct', {0: 1.}, user_id='resident', source='manual_feedback')
+
+        with patch.object(history_recovery, "stage_experiences", side_effect=late_correct):
+            with self.assertRaisesRegex(RecoveryUnavailable, 'Correct changed'):
+                publish_generation(self.store, self.destination, aid, agent_config_fingerprint(agent),
+                                   agent_config_fingerprint)
+        self.assertEqual(self.store.get_model(aid), before)
+        self.assertEqual([row["target_history_id"] for row in self.store.list_historical_experiences(aid)], [1])
+        self.assertEqual(len(self.store.list_feedback(aid)), 1)
+
+    def test_resume_copies_only_active_experiences_and_preserves_prior_publication_receipt(self):
+        from history_recovery import generation_already_published
+
+        agent, _ = self._trained_generation()
+        aid = agent["id"]
+        fingerprint = agent_config_fingerprint(agent)
+        publish_generation(self.store, self.destination, aid, fingerprint,
+                           agent_config_fingerprint, job_id="generation-first")
+        previous = self.store.list_historical_experiences(aid)
+        self.assertEqual({row["target_history_id"] for row in previous}, {1, 4000})
+        with self.store.conn() as conn:
+            conn.execute("""INSERT INTO historical_experiences
+                (agent_id,generation_id,target_history_id,created_at,action_index,
+                 action_value,reward,dwell_seconds,features_json)
+                VALUES (?,'unused',99999,'fixture',0,0.,0.,0.,'{}')""", (aid,))
+        self.destination = self.root / "resumed-generation.db"
+        self.recover(agent_id=aid, rebuild=False)
+        with patch.dict('os.environ', ADAPTIVE_AI_TRAINING_WORKER='1'):
+            trained = Store(self.destination)
+        self.assertEqual(trained.list_historical_experiences(aid), previous)
+        self.assertTrue(trained.add_historical_experience(aid, 4100, 1, 1., 1., 30., {0: 1.}))
+        trained.save_model(aid, dict(marker='resumed'))
+        with trained.conn() as conn:
+            manifest = json.loads(conn.execute("SELECT payload FROM recovery_manifest").fetchone()[0])
+            manifest.update(status="TRAINED", publication_token="resumed-fixture")
+            conn.execute("UPDATE recovery_manifest SET payload=?", (json.dumps(manifest),))
+        publish_generation(self.store, self.destination, aid, fingerprint,
+                           agent_config_fingerprint, job_id="generation-second")
+        self.assertEqual(self.store.get_model(aid)["marker"], "resumed")
+        self.assertEqual(self.store.historical_experience_target_ids(aid), {1, 4000, 4100})
+        self.assertTrue(generation_already_published(self.store, aid, "generation-first"))
+        self.assertTrue(generation_already_published(self.store, aid, "generation-second"))
 
     def test_new_correct_during_training_rejects_publication_without_losing_label(self):
         agent,before = self._trained_generation()

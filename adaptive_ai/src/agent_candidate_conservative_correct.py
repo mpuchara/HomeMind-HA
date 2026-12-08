@@ -170,11 +170,13 @@ def _copy_parent_snapshot(manager, parent_id, candidate_id, *, validate_correct=
         )
 
         c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (str(candidate_id),))
+        c.execute("DELETE FROM training_model_generations WHERE agent_id=?", (str(candidate_id),))
+        c.execute("UPDATE agents SET training_experience_generation='' WHERE id=?", (str(candidate_id),))
         c.execute(
             """INSERT INTO historical_experiences
                (agent_id,target_history_id,created_at,action_index,action_value,reward,dwell_seconds,features_json,user_id)
                SELECT ?,target_history_id,created_at,action_index,action_value,reward,dwell_seconds,features_json,user_id
-               FROM historical_experiences WHERE agent_id=? ORDER BY id""",
+               FROM active_historical_experiences WHERE agent_id=? ORDER BY id""",
             (str(candidate_id), str(parent_id)),
         )
 
@@ -366,7 +368,7 @@ def _history_rows(store, agent_id, teach_times=()):
     with store.conn() as c:
         rows = [dict(r) for r in c.execute(
             """SELECT h.id,h.target_history_id,h.action_index,h.action_value,h.features_json,e.ts
-               FROM historical_experiences h
+               FROM active_historical_experiences h
                LEFT JOIN entity_history e ON e.id=h.target_history_id
                WHERE h.agent_id=? AND h.reward>0 ORDER BY h.id""",
             (str(agent_id),),

@@ -473,6 +473,7 @@ def install(manager):
                                     c.execute(f"DELETE FROM {table} WHERE agent_id=?", (surrogate_id,))
                             c.execute("DELETE FROM rl_feedback WHERE agent_id=?", (surrogate_id,))
                             c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (surrogate_id,))
+                            c.execute("DELETE FROM training_model_generations WHERE agent_id=?", (surrogate_id,))
                             c.execute("DELETE FROM rl_models WHERE agent_id=?", (surrogate_id,))
                             c.execute("DELETE FROM agents WHERE id=?", (surrogate_id,))
                         c.execute("DELETE FROM agent_candidates WHERE parent_agent_id=?", (root_id,))
