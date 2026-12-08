@@ -63,18 +63,23 @@ def main():
     results['candidate']=run(ROOT,args.rows)
     candidate=results['candidate']
     assert candidate['agent_mode']=='shadow' and candidate['agent_progress']==1.
-    tables=candidate['history_recovery']['copy_tables']
+    preparation = candidate['history_recovery']
+    tables = preparation['copy_tables']
+    validated = preparation['shared_validation_tables']
     assert tables['events']['rows_copied']==0,tables['events']
     assert tables['historical_experiences']['rows_copied']==0,tables['historical_experiences']
-    assert tables['feature_observation_events']['rows_copied']==0,tables['feature_observation_events']
-    assert tables['entity_history']['source_rows_scanned']==960,tables['entity_history']
+    assert preparation['history_payload_mode'] == 'shared_verified'
+    assert preparation['recovered_records'] == 0
+    assert validated['feature_observation_events']['source_rows_scanned'] == 0
+    assert validated['entity_history']['source_rows_scanned'] == 960
     if 'reference' in results:
         reference=results['reference']
         assert candidate['learning_hash']==reference['learning_hash'], 'healthy model parity failure'
         results['comparison']=dict(
             fixture_total_source_rows=sum(reference['source_table_rows'].values()),
             reference_source_rows=sum(row['source_rows_scanned'] for row in reference['history_recovery']['copy_tables'].values()),
-            candidate_source_rows=sum(row['source_rows_scanned'] for row in tables.values()),
+            candidate_source_rows=sum(row['source_rows_scanned'] for row in (*tables.values(), *validated.values())),
+            candidate_history_rows_copied=preparation['recovered_records'],
             reference_correct_guard_rows=sum(row.get('version_guard_rows_scanned',0) for row in reference['history_recovery']['copy_tables'].values()),
             candidate_correct_guard_rows=sum(row.get('version_guard_rows_scanned',0) for row in tables.values()),
             reference_worker_wall_seconds=reference['worker_wall_seconds'],
@@ -86,7 +91,10 @@ def main():
     path=args.output
     path.parent.mkdir(parents=True,exist_ok=True)
     path.write_text(json.dumps(results,indent=2),encoding='utf-8')
-    print(json.dumps(results.get('comparison',dict(candidate_rows=tables['entity_history']['source_rows_scanned'])),indent=2))
+    print(json.dumps(results.get('comparison', dict(
+        candidate_history_rows_verified=validated['entity_history']['source_rows_scanned'],
+        candidate_history_rows_copied=preparation['recovered_records'],
+    )), indent=2))
     print(path)
 
 

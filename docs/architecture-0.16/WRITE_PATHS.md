@@ -22,3 +22,5 @@ Wspólny odczyt indeksu przejść i rekordów początkowych workera również u�
 CausalHomeStatistics korzysta z połączenia read-only na czas fragmentu treningu. Każda porcja kończy migawkę przed przetworzeniem danych. Checkpointy kontekstu są nadal kopiowane dla odczytów awaryjnych. Granica tych checkpointów jest częścią metadanych rejestrowanych przez proces nadrzędny.
 
 Selekcja cech, ocena kontekstu i odcisk zakresu wznowienia czytają główną bazę w trybie read-only. Test z pominięciem ładunku historycznego zachowuje istniejące transakcje prywatnej bazy dla konfiguracji i wyników, w tym publikację przez proces nadrzędny.
+
+W trybie shared_verified worker zapisuje w prywatnej bazie kursory walidacji i wyniki treningu. Przygotowanie czyta ładunek historyczny w trybie read-only i nie zapisuje go w prywatnej bazie. Ścieżka odzyskiwania zapisuje dane według własnych kursorów. Proces nadrzędny nadal zatwierdza publikację modelu.

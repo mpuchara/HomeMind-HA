@@ -56,3 +56,9 @@ Statystyki przyczynowe i checkpointy kontekstu: 139 testów i 5 podtestów na Wi
 Po podłączeniu liczników przeszło sześć testów ukierunkowanych, w tym rzeczywisty worker i porównanie wyniku treningu przy wspólnym i prywatnym sterowniku zdarzeń.
 
 Selekcja wielu encji i odcisk wznowienia: 143 testy i 158 podtestów na Windows/Python 3.11. Odczyt wielu encji zachował kolejność przy identycznych znacznikach czasu oraz na granicach porcji i przedziałów. Testy wykluczyły dopisane rekordy, sprawdziły wznowienie z kopii bez duplikatów i odrzucenie zmienionej granicy. Końcowa para testów workerów potwierdziła zgodność automatycznej selekcji i publikację identycznego modelu w dwuczęściowym treningu bez historycznego ładunku w prywatnych tabelach. Porównano też liczby benchmarku i zamrożonej walidacji.
+
+Domyślna walidacja wspólnej historii: 128 testów i 6 podtestów na Windows/Python 3.11. Para rzeczywistych workerów potwierdziła identyczny model, benchmark i holdout przy pełnej kopii oraz bez kopiowania historii. Próby awarii obejmują rzeczywiste uszkodzenie strony SQLite podczas przygotowania, lukę Recorder i wstrzyknięty błąd odczytu po przygotowaniu. Ten ostatni zatrzymał publikację i zachował poprzedni model.
+
+Dodatkowe przypadki potwierdziły trzy kolejne publikacje Shadow na tej samej bazie i odczyt modeli po ponownym otwarciu Store. Testy przerwania procesu i sześciu odroczeń przez WAL potwierdziły wznowienie z kursorów walidacji bez ponownego liczenia zatwierdzonych wierszy.
+
+Po podłączeniu postępu walidacji do nadzorcy przeszło 31 przypadków ukierunkowanych na kolejkę, limit SQLite, kontencję i ponowne próby po WAL. Wariant z archiwum ponad miliona rekordów opublikował Shadow po zweryfikowaniu 960 rekordów z wybranego zakresu i bez kopiowania historii.

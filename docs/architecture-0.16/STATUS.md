@@ -62,4 +62,6 @@ Licznik zakresu przy selekcji cech i licznik planowanego replayu używają tej s
 
 Selekcja cech i ocena kontekstu czytają wiele encji ze wspólnej historii. Każda porcja zachowuje globalną kolejność `(ts,id)` i w swojej migawce sprawdza granice wszystkich encji. Po uszkodzeniu odczytu istniejąca kopia może wznowić strumień po ostatnim kluczu. Wznowienie treningu odczytuje ze wspólnego źródła także liczebność i najwyższą rewizję dokładnego półotwartego okna.
 
-Test z rzeczywistym workerem pominął kopiowanie historii, dziennika cech, provenance i checkpointów kontekstu. Dwa kroki treningu, publikacja Shadow i wynik modelu odpowiadały wariantowi z kopią. Test zachował prywatną bazę dla konfiguracji, doświadczeń, modelu i kontroli publikacji. Domyślne przygotowanie generacji nadal kopiuje historię.
+Domyślne przygotowanie zdrowego workera waliduje historię, dziennik cech, provenance i checkpointy kontekstu porcjami bez kopiowania tych danych. Prywatna baza przechowuje metadane, trwałe kursory walidacji, konfigurację, doświadczenia i wynik. Tryb shared_verified blokuje próbę odczytu pustego ładunku z prywatnej bazy i odrzuca wynik, gdy wspólne wejście przestaje być dostępne.
+
+Znana luka Recorder lub wykryte podczas walidacji uszkodzenie uruchamia istniejące izolowane odzyskiwanie. Kursor kopiowania jest wtedy niezależny od kursora walidacji. Prywatna baza wynikowa oraz baza używana do odzyskiwania nadal powstają na dysku.

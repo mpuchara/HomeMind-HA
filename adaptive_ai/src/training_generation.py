@@ -2,8 +2,8 @@
 
 Payload reads are read-only; a bounded source mutation ledger fences prefixes.
 All source tables retain their schema in the worker,
-but only documented training dependencies receive rows. Copy checkpoints are
-committed with their rows; they can be reused only for the same source version.
+but healthy shared replay only writes metadata and result tables. Validation
+cursors and recovery copy cursors resume independently against the same source.
 """
 from contextlib import closing, contextmanager
 import hashlib
@@ -18,7 +18,7 @@ import time
 from history_recovery import CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint, correct_predicate
 from sqlite_background import is_sqlite_corruption, is_sqlite_busy
 from training_budget import TRAINING_BUDGET
-from training_snapshot import HISTORY_EVENTS, TrainingInputChanged, archive_entity_snapshot, shared_history_page
+from training_snapshot import CONTEXT_CHECKPOINTS, HISTORY_EVENTS, REPLAY_PAYLOAD_TABLES, TrainingInputChanged, archive_entity_snapshot, shared_history_page
 from storage_budget import StoragePressure
 
 CONTRACT = 'training-history-generation-v7'
@@ -260,19 +260,22 @@ class Preparation:
         if not force and now-self.last_report < 1.:
             return
         self.last_report = now
-        metric = dict(self.state['tables'].get(table) or {})
+        validating = strategy == 'shared_history_validation'
+        counters = self.state.get('verified_tables', {}) if validating else self.state['tables']
+        metric = dict(counters.get(table) or {})
         if table == 'entity_history' and not self.in_recovery:
             # Progress is *not* the number of records: the source may hold
             # millions of dense radar readings in a single seven-day entity.
             # Report a separate, explicitly time-based current-entity cursor
             # without an expensive COUNT(*) or another source read/transaction.
-            done = sum(bool(self.state['queries'].get('history:'+entity,{}).get('done'))
+            prefix = 'verify:history:' if validating else 'history:'
+            done = sum(bool(self.state['queries'].get(prefix+entity,{}).get('done'))
                        for entity in self.entities)
             metric['history_entities_done'] = done
             metric['history_entities_total'] = len(self.entities)
             query = str(metric.get('query_key') or '')
-            if query.startswith('history:'):
-                entity = query[len('history:'):]
+            if query.startswith(prefix):
+                entity = query[len(prefix):]
                 metric['history_current_entity'] = entity
                 cursor = metric.get('current_cursor')
                 if isinstance(cursor,(tuple,list)) and cursor and isinstance(cursor[0],(int,float)):
@@ -290,7 +293,8 @@ class Preparation:
                     else .3*recent+.7*self._history_copy_rate)
             if self._history_rate_at is None or now >= self._history_rate_at + .5:
                 self._history_rate_at,self._history_rate_rows = now,rows
-            metric['history_copy_rows_per_second'] = round(self._history_copy_rate,1)
+            rate_key = 'history_validation_rows_per_second' if validating else 'history_copy_rows_per_second'
+            metric[rate_key] = round(self._history_copy_rate, 1)
             metric['training_window_days'] = round((self.end-self.start)/86400.,3)
         metric.update(agent_id=self.agent_id,table_name=table,copy_strategy=strategy,
             stage="Recovering corruption" if self.in_recovery else "Preparing generation",
@@ -307,6 +311,11 @@ class Preparation:
             generation_scratch_bytes=scratch_bytes(self.working), recovery_disk_limit_bytes=self.recovery_disk)
         message = f"{'Recovering historical data' if self.in_recovery else 'Preparing training history'}: {table}, {metric.get('rows_copied',0):,} records copied"
         detail = 'Recovering historical data' if self.in_recovery else 'Copying required metadata / selected history'
+        work_done = metric.get('rows_copied', 0)
+        if validating:
+            work_done = metric.get('source_rows_scanned', 0)
+            message = f"Validating shared history: {table}, {work_done:,} records checked"
+            detail = 'Checking the frozen input before training'
         if self.operation is not None:
             metric.update(stage='Finalizing generation',operation=self.operation,
                           operation_vm_steps=self.operation_vm_steps,
@@ -317,7 +326,7 @@ class Preparation:
         status_started = time.monotonic()
         self.progress(message=message,
             phase_detail=detail,
-            preparation=metric,work_done=metric.get('rows_copied',0),work_total=0,
+            preparation=metric,work_done=work_done,work_total=0,
             progress=min(.09,.01+.08*len([x for x in self.state['queries'].values() if x.get('done')])/(len(self.schema)+len(self.entities)+1)))
         self.status_write_seconds += time.monotonic()-status_started
 
@@ -346,7 +355,9 @@ class Preparation:
     def record_durable_copy_progress(self):
         if self.state.get('bootstrap_complete'):
             self.durable_copy_progress = (
-                sum(metric.get('rows_copied', 0) for metric in self.state['tables'].values()),
+                sum(metric.get('rows_copied', 0) for metric in self.state['tables'].values())
+                + sum(metric.get('source_rows_scanned', 0)
+                      for metric in self.state.get('verified_tables', {}).values()),
                 sum(query.get('done', False) for query in self.state['queries'].values()),
             )
 
@@ -392,20 +403,24 @@ class Preparation:
                 f'History quality insufficient: no target receipts for {entity} in the replay interval'
             )
 
-    def copy(self, table, predicate='', params=(), *, query_key=None, history=False, key='rowid', checkpoint=True, strategy='scoped_sql', physical=False, fence_entity=None, history_range=None, causal_seed=False):
+    def copy(self, table, predicate='', params=(), *, query_key=None, history=False, key='rowid', checkpoint=True, strategy='scoped_sql', physical=False, fence_entity=None, history_range=None, causal_seed=False, verify=False):
         """Keyset paging uses the source's entity/time or agent index, before decoding."""
         query_key = query_key or table
+        if verify:
+            query_key = 'verify:' + query_key
+            strategy = 'shared_history_validation'
         self.failure_stage='copy:'+query_key
         saved = self.state['queries'].get(query_key,{}) if checkpoint else {}
         if saved.get('done'):
             return
-        metric = self.state['tables'].setdefault(table,dict(source_rows_scanned=0,rows_copied=0,bytes_copied=0,copy_strategy=strategy))
+        tables = self.state.setdefault('verified_tables', {}) if verify else self.state['tables']
+        metric = tables.setdefault(table,dict(source_rows_scanned=0,rows_copied=0,bytes_copied=0,copy_strategy=strategy))
         last = saved.get('last')
         metric.update(query_key=query_key,previous_cursor=last,current_cursor=last)
         self.emit(table,strategy,True)
         # Larger archive pages amortize source seeks, guards and durable cursor writes.
         # Entity-scoped metadata has the same indexed, bounded reader contract.
-        page_limit = 512 if history or strategy=='entity_time_keyset' else 128
+        page_limit = 512 if history or strategy in ('entity_time_keyset', 'shared_history_validation') else 128
         while True:
             self.checkpoint()
             if history_range is not None:
@@ -439,7 +454,7 @@ class Preparation:
             if not batch:
                 if checkpoint:
                     self.state['queries'][query_key] = dict(done=True,last=last)
-                    if strategy=='entity_time_keyset':
+                    if strategy in ('entity_time_keyset', 'shared_history_validation'):
                         # Empty/small entities no longer cause one fsync apiece.
                         self.pending_batches += 1
                         self.save(force=False)
@@ -458,13 +473,23 @@ class Preparation:
             metric['payload_rows_fetched'] = metric.get('payload_rows_fetched',metric['source_rows_scanned']) + fetched
             metric['payload_read_ahead_rows'] = metric.get('payload_read_ahead_rows',0) + fetched-len(batch)
             metric['source_rows_scanned'] += len(batch)
-            metric['copy_pages'] = metric.get('copy_pages',0)+1
-            columns = [c for c in batch[0].keys() if c!='__copy_rowid']
+            page_counter = 'validation_pages' if verify else 'copy_pages'
+            metric[page_counter] = metric.get(page_counter, 0) + 1
             if history:
                 for row in batch:
                     if not math.isfinite(float(row['ts'])):
                         raise RecoveryUnavailable('Non-finite history timestamp')
                     json.loads(row['attributes_json'])
+            if verify:
+                # Save only the validation cursor. Recovery starts with its own
+                # copy cursor and never treats these as copied records.
+                last = new_cursor
+                self.state['queries'][query_key] = dict(done=False, last=last)
+                self.pending_batches += 1
+                self.save(force=False)
+                self.emit(table, strategy)
+                continue
+            columns = [c for c in batch[0].keys() if c!='__copy_rowid']
             before = self.dst.total_changes
             self.sql(self.dst,'executemany',f'INSERT OR IGNORE INTO {quote(table)} ({",".join(map(quote,columns))}) VALUES ({",".join("?" for _ in columns)})',
                      [tuple(r[c] for c in columns) for r in batch])
@@ -488,6 +513,37 @@ class Preparation:
                 self.save(force=False)
             self.emit(table,strategy)
         self.emit(table,strategy,True)
+
+    def validate_shared_payload(self, tables, ordered_entities, targets):
+        """Validate the precise archive input without writing historical rows."""
+        for entity in ordered_entities:
+            query_key = 'history:' + entity
+            self.copy('entity_history', query_key=query_key, history=True, key='ts,id',
+                      fence_entity=entity, history_range=(self.start, self.end), verify=True)
+            if self.rebuild and entity in targets and self.state['queries']['verify:' + query_key]['last'] is None:
+                raise RecoveryUnavailable(
+                    f'History quality insufficient: no target receipts for {entity} in the replay interval'
+                )
+            self.copy('entity_history', query_key='seed:' + entity, history=True, key='ts,id',
+                      fence_entity=entity, history_range=(self.start, self.end), causal_seed=True, verify=True)
+        provenance_tables = [name for name in ('provenance_events', 'provenance_history_links') if name in tables]
+        for entity in self.target_entities if provenance_tables else ():
+            seed = None
+            if entity in self.entities:
+                # The verified seed cursor already identifies the single captured pre-window row.
+                cursor = self.state['queries']['verify:seed:' + entity]['last']
+                seed = cursor[0] if cursor is not None else None
+            for name in provenance_tables:
+                self.copy_event_window(name, entity, self.start, self.end, verify=True)
+                if seed is not None:
+                    self.copy_event_window(name, entity, seed, seed, suffix=':seed', verify=True)
+        if 'feature_observation_events' in tables:
+            for entity in self.entities:
+                self.copy_event_window('feature_observation_events', entity, self.start, self.end, verify=True)
+        for name in sorted(CONTEXT_CHECKPOINTS.keys() & tables.keys()):
+            predicate, params, _ = self.table_plan(tables[name])
+            self.copy(name, predicate, params, verify=True)
+        self.save()
 
     def context_checkpoint_floor(self):
         days = max(1., min(7., float(self.options.get('agent_training_history_days', 7))),
@@ -612,7 +668,8 @@ class Preparation:
         finally:
             store.lock.release()
 
-    def run(self, http_gaps, *, bootstrap_only=False, require_bootstrap=False, source_store=None):
+    def run(self, http_gaps, *, bootstrap_only=False, require_bootstrap=False, source_store=None,
+            prefer_shared_history=False):
         require_bootstrap = require_bootstrap or os.environ.get("ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY") == "1"
         self.destination.parent.mkdir(parents=True,exist_ok=True)
         if self.destination.exists():
@@ -838,10 +895,32 @@ class Preparation:
                 self.target_entities=[target[0]]
                 if require_bootstrap and self.rebuild and target[0] in self.entities:
                     self.check_target_archive(target[0])
+            known_gaps = [gap for gap in http_gaps if gap.get('entity_id') in self.entities]
+            targets = set(self.target_entities) & set(self.entities)
+            ordered_entities = sorted(self.entities, key=lambda entity: (entity not in targets, entity))
+            prior_payload_copy = any(self.state['tables'].get(name, {}).get('rows_copied')
+                                     for name in REPLAY_PAYLOAD_TABLES)
+            shared_history = bool(
+                prefer_shared_history and targets and not known_gaps and not prior_payload_copy
+                and self.state['boundary'].get('history_window')
+                and 'context_checkpoint_floor' in self.state['boundary']
+                and not self.state.get('shared_validation_corruption')
+            )
+            if shared_history:
+                try:
+                    self.validate_shared_payload(tables, ordered_entities, targets)
+                except sqlite3.DatabaseError as exc:
+                    if not is_sqlite_corruption(exc):
+                        raise
+                    shared_history = False
+                    self.state['shared_validation_corruption'] = self.failure_stage
+                    self.save()
             # Normal metadata copying has no corruption time budget; all work still
             # uses cooperative CPU throttling, bounded batches, disk quota and cancel.
             for name,item in tables.items():
                 if name in ('entity_history','agents','app_meta','entity_history_revision','rl_models','tiny_mlp_shadow_models'):
+                    continue
+                if shared_history and name in CONTEXT_CHECKPOINTS:
                     continue
                 plan = self.table_plan(item)
                 if plan is None:
@@ -871,58 +950,57 @@ class Preparation:
             report['model_fingerprint'] = self.state['model_fingerprint']
             if self.agent_id:
                 report['neural_fingerprint'] = self.state.get('neural_fingerprint')
-            failed = []
-            targets = set(self.target_entities) & set(self.entities)
-            ordered_entities = sorted(self.entities, key=lambda entity: (entity not in targets, entity))
-            for entity in ordered_entities:
-                query_key = 'history:' + entity
-                try:
-                    self.copy('entity_history', query_key=query_key, history=True, key='ts,id',
-                              strategy='entity_time_keyset', fence_entity=entity, history_range=(self.start, self.end))
-                except sqlite3.DatabaseError as exc:
-                    if not is_sqlite_corruption(exc):
-                        raise
-                    failed.append(entity)
-                    report.update(archive_status='ARCHIVE_CORRUPTED',sqlite_errorcode=getattr(exc,'sqlite_errorcode',None),
-                                  sqlite_errorname=getattr(exc,'sqlite_errorname',None),recovery_strategy='selected_covering_keys')
-                else:
-                    # Only a successfully read, empty target interval is conclusive.
-                    # Corrupt paths still go through recovery, and Resume may have
-                    # existing experience. A causal seed alone cannot complete a dwell.
-                    if (require_bootstrap and self.rebuild and self.agent_id and entity in targets
-                            and self.state['queries'][query_key]['last'] is None):
-                        raise RecoveryUnavailable(
-                            f'History quality insufficient: no target receipts for {entity} in the replay interval'
-                        )
-            self.save()
-            if failed:
-                self.recover(failed,report)
-            # A single older row is a causal seed, never a replay sample.
-            # An unreadable old seed is not evidence of any state; wait for
-            # the first actual observation in the seven-day window instead.
-            for entity in self.entities:
-                try:
-                    self.copy('entity_history', query_key='seed:'+entity, history=True, key='ts,id',
-                              strategy='entity_time_keyset', fence_entity=entity,
-                              history_range=(self.start, self.end), causal_seed=True)
-                except sqlite3.DatabaseError as exc:
-                    if not is_sqlite_corruption(exc):
-                        raise
-                    self.state.setdefault('unreadable_causal_seeds',[])
-                    if entity not in self.state['unreadable_causal_seeds']:
-                        self.state['unreadable_causal_seeds'].append(entity)
-            self.save()
-            for name in ('provenance_events','provenance_history_links','feature_observation_events'):
-                if name not in tables:
-                    continue
-                selected=self.target_entities if name.startswith('provenance_') else self.entities
-                for entity in selected:
-                    self.copy_event_window(name,entity,self.start,self.end)
-                    if name.startswith('provenance_'):
-                        seed=self.dst.execute('SELECT ts FROM entity_history WHERE entity_id=? AND ts<? LIMIT 1',(entity,self.start)).fetchone()
-                        if seed:
-                            self.copy_event_window(name,entity,float(seed[0]),float(seed[0]),suffix=':seed')
+            if not shared_history:
+                failed = []
+                for entity in ordered_entities:
+                    query_key = 'history:' + entity
+                    try:
+                        self.copy('entity_history', query_key=query_key, history=True, key='ts,id',
+                                  strategy='entity_time_keyset', fence_entity=entity, history_range=(self.start, self.end))
+                    except sqlite3.DatabaseError as exc:
+                        if not is_sqlite_corruption(exc):
+                            raise
+                        failed.append(entity)
+                        report.update(archive_status='ARCHIVE_CORRUPTED',sqlite_errorcode=getattr(exc,'sqlite_errorcode',None),
+                                      sqlite_errorname=getattr(exc,'sqlite_errorname',None),recovery_strategy='selected_covering_keys')
+                    else:
+                        # Only a successfully read, empty target interval is conclusive.
+                        # Corrupt paths still go through recovery, and Resume may have
+                        # existing experience. A causal seed alone cannot complete a dwell.
+                        if (require_bootstrap and self.rebuild and self.agent_id and entity in targets
+                                and self.state['queries'][query_key]['last'] is None):
+                            raise RecoveryUnavailable(
+                                f'History quality insufficient: no target receipts for {entity} in the replay interval'
+                            )
                 self.save()
+                if failed:
+                    self.recover(failed,report)
+                # A single older row is a causal seed, never a replay sample.
+                # An unreadable old seed is not evidence of any state; wait for
+                # the first actual observation in the seven-day window instead.
+                for entity in self.entities:
+                    try:
+                        self.copy('entity_history', query_key='seed:'+entity, history=True, key='ts,id',
+                                  strategy='entity_time_keyset', fence_entity=entity,
+                                  history_range=(self.start, self.end), causal_seed=True)
+                    except sqlite3.DatabaseError as exc:
+                        if not is_sqlite_corruption(exc):
+                            raise
+                        self.state.setdefault('unreadable_causal_seeds',[])
+                        if entity not in self.state['unreadable_causal_seeds']:
+                            self.state['unreadable_causal_seeds'].append(entity)
+                self.save()
+                for name in ('provenance_events','provenance_history_links','feature_observation_events'):
+                    if name not in tables:
+                        continue
+                    selected=self.target_entities if name.startswith('provenance_') else self.entities
+                    for entity in selected:
+                        self.copy_event_window(name,entity,self.start,self.end)
+                        if name.startswith('provenance_'):
+                            seed=self.dst.execute('SELECT ts FROM entity_history WHERE entity_id=? AND ts<? LIMIT 1',(entity,self.start)).fetchone()
+                            if seed:
+                                self.copy_event_window(name,entity,float(seed[0]),float(seed[0]),suffix=':seed')
+                    self.save()
             report['gaps'].extend(self.state.get('metadata_gaps',[]))
             report['unreadable_causal_seeds']=self.state.get('unreadable_causal_seeds',[])
             report['metadata_recoveries']=self.state.get('metadata_recoveries',[])
@@ -931,9 +1009,8 @@ class Preparation:
             if report['metadata_recoveries']:
                 report['archive_status']='ARCHIVE_CORRUPTED'
             validate(self.src,self.state['boundary'])
-            for gap in http_gaps:
-                if gap.get('entity_id') in self.entities:
-                    report['gaps'].append(dict(entity_id=gap['entity_id'],start_ts=float(gap.get('start_ts',gap.get('start'))),
+            for gap in known_gaps:
+                report['gaps'].append(dict(entity_id=gap['entity_id'],start_ts=float(gap.get('start_ts',gap.get('start'))),
                         end_ts=float(gap.get('end_ts',gap.get('end'))),source='ha_recorder',
                         failure_reason='HISTORY_GAP_HTTP500' if not gap.get('failure_reason') or 'HTTP500' in gap.get('failure_reason','') else 'HISTORY_UNKNOWN',recovery_attempts=0))
             index_seconds = 0.
@@ -962,6 +1039,10 @@ class Preparation:
                 sqlite_wait_seconds=max(0.,self.sqlite_elapsed-self.sqlite_cpu-self.lock_wait),lock_wait_seconds=self.lock_wait,
                 generation_limit_bytes=self.disk, recovery_disk_limit_bytes=self.recovery_disk,
                 copy_tables=self.state['tables'],resumed=self.resumed,availability='PARTIAL' if report['gaps'] else 'HISTORY_OK')
+            report['history_payload_mode'] = 'shared_verified' if shared_history else 'copied_generation'
+            report['shared_validation_tables'] = self.state.get('verified_tables', {})
+            if self.state.get('shared_validation_corruption'):
+                report['shared_validation_corruption'] = self.state['shared_validation_corruption']
             report['preparation_index_seconds'] = index_seconds
             report['skipped_retention_indexes'] = skipped_retention_indexes
             report['preparation_checkpoint_commit_seconds'] = self.commit_seconds
@@ -1010,11 +1091,15 @@ class Preparation:
             raise RecoveryUnavailable('Isolated generation WAL not sealed')
         self.end_operation()
 
-    def copy_event_window(self, table, entity, lo, hi, suffix=''):
+    def copy_event_window(self, table, entity, lo, hi, suffix='', *, verify=False):
         """Required provenance/observation metadata: read-only recovery, no fake origin."""
         key=table+':'+entity+suffix
         predicate='entity_id=? AND event_time>=? AND event_time<=?'
         params=(entity,lo,hi)
+        if verify:
+            self.copy(table, predicate, params, query_key=key, key='event_time,rowid',
+                      fence_entity=entity, verify=True)
+            return
         try:
             self.copy(table,predicate,params,query_key=key,key='event_time,rowid',strategy='entity_time_keyset',fence_entity=entity)
             return
@@ -1274,7 +1359,7 @@ class Preparation:
 def prepare_generation(source,destination,entities,start,end,*,options=None,cancelled=lambda:False,
                        progress=lambda **kw:None,http_gaps=(),agent_id=None,rebuild=False,
                        restart_stale_history=False, bootstrap_only=False, require_bootstrap=False,
-                       source_store=None):
+                       source_store=None, prefer_shared_history=False):
     # A retry closes its connections before waiting or opening another snapshot.
     entities=tuple(entities)
     deadline=None
@@ -1285,7 +1370,8 @@ def prepare_generation(source,destination,entities,start,end,*,options=None,canc
         preparation = Preparation(source,destination,entities,start,end,options,cancelled,progress,agent_id,rebuild)
         try:
             report=preparation.run(http_gaps, bootstrap_only=bootstrap_only,
-                                   require_bootstrap=require_bootstrap, source_store=source_store)
+                                   require_bootstrap=require_bootstrap, source_store=source_store,
+                                   prefer_shared_history=prefer_shared_history)
             report['sqlite_busy_retries']=retries
             report['sqlite_busy_wait_seconds']=round(busy_wait_seconds,3)
             if restarted_history:

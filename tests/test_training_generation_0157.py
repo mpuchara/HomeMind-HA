@@ -41,6 +41,15 @@ class SelectivePreparationTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT type FROM sqlite_master WHERE name='recovery_rows'").fetchone()[0],'view')
         self.assertEqual(report['copy_tables']['events']['source_rows_scanned'],0)
 
+    def test_shared_preparation_switches_to_recovery_after_real_source_damage(self):
+        page = self.fixture.pages[len(self.fixture.pages) // 2][0]
+        self.fixture.damage(page)
+        report = self.prepare(prefer_shared_history=True)
+        self.assertEqual(report["history_payload_mode"], "copied_generation")
+        self.assertIn("verify:history:", report["shared_validation_corruption"])
+        self.assertEqual(report["archive_status"], "ARCHIVE_CORRUPTED")
+        self.assertGreater(report["recovered_records"], 0)
+
     def test_normal_copy_does_not_consume_corruption_budget_or_fake_complete_progress(self):
         stages=[]
         with patch('training_generation.time.monotonic',side_effect=itertools.count(1.,10.)):

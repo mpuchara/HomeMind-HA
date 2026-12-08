@@ -88,7 +88,8 @@ def main():
     out=ROOT/'docs/benchmarks/training-0159-comparison.json'
     out.write_text(json.dumps(result,indent=2),encoding='utf-8')
     rich=ActualWorkerSmoke().run_worker_fixture(samples=96,qualify=True,corruption_recovery=True,
-        two_agents=True,concurrent_writes=True,rich_checkpoints=True,inherit_storage_budget=True)
+        two_agents=True,concurrent_writes=True,rich_checkpoints=True,inherit_storage_budget=True,
+        force_history_copy=True)
     assert rich['agent_mode']=='shadow' and rich['agent_progress']==1.
     assert rich['fixture_agents']>=26 and rich['fixture_state_entities']>=245
     assert rich['sequence_chunks_completed']==2

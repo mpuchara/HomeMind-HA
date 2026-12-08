@@ -1,4 +1,5 @@
 """SQLite contention retries are bounded, cancellable and never corruption retries."""
+from contextlib import closing
 import sqlite3
 import threading
 import tempfile
@@ -17,7 +18,7 @@ class SQLiteBusyTests(unittest.TestCase):
     def test_worker_classification_uses_native_sqlite_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'real.db'
-            with sqlite3.connect(path) as a, sqlite3.connect(path,timeout=0) as b:
+            with closing(sqlite3.connect(path)) as a, closing(sqlite3.connect(path,timeout=0)) as b:
                 a.execute('CREATE TABLE test(id INTEGER)')
                 a.execute('BEGIN IMMEDIATE')
                 with self.assertRaises(sqlite3.OperationalError) as failure:

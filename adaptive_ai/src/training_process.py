@@ -1225,7 +1225,7 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
             return
         RUNTIME_DEBUG.instant(
             'training_storage_pressure', reason=reason, stall_attempts=attempts,
-            committed_rows=best_progress[0], completed_queries=best_progress[1],
+            checkpointed_rows=best_progress[0], completed_queries=best_progress[1],
             wal_bytes=getattr(history, 'training_process_status', {}).get('wal_bytes'),
             wal_limit_bytes=STORE.storage_budget.wal_limit,
         )
@@ -1236,7 +1236,7 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
             _atomic_json(marker,state)
             history.training_process_status={**getattr(history,'training_process_status',{}),
                 'state':'paused','storage_pressure_reason':'wal_retry_exhausted'}
-            exc=StoragePressure('WAL deferral limit without committed copy progress exhausted; previous model retained; explicit retry required')
+            exc=StoragePressure('WAL deferral limit without durable preparation progress exhausted; previous model retained; explicit retry required')
             trace_pressure('wal_retry_exhausted')
             exc.reason='wal_retry_exhausted'
             raise exc
@@ -1301,8 +1301,8 @@ def _supervise_generation(history,start_ts,end_ts,job,job_path,saved=None):
                 history.training_process_status={**getattr(history,'training_process_status',{}),
                     'state':'waiting_wal','storage_retry_attempt':attempts,'storage_retry_limit':wal_stall_limit,
                     'message':'Waiting for WAL maintenance; committed preparation retained',
-                    'wal_committed_copy_rows':best_progress[0],
-                    'wal_completed_copy_queries':best_progress[1],
+                    'wal_checkpointed_preparation_rows':best_progress[0],
+                    'wal_completed_preparation_queries':best_progress[1],
                     'storage_pressure_reason':'wal_budget',
                     'wal_bytes':data.get('wal_bytes'),
                     'wal_limit_bytes':data.get('wal_max_bytes',STORE.storage_budget.wal_limit)}
@@ -1527,7 +1527,7 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
                     log_stage = (preparation.get('stage'),preparation.get('operation'))
                     if log_stage!=preparation_log_stage or now-preparation_logged_at>=60.:
                         keys=('stage','operation','operation_vm_steps','operation_elapsed_seconds',
-                              'query_key','current_cursor','rows_copied','copy_pages','elapsed_seconds',
+                              'query_key','current_cursor','rows_copied','copy_pages','validation_pages','elapsed_seconds',
                               'cpu_seconds','sqlite_seconds','throttle_seconds','commit_seconds',
                               'generation_scratch_bytes','generation_limit_bytes','wal_peak_bytes',
                               'sqlite_busy_retries','sqlite_errorcode','sqlite_errorname','retry_delay_seconds')
@@ -2150,10 +2150,12 @@ def _worker_main(job, transport):
     generation_report = None
     generation_path = None
     shared_archive = None
+    shared_payload_guard = None
     if job.get('training_generation'):
         _worker_configure_budget().begin(thread_name='adaptive-ai-index-process')
         from history_recovery import prepare_generation, RecoveryUnavailable
         from training_generation import TrainingBootstrapRequired
+        from training_snapshot import SharedTrainingPayloadGuard
         generation_path = str(_generation_path(job))
         boot_status('Preparing consistent training generation', stage='history_recovery')
         entities = job.get("generation_entities")
@@ -2173,6 +2175,7 @@ def _worker_main(job, transport):
                 agent_id=str(job['agent_id']),
                 rebuild=bool(job.get('generation_rebuild')),
                 require_bootstrap=True,
+                prefer_shared_history=True,
                 cancelled=lambda: bool(parent and not _same_process_alive(parent, job.get('parent_start_token'))),
                 progress=recovery_progress,
                 http_gaps=json.loads(STORE.meta_get('training_history_gaps_v1', '[]'))
@@ -2192,6 +2195,8 @@ def _worker_main(job, transport):
         # Replay writes and recovery stay in the isolated generation.
         STORE.path = generation_path
         STORE.recovery_generation = True
+        if generation_report.get("history_payload_mode") == "shared_verified":
+            shared_payload_guard = SharedTrainingPayloadGuard()
         generation_limit=int(generation_report['generation_limit_bytes'])
         STORE.storage_budget = STORE.storage_budget.generation_budget(generation_path,generation_limit)
         STORE._meta_cache.clear()
@@ -2252,6 +2257,8 @@ def _worker_main(job, transport):
     expected_agent = str(job["agent_fingerprint"])
 
     def publication_guard(agent_id, _model):
+        if shared_payload_guard is not None:
+            shared_payload_guard.require_clean()
         if str(agent_id) != aid:
             raise StaleTrainingJob("worker attempted to publish unexpected agent")
         if parent_pid > 0 and not _same_process_alive(
@@ -2280,6 +2287,7 @@ def _worker_main(job, transport):
         "nice_applied": nice_applied,
     }
     try:
+        STORE.training_shared_payload_guard = shared_payload_guard
         kwargs = dict(job.get("train_kwargs") or {})
         boot_status(
             "Worker ready; entering historical training",
@@ -2369,6 +2377,8 @@ def _worker_main(job, transport):
                 agent_ids={aid},
                 **chunk_kwargs,
             )
+            if shared_payload_guard is not None:
+                shared_payload_guard.require_clean()
             total_value += int(value or 0)
 
             # The old process-per-chunk path publishes the supervised neural artifact
@@ -2508,9 +2518,16 @@ def _worker_main(job, transport):
             "resource_profile": dict(job.get("resource_profile") or {}),
             "elapsed_seconds": round(time.monotonic() - started, 3),
         })
+        if shared_payload_guard is not None:
+            shared_payload_guard.require_clean()
         write_result(result)
         return 0
     except Exception as exc:
+        if shared_payload_guard is not None:
+            try:
+                shared_payload_guard.require_clean()
+            except RecoveryUnavailable as unavailable:
+                exc = unavailable
         result.update({
             "error": f"{type(exc).__name__}: {exc}",
             "error_type": type(exc).__name__,
@@ -2523,6 +2540,7 @@ def _worker_main(job, transport):
         write_result(result)
         return 2
     finally:
+        STORE.training_shared_payload_guard = None
         try:
             history.close_persistent_training_resources()
         except Exception:

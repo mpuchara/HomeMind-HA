@@ -756,8 +756,11 @@ class ActualWorkerSmoke(unittest.TestCase):
         arguments = dict(samples=480, corruption_recovery=True, qualify=True, automatic_screening=True,
                          inherit_storage_budget=True, linked_own_command=True, context_payload=True,
                          split_sequence=True)
-        reference = self.run_worker_fixture(**arguments)
-        shared = self.run_worker_fixture(**arguments, skip_payload_copy=True)
+        reference = self.run_worker_fixture(**arguments, force_history_copy=True)
+        shared = self.run_worker_fixture(**arguments)
+        self.assertEqual(reference["history_recovery"]["history_payload_mode"], "copied_generation")
+        self.assertEqual(shared["history_recovery"]["history_payload_mode"], "shared_verified")
+        self.assertGreater(reference["history_recovery"]["recovered_records"], 0)
         self.assertEqual(shared["history_recovery"]["recovered_records"], 0)
         self.assertEqual(shared["sequence_chunks_completed"], 2)
         self.assertEqual(shared["agent_mode"], "shadow")
@@ -780,7 +783,7 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(result['agent_progress'],1.)
         self.assertGreater(result['history_recovery']['parent_sqlite_busy_retries'],0)
 
-    def test_generation_worker_restart_reuses_parent_boundary_and_committed_prefix(self):
+    def test_generation_worker_restart_reuses_parent_boundary_and_validation_cursor(self):
         result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
                                          inherit_storage_budget=True, two_agents=True,
                                          kill_and_restart=True)
@@ -788,12 +791,27 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(result["history_recovery"]["boundary_owner"], "parent")
         self.assertEqual(result["agent_mode"], "shadow")
 
+    def test_three_sequential_agents_publish_shared_history_models_and_reload(self):
+        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
+                                         inherit_storage_budget=True, prior_agent_count=2)
+        self.assertEqual(result["shared_models_reloaded"], 3)
+        self.assertEqual(result["history_recovery"]["history_payload_mode"], "shared_verified")
+
     def test_generation_worker_projects_recorder_gap_without_writing_projection(self):
         result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
                                          inherit_storage_budget=True, http_gap=True)
         self.assertEqual(result["history_recovery"]["segment_projection"], "worker_connection_local")
+        self.assertEqual(result["history_recovery"]["history_payload_mode"], "copied_generation")
         self.assertTrue(result["history_recovery"]["gaps"])
         self.assertEqual(result["agent_mode"], "shadow")
+
+    def test_shared_worker_rejects_late_source_damage_and_preserves_previous_model(self):
+        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
+                                         inherit_storage_budget=True, expect_unavailable=True,
+                                         fail_shared_replay=True)
+        self.assertTrue(result["previous_model_retained"])
+        self.assertEqual(result["error_type"], "RecoveryUnavailable")
+        self.assertIn("Frozen training history unavailable for entity_history", result["error"])
 
     def test_worker_with_corrupt_archive_indexes_keeps_the_same_learned_model(self):
         reference = self.run_worker_fixture(samples=120)
@@ -821,8 +839,9 @@ class ActualWorkerSmoke(unittest.TestCase):
                              expect_unavailable=False, large_noise_rows=0, inherit_storage_budget=False, rich_checkpoints=False,
                              corrupt_context_provenance=False,hold_source_writer=False,
                              parent_boundary=False, ram_index_disabled=False, private_driver=False,
-                             linked_own_command=False, automatic_screening=False, skip_payload_copy=False,
-                             context_payload=False, split_sequence=False):
+                             linked_own_command=False, automatic_screening=False, force_history_copy=False,
+                             context_payload=False, split_sequence=False, fail_shared_replay=False,
+                             prior_agent_count=0):
         with tempfile.TemporaryDirectory(prefix="hm-worker-smoke-") as root:
             db = Path(root) / "adaptive_ai.db"
             store = Store(db)
@@ -1028,6 +1047,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                 descriptor["checksum"] = training_process.descriptor_checksum(descriptor)
                 path.write_text(json.dumps(descriptor), encoding="utf-8")
 
+            preceding_models = {}
             if corruption_recovery:
                 job['training_generation'] = True
                 job['generation_rebuild'] = True
@@ -1038,17 +1058,20 @@ class ActualWorkerSmoke(unittest.TestCase):
                     store.meta_set('training_history_gaps_v1', json.dumps([dict(
                         entity_id='binary_sensor.motion', start=base+2000, end=base+2100,
                         source='ha_history_full')]))
-                if two_agents:
-                    healthy = store.create_agent(dict(name='First healthy agent', target_entity='switch.healthy',
+                for number in range(max(int(two_agents), prior_agent_count)):
+                    preceding_target = f"switch.preceding_{number}"
+                    healthy = store.create_agent(dict(name=f"Preceding agent {number}", target_entity=preceding_target,
                         target_property='power', min_value=0,max_value=1,deadband=.5,exploration_step=1,
                         confidence_threshold=.78,action_interval=30,input_entities=['binary_sensor.motion']))
-                    store.archive_batch([('switch.healthy',r[1],r[2],r[3],r[4],r[5]) for r in rows if r[0]=='switch.target'])
+                    store.archive_batch([(preceding_target,*r[1:]) for r in rows if r[0]=='switch.target'])
                     first_job = dict(job, agent_id=healthy['id'], generation_rebuild=True,
                         agent_fingerprint=agent_config_fingerprint(store.get_agent_config(healthy['id'])),
-                        result_path=str(Path(root)/'first.result.json'))
-                    first_job['state_map'] = dict(state_map, **{'switch.healthy': dict(state_map['switch.target'],entity_id='switch.healthy')})
+                        result_path=str(Path(root)/f'preceding-{number}.result.json'))
+                    first_job['state_map'] = dict(state_map, **{
+                        preceding_target: dict(state_map['switch.target'], entity_id=preceding_target),
+                    })
                     first_job['checksum'] = descriptor_checksum(first_job)
-                    first_path = Path(root)/'first.job.json'
+                    first_path = Path(root)/f'preceding-{number}.job.json'
                     prepare_parent_boundary(first_job, first_path)
                     env = dict(os.environ, ADAPTIVE_AI_DATA=root, ADAPTIVE_AI_TRAINING_WORKER='1',
                                ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY='1')
@@ -1056,12 +1079,14 @@ class ActualWorkerSmoke(unittest.TestCase):
                         env.update(store.storage_budget.worker_environment())
                     proc = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1]/'adaptive_ai/src/training_process.py'), '--worker',str(first_path)],
                         env=env, capture_output=True,text=True,timeout=900 if rich_checkpoints else 180)
-                    self.assertEqual(proc.returncode,0,proc.stdout+proc.stderr)
                     first_result = json.loads(Path(first_job['result_path']).read_text())
+                    self.assertEqual(proc.returncode, 0, first_result)
                     self.assertTrue(first_result['ok'],first_result)
+                    self.assertEqual(first_result["history_recovery"]["history_payload_mode"], "shared_verified")
                     from history_recovery import publish_generation
                     publish_generation(store, first_result['generation_path'], healthy['id'], first_job['agent_fingerprint'], agent_config_fingerprint)
                     healthy_model = store.get_model(healthy['id'])
+                    preceding_models[healthy["id"]] = healthy_model
                     self.assertEqual(store.get_agent_config(healthy['id'])['mode'],'shadow')
                 job['checksum'] = descriptor_checksum(job)
                 job_path.write_text(json.dumps(job), encoding='utf-8')
@@ -1154,28 +1179,17 @@ class ActualWorkerSmoke(unittest.TestCase):
             worker_args = [training_process.__file__, "--worker", str(job_path)]
             command = [sys.executable, *worker_args]
             if samples > 24:
-                skip_payload_setup = """
-import training_generation
-from training_snapshot import shared_history_page
-
-original_copy = training_generation.Preparation.copy
-payload_tables = {
-    'entity_history', 'feature_observation_events', 'provenance_events',
-    'provenance_history_links', 'home_checkpoints', 'adaptive_presence_checkpoints',
-}
-def skip_payload(prep, table, *args, **kwargs):
-    if table not in payload_tables:
-        return original_copy(prep, table, *args, **kwargs)
-    if kwargs.get('history_range') and not kwargs.get('causal_seed'):
-        # Preserve the preparation check for a real target event without persisting it.
-        with shared_history_page(prep.src, prep.state['boundary'], kwargs['fence_entity'],
-                                 *kwargs['history_range'], limit=1) as page:
-            row = page.fetchone()
-        prep.state['queries'][kwargs['query_key']] = {
-            'done': True, 'last': [row['ts'], row['id']] if row is not None else None,
-        }
-
-training_generation.Preparation.copy = skip_payload
+                replay_failure_setup = """
+import history_recovery, sqlite3, training_snapshot
+prepare = history_recovery.prepare_generation
+def fail_page(*args, **kwargs):
+    raise sqlite3.DatabaseError('database disk image is malformed')
+def prepare_then_fail(*args, **kwargs):
+    result = prepare(*args, **kwargs)
+    assert result['history_payload_mode'] == 'shared_verified'
+    training_snapshot.shared_history_page = fail_page
+    return result
+history_recovery.prepare_generation = prepare_then_fail
 """
                 # Policy decay uses the wall clock even for replayed samples.
                 # Hold that clock constant across benchmark runs.
@@ -1188,7 +1202,11 @@ training_generation.Preparation.copy = skip_payload
                        "((kwargs.get('timings') or {}).__setitem__(kwargs.get('source_metric', 'replay_driver_source'), "
                        "'generation'), store.archive_iter(start, end, entities, chunk_size=256))[1]; "
                        if private_driver else "")
-                    + (f"exec({skip_payload_setup!r}); " if skip_payload_copy else "")
+                    + ("import history_recovery; prepare = history_recovery.prepare_generation; "
+                       "history_recovery.prepare_generation = lambda *a, **k: "
+                       "prepare(*a, **{**k, 'prefer_shared_history': False}); "
+                       if private_driver or force_history_copy else "")
+                    + (f"exec({replay_failure_setup!r}); " if fail_shared_replay else "")
                     + "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
                     str(job["end_ts"]), *worker_args,
                 ]
@@ -1219,18 +1237,19 @@ policy.now_ts=lambda:stamp
 original=training_generation.Preparation.save
 def save(preparation, *args, **kwargs):
     original(preparation, *args, **kwargs)
-    # Recovery can write durable payload even when normal keyset reads hit a
-    # damaged page before advancing. Observe committed inputs from a separate
-    # connection, closing it before the child can seal its WAL.
+    # Observe a durable validation page from a separate connection, with no
+    # historical payload rows in the private database.
     if preparation.dst.in_transaction:
         return
     import json,sqlite3
     with closing(sqlite3.connect(preparation.working.as_uri()+'?mode=ro',uri=True)) as reader:
         saved=reader.execute('SELECT payload FROM __training_copy_state WHERE id=1').fetchone()
-        copied=reader.execute('SELECT 1 FROM entity_history WHERE ts BETWEEN ? AND ? LIMIT 1',
-                              (preparation.start, preparation.end)).fetchone()
-    if saved and json.loads(saved[0]).get('bootstrap_complete') and copied:
-        ready.write_text('committed real history batch')
+        copied=reader.execute('SELECT 1 FROM entity_history LIMIT 1').fetchone()
+    state=json.loads(saved[0]) if saved else {}
+    if (state.get('bootstrap_complete') and not copied
+            and any(key.startswith('verify:history:') and cursor.get('last')
+                    for key,cursor in state['queries'].items())):
+        ready.write_text('committed shared validation cursor')
         time.sleep(30)
 training_generation.Preparation.save=save
 sys.argv=args
@@ -1349,8 +1368,11 @@ runpy.run_path(args[0],run_name='__main__')
                             error_type=failed.get('error_type'), history_quality=failed.get('history_quality'))
             if completed.returncode:
                 log = Path(job["log_path"])
+                response = Path(job["result_path"])
+                failure = json.loads(response.read_text(encoding="utf-8")) if response.exists() else {}
                 self.fail(
                     f"worker exited {completed.returncode}: {completed.stdout}\n"
+                    + f"{failure.get('error', '')}\n{failure.get('trace', '')}\n"
                     + (log.read_text(errors="replace") if log.exists() else "")
                 )
             result = json.loads(Path(job["result_path"]).read_text())
@@ -1359,7 +1381,7 @@ runpy.run_path(args[0],run_name='__main__')
                 self.assertTrue((result.get('history_recovery') or {}).get('resumed'),result)
             if corruption_recovery:
                 from history_recovery import publish_generation
-                if skip_payload_copy:
+                if result["history_recovery"].get("history_payload_mode") == "shared_verified":
                     with closing(sqlite3.connect(result["generation_path"])) as generation:
                         names = {row[0] for row in generation.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                         for table in {
@@ -1373,8 +1395,8 @@ runpy.run_path(args[0],run_name='__main__')
                             "SELECT name FROM sqlite_master WHERE name='recovery_projection'"
                         ).fetchone())
                 publish_generation(store,result['generation_path'],agent['id'],job['agent_fingerprint'],agent_config_fingerprint)
-                if two_agents:
-                    self.assertEqual(store.get_model(healthy['id']),healthy_model)
+                for preceding_id, preceding_model in preceding_models.items():
+                    self.assertEqual(store.get_model(preceding_id), preceding_model)
             self.assertNotEqual(os.getpid(), result["worker_pid"])
             model = store.get_model(agent["id"])
             self.assertIsNotNone(model)
@@ -1393,6 +1415,13 @@ runpy.run_path(args[0],run_name='__main__')
                 for key in ("version", "actions", "horizons", "schema", "heads")
             }
             trained_agent = store.get_agent_config(agent["id"])
+            shared_models_reloaded = 0
+            if prior_agent_count:
+                reopened = Store(db)
+                for saved_id, saved_model in {**preceding_models, agent["id"]: model}.items():
+                    self.assertEqual(reopened.get_model(saved_id), saved_model)
+                    self.assertEqual(reopened.get_agent_config(saved_id)["mode"], "shadow")
+                    shared_models_reloaded += 1
             if own_history_id is not None:
                 experiences = store.list_historical_experiences(agent["id"])
                 self.assertTrue(experiences)
@@ -1408,6 +1437,7 @@ runpy.run_path(args[0],run_name='__main__')
                 self.assertEqual(len(store.list_feedback(agent['id'])),1)
             return {
                 "fixture_agents": len(store.list_agents()),
+                "shared_models_reloaded": shared_models_reloaded,
                 "fixture_state_entities": len(state_map),
                 "sequence_chunks_completed": result.get('sequence_chunks_completed'),
                 "stateful_replay": (result.get('temporal_replay') or {}).get('continuation'),

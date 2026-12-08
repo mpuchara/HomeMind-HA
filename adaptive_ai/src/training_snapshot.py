@@ -25,12 +25,37 @@ HISTORY_EVENTS = 'entity_history'
 HISTORY_FENCES = '__training_history_windows'
 WINDOWS = {FEATURE_EVENTS: ('feature', FEATURE_FENCES), HISTORY_EVENTS: ('history', HISTORY_FENCES)}
 CONTEXT_CHECKPOINTS = {'home_checkpoints': 'model', 'adaptive_presence_checkpoints': 'model_json'}
+REPLAY_PAYLOAD_TABLES = frozenset(CONTEXT_CHECKPOINTS) | {
+    HISTORY_EVENTS, FEATURE_EVENTS, 'provenance_events', 'provenance_history_links',
+}
 
 
 class TrainingInputChanged(RuntimeError):
     def __init__(self, table, reason):
         self.table = table
         super().__init__(f'Training input prefix changed: {table}; {reason}; previous model retained')
+
+
+class SharedTrainingPayloadGuard:
+    """Keep accidental reads of deliberately empty worker tables from being evidence."""
+
+    def __init__(self):
+        self.denied_table = None
+
+    def authorize(self, action, table, column, database, source):
+        if action == sqlite3.SQLITE_READ and table in REPLAY_PAYLOAD_TABLES:
+            if self.denied_table is None:
+                self.denied_table = table
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def require_clean(self):
+        if self.denied_table is not None:
+            from history_recovery import RecoveryUnavailable
+
+            raise RecoveryUnavailable(
+                f'Frozen training history unavailable for {self.denied_table}; previous model retained'
+            )
 
 
 def changed_columns(columns, excluded=()):

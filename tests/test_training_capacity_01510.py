@@ -1,4 +1,5 @@
 """Generation quota and archive-page regressions (no HA connection)."""
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
@@ -38,8 +39,8 @@ class TrainingCapacityTests(unittest.TestCase):
     def test_real_sqlite_full_is_reported_as_storage_pressure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            def fill(preparation, gaps):
-                with sqlite3.connect(preparation.working) as conn:
+            def fill(preparation, gaps, **options):
+                with closing(sqlite3.connect(preparation.working)) as conn:
                     conn.execute('CREATE TABLE payload(data BLOB)')
                     conn.execute('PRAGMA max_page_count=4')
                     conn.execute('INSERT INTO payload VALUES(zeroblob(100000))')

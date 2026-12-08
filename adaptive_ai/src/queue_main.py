@@ -36,12 +36,12 @@ def training_timing_report(profile):
             'lock_wait_seconds', 'throttle_seconds', 'commit_seconds', 'wal_peak_bytes',
             'generation_scratch_bytes', 'payload_rows_fetched', 'unique_rows_copied',
             'committed_batches', 'pending_batches', 'copy_commits', 'copy_commit_payload_bytes',
-            'history_copy_rows_per_second',
+            'history_copy_rows_per_second', 'history_validation_rows_per_second', 'validation_pages',
             'history_entities_done', 'history_entities_total', 'sqlite_busy_retries')),
         'worker': numbers(process, (
             'wall_seconds', 'cpu_seconds', 'peak_rss_mb', 'rss_mb', 'read_bytes',
             'write_bytes', 'sqlite_busy_retries', 'storage_retry_attempt', 'memory_limit_mb',
-            'wal_bytes', 'wal_limit_bytes', 'wal_committed_copy_rows', 'wal_completed_copy_queries')),
+            'wal_bytes', 'wal_limit_bytes', 'wal_checkpointed_preparation_rows', 'wal_completed_preparation_queries')),
         'phases': numbers(profile.get('training_phase_timings') or {}, (
             'replay_seconds', 'replay_driver_rows_processed', 'rewarded_dwells',
             'feature_snapshot_build_seconds', 'tiny_mlp_finalization_seconds',
@@ -58,9 +58,12 @@ def training_timing_report(profile):
             'preparation_wall_seconds', 'preparation_index_seconds', 'preparation_checkpoint_commit_seconds',
             'copy_commits', 'copy_commit_payload_bytes',
             'preparation_cpu_seconds', 'skipped_records', 'sqlite_busy_retries', 'sqlite_busy_wait_seconds')))
+        validated = recovery.get('shared_validation_tables', {}).values()
+        result['preparation']['shared_verified_rows'] = sum(
+            table.get('source_rows_scanned', 0) for table in validated)
         result['preparation']['payload_rows_fetched_total'] = sum(
             table.get('payload_rows_fetched', table.get('source_rows_scanned', 0))
-            for table in recovery.get('copy_tables', {}).values())
+            for table in (*recovery.get('copy_tables', {}).values(), *validated))
     return result
 
 

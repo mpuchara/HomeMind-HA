@@ -72,6 +72,7 @@ class Store:
         # request keyset-paged archive reads. Both are process-local switches: the
         # realtime process keeps the ordinary Store contract unchanged.
         self.training_publish_guard = None
+        self.training_shared_payload_guard = None
         self.checkpointed_archive_reads = False
         self.replay_segment = None
         # Isolated historical workers attach to an already-initialized parent database.
@@ -475,6 +476,8 @@ class Store:
                 if isinstance(c, BudgetConnection):
                     self.storage_budget.install(c)
                     c.storage_write_admission = self.admit_background_write
+                if self.training_shared_payload_guard is not None:
+                    c.set_authorizer(self.training_shared_payload_guard.authorize)
             with c:
                 if trace:
                     body_started = time.perf_counter()
@@ -1582,7 +1585,10 @@ class Store:
         self.replay_segment = (lo, hi)
 
     def open_archive_reader(self):
-        return open_archive_reader(self.path, segment=self.replay_segment)
+        reader = open_archive_reader(self.path, segment=self.replay_segment)
+        if self.training_shared_payload_guard is not None:
+            reader.set_authorizer(self.training_shared_payload_guard.authorize)
+        return reader
 
     def archive_iter(self, start_ts=None, end_ts=None, entity_ids=None, chunk_size=2000):
         """Stream history rows without materializing the archive.

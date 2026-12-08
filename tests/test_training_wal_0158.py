@@ -886,6 +886,12 @@ process._supervise_generation(history,900,77000,job,root/'kill-wait.job.json')
         self.assertEqual(store.get_model(agent['id']),before)
 
     def test_repeated_real_wal_pauses_with_committed_progress_finish_the_same_copy(self):
+        self._assert_repeated_wal_pauses_resume_preparation(prefer_shared_history=False)
+
+    def test_repeated_real_wal_pauses_resume_shared_history_validation(self):
+        self._assert_repeated_wal_pauses_resume_preparation(prefer_shared_history=True)
+
+    def _assert_repeated_wal_pauses_resume_preparation(self, *, prefer_shared_history):
         import storage
         import training_process as process
         store = self.store
@@ -917,7 +923,7 @@ process._supervise_generation(history,900,77000,job,root/'kill-wait.job.json')
             return original_checkpoint(preparation)
         def attempt(*args):
             try:
-                return self.fixture.prepare()
+                return self.fixture.prepare(prefer_shared_history=prefer_shared_history)
             except StoragePressure as exc:
                 self.assertEqual(exc.reason,'wal_budget')
                 self.assertEqual(exc.durable_copy_progress,durable_pauses[-1])
@@ -933,8 +939,12 @@ process._supervise_generation(history,900,77000,job,root/'kill-wait.job.json')
         self.assertEqual(report['status'],'READY')
         self.assertTrue(report['resumed'])
         with closing(sqlite3.connect(destination)) as actual:
-            self.assertEqual(actual.execute('SELECT * FROM entity_history ORDER BY id').fetchall(),expected)
+            self.assertEqual(actual.execute('SELECT * FROM entity_history ORDER BY id').fetchall(),
+                             [] if prefer_shared_history else expected)
             self.assertEqual(actual.execute('PRAGMA quick_check').fetchone(),('ok',))
+        if prefer_shared_history:
+            self.assertEqual(report['history_payload_mode'], 'shared_verified')
+            self.assertEqual(report['shared_validation_tables']['entity_history']['source_rows_scanned'], len(expected))
 
     def test_worker_bootstrap_rejection_retries_once_under_parent_supervision(self):
         import storage
