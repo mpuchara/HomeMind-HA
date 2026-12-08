@@ -35,3 +35,5 @@ Próba domyślnego workera po wdrożeniu shared_verified na Windowsie. Baza źr�
 Osobna próba dwuczęściowego treningu na instalacji testowej z 26 konfiguracjami agentów i 245 encjami stanu zakończyła się publikacją Shadow. Podczas pracy źródło otrzymało 5816 zapisów testowych. Worker zweryfikował po pięć checkpointów Home Belief i Adaptive Presence bez ich kopiowania. Trening tego workera trwał 96,22 s na hoście.
 
 Próba publikacji 5002 doświadczeń na Windowsie. Weryfikacja i zapis kolejnych porcji zajęły 539,09 ms, a końcowa transakcja aktywacji 11,83 ms. Odczyt po transakcji potwierdził liczbę doświadczeń i tryb Shadow. To pojedynczy pomiar hosta.
+
+Próba rzeczywistego Resume na Windowsie zachowała 479 istniejących doświadczeń i ich ID. Do głównej tabeli dopisano 119 nowych wierszy. Model i aktywny zestaw doświadczeń sprawdzono po ponownym otwarciu Store.

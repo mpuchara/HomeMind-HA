@@ -467,14 +467,75 @@ class RealRecoveryTests(unittest.TestCase):
         trained.save_model(aid, dict(marker='resumed'))
         with trained.conn() as conn:
             manifest = json.loads(conn.execute("SELECT payload FROM recovery_manifest").fetchone()[0])
-            manifest.update(status="TRAINED", publication_token="resumed-fixture")
+            manifest.update(status="TRAINED", publication_token="resumed-fixture", rebuild=False)
             conn.execute("UPDATE recovery_manifest SET payload=?", (json.dumps(manifest),))
+            conn.execute("UPDATE historical_experiences SET reward=reward+5 WHERE agent_id=? AND target_history_id=1", (aid,))
+        with self.assertRaisesRegex(RecoveryUnavailable, "Resume changed or lost an existing experience"):
+            publish_generation(self.store, self.destination, aid, fingerprint,
+                               agent_config_fingerprint, job_id="generation-second")
+        self.assertEqual(self.store.list_historical_experiences(aid), previous)
+        with trained.conn() as conn:
+            conn.execute("UPDATE historical_experiences SET reward=reward-5 WHERE agent_id=? AND target_history_id=1", (aid,))
         publish_generation(self.store, self.destination, aid, fingerprint,
                            agent_config_fingerprint, job_id="generation-second")
         self.assertEqual(self.store.get_model(aid)["marker"], "resumed")
         self.assertEqual(self.store.historical_experience_target_ids(aid), {1, 4000, 4100})
+        current = self.store.list_historical_experiences(aid)
+        self.assertEqual([row for row in current if row["target_history_id"] != 4100], previous)
+        self.assertFalse(self.store.add_historical_experience(aid, 1, 1, 1., 1., 30., {0: 1.}))
+        with self.store.conn() as conn:
+            active = conn.execute("SELECT training_experience_generation FROM agents WHERE id=?", (aid,)).fetchone()[0]
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM historical_experiences WHERE agent_id=? AND generation_id=?", (aid, active),
+            ).fetchone()[0], 1)
         self.assertTrue(generation_already_published(self.store, aid, "generation-first"))
         self.assertTrue(generation_already_published(self.store, aid, "generation-second"))
+        self.destination = self.root / "resumed-again.db"
+        self.recover(agent_id=aid, rebuild=False)
+        with patch.dict('os.environ', ADAPTIVE_AI_TRAINING_WORKER='1'):
+            trained = Store(self.destination)
+        self.assertEqual(trained.list_historical_experiences(aid), current)
+        trained.add_historical_experience(aid, 4200, 1, 1., 1., 30., {0: 1.})
+        trained.save_model(aid, dict(marker='resumed-again'))
+        with trained.conn() as conn:
+            manifest = json.loads(conn.execute("SELECT payload FROM recovery_manifest").fetchone()[0])
+            manifest.update(status="TRAINED", publication_token="resumed-again", rebuild=False)
+            conn.execute("UPDATE recovery_manifest SET payload=?", (json.dumps(manifest),))
+        publish_generation(self.store, self.destination, aid, fingerprint,
+                           agent_config_fingerprint, job_id="generation-third")
+        reopened = Store(self.source)
+        self.assertEqual(reopened.historical_experience_target_ids(aid), {1, 4000, 4100, 4200})
+        self.assertEqual(reopened.list_historical_experiences(aid)[1:], current)
+        with reopened.conn() as conn:
+            active = conn.execute("SELECT training_experience_generation FROM agents WHERE id=?", (aid,)).fetchone()[0]
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM training_experience_segments WHERE generation_id=?", (active,),
+            ).fetchone()[0], 2)
+
+    def test_resume_does_not_reuse_an_expired_experience_watermark(self):
+        agent, _ = self._trained_generation()
+        aid = agent["id"]
+        fingerprint = agent_config_fingerprint(agent)
+        publish_generation(self.store, self.destination, aid, fingerprint, agent_config_fingerprint)
+        expired = self.store.get_model(aid)["_history_watermark"]
+        with self.store.conn() as conn:
+            conn.execute("DELETE FROM historical_experiences WHERE agent_id=? AND id=?", (aid, expired))
+        existing = self.store.list_historical_experiences(aid)
+        self.assertEqual(len(existing), 1)
+        self.destination = self.root / "resumed-after-expiry.db"
+        self.recover(agent_id=aid, rebuild=False)
+        with patch.dict('os.environ', ADAPTIVE_AI_TRAINING_WORKER='1'):
+            trained = Store(self.destination)
+        self.assertTrue(trained.add_historical_experience(aid, 4100, 1, 1., 1., 30., {0: 1.}))
+        self.assertGreater(trained.list_historical_experiences(aid)[0]["id"], expired)
+        trained.save_model(aid, dict(marker='resumed-after-expiry'))
+        with trained.conn() as conn:
+            manifest = json.loads(conn.execute("SELECT payload FROM recovery_manifest").fetchone()[0])
+            manifest.update(status="TRAINED", publication_token="resumed-after-expiry", rebuild=False)
+            conn.execute("UPDATE recovery_manifest SET payload=?", (json.dumps(manifest),))
+        publish_generation(self.store, self.destination, aid, fingerprint, agent_config_fingerprint)
+        self.assertEqual(self.store.list_historical_experiences(aid)[1:], existing)
+        self.assertEqual(self.store.historical_experience_target_ids(aid), {1, 4100})
 
     def test_new_correct_during_training_rejects_publication_without_losing_label(self):
         agent,before = self._trained_generation()

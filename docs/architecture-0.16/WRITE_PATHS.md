@@ -26,3 +26,5 @@ Selekcja cech, ocena kontekstu i odcisk zakresu wznowienia czytają główną ba
 W trybie shared_verified worker zapisuje w prywatnej bazie kursory walidacji i wyniki treningu. Przygotowanie czyta ładunek historyczny w trybie read-only i nie zapisuje go w prywatnej bazie. Ścieżka odzyskiwania zapisuje dane według własnych kursorów. Proces nadrzędny nadal zatwierdza publikację modelu.
 
 Proces nadrzędny zapisuje doświadczenia przygotowywanej generacji w transakcjach do 128 rekordów z limitem szacowanego ładunku 2 MiB. Większy pojedynczy rekord ma osobną porcję. Stronę z pliku workera odczytuje przed wejściem pod blokadę zapisu. Transakcja aktywacji zmienia wskaźnik, model, cykl życia i potwierdzenie publikacji. Retencja pomija aktywnie przygotowywane wyniki.
+
+Przy Resume proces nadrzędny zapisuje zakresy odziedziczonych doświadczeń i nowe rekordy. Każdy zakres wskazuje bezpośrednio fizyczną generację źródłową. Odczyty aktualnego modelu obejmują odziedziczone doświadczenia i nowe rekordy, a deduplikacja sprawdza oba zbiory.

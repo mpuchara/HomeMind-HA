@@ -12,6 +12,7 @@ Explicit Full Rebuild / config-change workflows keep the existing historical reb
 path. Candidate policies remain hidden from normal runtime enumeration and this module
 never creates ActionIntent, calls Executor, or invokes Home Assistant services.
 """
+from model_generations import delete_experience_generations
 import json
 import math
 import time
@@ -170,7 +171,7 @@ def _copy_parent_snapshot(manager, parent_id, candidate_id, *, validate_correct=
         )
 
         c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (str(candidate_id),))
-        c.execute("DELETE FROM training_model_generations WHERE agent_id=?", (str(candidate_id),))
+        delete_experience_generations(c, str(candidate_id))
         c.execute("UPDATE agents SET training_experience_generation='' WHERE id=?", (str(candidate_id),))
         c.execute(
             """INSERT INTO historical_experiences

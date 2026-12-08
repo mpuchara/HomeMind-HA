@@ -13,6 +13,7 @@ transaction. Until that transaction commits the old generation remains the Live 
 """
 from __future__ import annotations
 
+from model_generations import delete_experience_generations
 import json
 import time
 
@@ -473,7 +474,7 @@ def install(manager):
                                     c.execute(f"DELETE FROM {table} WHERE agent_id=?", (surrogate_id,))
                             c.execute("DELETE FROM rl_feedback WHERE agent_id=?", (surrogate_id,))
                             c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (surrogate_id,))
-                            c.execute("DELETE FROM training_model_generations WHERE agent_id=?", (surrogate_id,))
+                            delete_experience_generations(c, surrogate_id)
                             c.execute("DELETE FROM rl_models WHERE agent_id=?", (surrogate_id,))
                             c.execute("DELETE FROM agents WHERE id=?", (surrogate_id,))
                         c.execute("DELETE FROM agent_candidates WHERE parent_agent_id=?", (root_id,))

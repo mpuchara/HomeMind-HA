@@ -2565,6 +2565,7 @@ def _worker_main(job, transport):
             generation_report['quality'] = dict(experiences=experiences, benchmark_samples=trained_agent.get('benchmark_samples'),
                 segments=len(chunks), status='SUFFICIENT', skipped_records=None)
             generation_report['status'] = 'TRAINED'
+            generation_report['rebuild'] = bool(job.get('generation_rebuild'))
             generation_report['publication_token'] = uuid.uuid4().hex
             result.pop("history_quality")
             with STORE.conn() as conn:

@@ -16,7 +16,7 @@ import sqlite3
 import time
 
 from history_recovery import CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint, correct_predicate
-from model_generations import ACTIVE_EXPERIENCE, active_experience_generation, install_active_experience_view
+from model_generations import INHERITED_EXPERIENCE, active_experience_generation, install_active_experience_view
 from sqlite_background import is_sqlite_corruption, is_sqlite_busy
 from training_budget import TRAINING_BUDGET
 from training_snapshot import CONTEXT_CHECKPOINTS, HISTORY_EVENTS, REPLAY_PAYLOAD_TABLES, TrainingInputChanged, archive_entity_snapshot, shared_history_page
@@ -422,6 +422,8 @@ class Preparation:
         # Larger archive pages amortize source seeks, guards and durable cursor writes.
         # Entity-scoped metadata has the same indexed, bounded reader contract.
         page_limit = 512 if history or strategy in ('entity_time_keyset', 'shared_history_validation') else 128
+        experience_generations = (dict(self.dst.execute("SELECT id,training_experience_generation FROM agents"))
+                                  if table == 'historical_experiences' else None)
         while True:
             self.checkpoint()
             if history_range is not None:
@@ -491,9 +493,14 @@ class Preparation:
                 self.emit(table, strategy)
                 continue
             columns = [c for c in batch[0].keys() if c!='__copy_rowid']
+            payload = [
+                tuple(experience_generations.get(r["agent_id"], "") if c == "generation_id" and experience_generations is not None
+                      else r[c] for c in columns)
+                for r in batch
+            ]
             before = self.dst.total_changes
             self.sql(self.dst,'executemany',f'INSERT OR IGNORE INTO {quote(table)} ({",".join(map(quote,columns))}) VALUES ({",".join("?" for _ in columns)})',
-                     [tuple(r[c] for c in columns) for r in batch])
+                     payload)
             inserted = self.dst.total_changes-before
             metric['rows_copied'] += inserted
             metric['unique_rows_copied'] = metric['rows_copied']
@@ -576,13 +583,14 @@ class Preparation:
             if 'agent_id' in columns and ids:
                 if name == 'historical_experiences':
                     active = active_experience_generation(self.dst, self.agent_id)
-                    return 'agent_id=? AND generation_id=?', (self.agent_id, active), 'selected_agent_generation'
+                    return (f'agent_id=? AND (generation_id=? OR {INHERITED_EXPERIENCE})',
+                            (self.agent_id, active, active), 'selected_agent_generation')
                 if name in ('rl_models','historical_experiences','tiny_mlp_shadow_models'):
                     return 'agent_id=?',(self.agent_id,),'selected_agent'
                 return f'agent_id IN ({marks})',ids,'agent_family'
             if self.agent_id is None:
                 if name == 'historical_experiences':
-                    return f'generation_id={ACTIVE_EXPERIENCE}', (), 'active_generations'
+                    return 'id IN (SELECT id FROM active_historical_experiences)', (), 'active_generations'
                 return '',(),'legacy_fixture_scope'
             # No guessing a relation: keep schema, do not silently mis-scope Correct.
             if name in CORRECT_TABLES:
@@ -940,6 +948,16 @@ class Preparation:
                     continue
                 else:
                     self.copy(name,predicate,params,strategy=strategy)
+                    if name == 'historical_experiences' and self.agent_id:
+                        model = self.dst.execute("SELECT model_json FROM rl_models WHERE agent_id=?", (self.agent_id,)).fetchone()
+                        watermark = int(json.loads(model[0]).get('_history_watermark') or 0) if model else 0
+                        self.dst.execute(
+                            "INSERT INTO sqlite_sequence(name,seq) SELECT 'historical_experiences',? "
+                            "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='historical_experiences')", (watermark,),
+                        )
+                        self.dst.execute(
+                            "UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='historical_experiences'", (watermark,),
+                        )
             def guard_row(table):
                 metric=self.state['tables'][table]
                 metric['version_guard_rows_scanned']=metric.get('version_guard_rows_scanned',0)+1

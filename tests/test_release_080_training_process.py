@@ -797,6 +797,12 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(result["shared_models_reloaded"], 3)
         self.assertEqual(result["history_recovery"]["history_payload_mode"], "shared_verified")
 
+    def test_worker_resume_publishes_only_new_experience_rows(self):
+        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
+                                         inherit_storage_budget=True, resume_worker=True)
+        self.assertGreater(result["resume"]["reused"], 0)
+        self.assertGreater(result["resume"]["inserted"], 0)
+
     def test_generation_worker_projects_recorder_gap_without_writing_projection(self):
         result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
                                          inherit_storage_budget=True, http_gap=True)
@@ -841,7 +847,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                              parent_boundary=False, ram_index_disabled=False, private_driver=False,
                              linked_own_command=False, automatic_screening=False, force_history_copy=False,
                              context_payload=False, split_sequence=False, fail_shared_replay=False,
-                             prior_agent_count=0):
+                             prior_agent_count=0, resume_worker=False):
         with tempfile.TemporaryDirectory(prefix="hm-worker-smoke-") as root:
             db = Path(root) / "adaptive_ai.db"
             store = Store(db)
@@ -1435,9 +1441,54 @@ runpy.run_path(args[0],run_name='__main__')
             if other_model_before is not None:
                 self.assertEqual(store.get_model(other['id']),other_model_before)
                 self.assertEqual(len(store.list_feedback(agent['id'])),1)
+            resume_stats = {}
+            if resume_worker:
+                aid = agent["id"]
+                prior = {row["target_history_id"]: row for row in store.list_historical_experiences(aid)}
+                with store.conn() as conn:
+                    prior_physical = conn.execute(
+                        "SELECT COUNT(*) FROM historical_experiences WHERE agent_id=?", (aid,),
+                    ).fetchone()[0]
+                later = base + samples * 30
+                store.archive_batch([
+                    (entity, later + index * 30 + offset, "on" if index % 2 else "off", attrs, None, "test")
+                    for index in range(120)
+                    for entity, offset, attrs in (
+                        ("binary_sensor.motion", -2, {"device_class": "motion"}),
+                        ("switch.target", 0, {}),
+                    )
+                ])
+                resumed = dict(job, job_id="worker-native-resume", generation_rebuild=False,
+                               start_ts=later, end_ts=later + 120 * 30,
+                               result_path=str(Path(root) / "resume.result.json"))
+                resumed["train_kwargs"] = dict(job["train_kwargs"], qualify=False, benchmark=False)
+                resume_path = Path(root) / "resume.job.json"
+                prepare_parent_boundary(resumed, resume_path)
+                process = subprocess.run(
+                    [sys.executable, training_process.__file__, "--worker", str(resume_path)],
+                    env=env, cwd=str(Path(training_process.__file__).parent),
+                    capture_output=True, text=True, timeout=180,
+                )
+                resumed_result = json.loads(Path(resumed["result_path"]).read_text())
+                self.assertEqual(process.returncode, 0, resumed_result)
+                self.assertFalse(resumed_result["history_recovery"]["rebuild"])
+                publish_generation(store, resumed_result["generation_path"], aid,
+                                   resumed["agent_fingerprint"], agent_config_fingerprint,
+                                   job_id=resumed["job_id"])
+                reopened = Store(db)
+                active = {row["target_history_id"]: row for row in reopened.list_historical_experiences(aid)}
+                self.assertEqual({key: active[key] for key in prior}, prior)
+                with reopened.conn() as conn:
+                    physical = conn.execute(
+                        "SELECT COUNT(*) FROM historical_experiences WHERE agent_id=?", (aid,),
+                    ).fetchone()[0]
+                self.assertEqual(physical - prior_physical, len(active) - len(prior))
+                self.assertEqual(reopened.get_agent_config(aid)["mode"], "shadow")
+                resume_stats = dict(reused=len(prior), inserted=physical - prior_physical)
             return {
                 "fixture_agents": len(store.list_agents()),
                 "shared_models_reloaded": shared_models_reloaded,
+                "resume": resume_stats,
                 "fixture_state_entities": len(state_map),
                 "sequence_chunks_completed": result.get('sequence_chunks_completed'),
                 "stateful_replay": (result.get('temporal_replay') or {}).get('continuation'),

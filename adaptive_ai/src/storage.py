@@ -17,7 +17,7 @@ from storage_budget import BudgetConnection, StorageBudget, StoragePressure
 from archive_reads import archive_page, archive_query, install_replay_segment, open_archive_reader
 from sqlite_background import is_sqlite_busy
 from sqlite_health import SQLiteHealth
-from model_generations import ACTIVE_EXPERIENCE, install_experience_generations
+from model_generations import ACTIVE_EXPERIENCE, INSERT_ACTIVE_EXPERIENCE, delete_experience_generations, install_experience_generations
 
 ARCHIVE_REPLAY_PAGE_BYTES = 2 * 1024 * 1024
 
@@ -1051,7 +1051,7 @@ class Store:
         with self.lock, self.conn() as c:
             c.execute("DELETE FROM rl_feedback WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (agent_id,))
-            c.execute("DELETE FROM training_model_generations WHERE agent_id=?", (agent_id,))
+            delete_experience_generations(c, agent_id)
             c.execute("DELETE FROM rl_models WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM agents WHERE id=?", (agent_id,))
             for table in ('teaching_labels', 'decision_history'):
@@ -1216,7 +1216,7 @@ class Store:
             # User feedback is an audit/preference record, retained across rebuilds.
             c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM rl_models WHERE agent_id=?", (agent_id,))
-            c.execute("DELETE FROM training_model_generations WHERE agent_id=?", (agent_id,))
+            delete_experience_generations(c, agent_id)
             c.execute("""UPDATE agents SET training_state='training', mode='paused', benchmark_score=NULL, benchmark_samples=0,
                        training_experience_generation='',
                        benchmark_source=NULL, benchmark_detail_json='{}', benchmark_updated_at=NULL,
@@ -1304,7 +1304,7 @@ class Store:
         with self.lock, self.conn() as c:
             c.execute("DELETE FROM historical_experiences")
             c.execute("DELETE FROM rl_models")
-            c.execute("DELETE FROM training_model_generations")
+            delete_experience_generations(c)
             c.execute("""UPDATE agents SET training_state='training', mode='paused', benchmark_score=NULL, benchmark_samples=0,
                        training_experience_generation='',
                        benchmark_source=NULL, benchmark_detail_json='{}', benchmark_updated_at=NULL,
@@ -1754,10 +1754,8 @@ class Store:
         with self.lock, self.conn() as c:
             before = int(c.total_changes)
             c.executemany(
-                """INSERT OR IGNORE INTO historical_experiences
-                   (agent_id,target_history_id,created_at,action_index,action_value,reward,dwell_seconds,features_json,user_id,generation_id)
-                   VALUES(?,?,?,?,?,?,?,?,?,COALESCE((SELECT training_experience_generation FROM agents WHERE id=?),''))""",
-                [(*row, row[0]) for row in packed],
+                INSERT_ACTIVE_EXPERIENCE,
+                [(*row, row[0], row[0], row[1]) for row in packed],
             )
             return max(0, int(c.total_changes) - before)
 
@@ -1768,10 +1766,8 @@ class Store:
         )
         with self.lock, self.conn() as c:
             cur = c.execute(
-                """INSERT OR IGNORE INTO historical_experiences
-                   (agent_id,target_history_id,created_at,action_index,action_value,reward,dwell_seconds,features_json,user_id,generation_id)
-                   VALUES(?,?,?,?,?,?,?,?,?,COALESCE((SELECT training_experience_generation FROM agents WHERE id=?),''))""",
-                (*packed, packed[0]),
+                INSERT_ACTIVE_EXPERIENCE,
+                (*packed, packed[0], packed[0], packed[1]),
             )
             return cur.rowcount > 0
 

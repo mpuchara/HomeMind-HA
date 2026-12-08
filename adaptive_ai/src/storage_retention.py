@@ -222,6 +222,11 @@ class StorageRetention:
                             AND NOT EXISTS (SELECT 1 FROM historical_experiences h
                                 WHERE h.agent_id=g.agent_id AND h.generation_id=g.generation_id)
                             LIMIT ?)""", (cutoff, self.BATCH_ROWS))
+                        c.execute("""DELETE FROM training_experience_segments WHERE (generation_id,source_generation) IN (
+                            SELECT s.generation_id,s.source_generation FROM training_experience_segments s
+                            WHERE NOT EXISTS (SELECT 1 FROM training_model_generations g
+                                              WHERE g.generation_id=s.generation_id)
+                            LIMIT ?)""", (self.BATCH_ROWS,))
                         extra = """ AND NOT EXISTS (SELECT 1 FROM training_model_generations pending
                             WHERE pending.generation_id=historical_experiences.generation_id
                             AND pending.status IN ('staging','ready'))"""

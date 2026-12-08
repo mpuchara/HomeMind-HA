@@ -68,4 +68,6 @@ Znana luka Recorder lub wykryte podczas walidacji uszkodzenie uruchamia istniej�
 
 Proces nadrzędny zapisuje nową generację doświadczeń porcjami do trwałego rejestru. W trakcie zapisu widoczne pozostają model i doświadczenia poprzedniej generacji. Aktywacja przełącza w jednej transakcji wskaźnik doświadczeń, model, wynik walidacji, stan Shadow i powiązany model neuronowy. Correct, odczyty Candidate, deduplikacja oraz wznowienie korzystają z aktywnego zakresu.
 
-Po przerwaniu zapisu proces nadrzędny wznawia po ostatnim zatwierdzonym ID workera. Po zakończonym zapisie może aktywować generację z rejestru także bez pliku bazy workera, jeśli zachował się sprawdzony deskryptor i wynik. Przed aktywacją ponownie sprawdza konfigurację, topologię, granicę wejścia, Correct i poprzednie modele. Przygotowanie nadal zapisuje cały zestaw doświadczeń dla nowej generacji.
+Po przerwaniu zapisu proces nadrzędny wznawia po ostatnim zatwierdzonym ID workera. Po zakończonym zapisie może aktywować generację z rejestru także bez pliku bazy workera, jeśli zachował się sprawdzony deskryptor i wynik. Przed aktywacją ponownie sprawdza konfigurację, topologię, granicę wejścia, Correct i poprzednie modele.
+
+Resume porównuje istniejące doświadczenia z wynikiem workera w krótkich migawkach. Następna generacja zachowuje ich ID i odwołuje się bezpośrednio do poprzednich zakresów. Proces nadrzędny dopisuje tylko nowe doświadczenia. Rebuild publikuje niezależny zestaw, a wznowienie nadal przygotowuje widoczne doświadczenia w prywatnej bazie workera.

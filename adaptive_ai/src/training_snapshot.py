@@ -244,6 +244,7 @@ def schema_manifest(connection, names=None):
         tables={r[0] for r in connection.execute('SELECT name FROM __training_prefix_versions')}
         names=tables|{'agents','app_meta','entity_history_revision',
                       '__training_prefix_versions','__training_source_identity','__training_entity_prefix_versions'}
+        names |= {name for name in ('training_experience_segments', 'active_historical_experiences') if name in objects}
         names|={name for name in objects if name.startswith('__training_fence_')}
         names |= {fences for _, fences in WINDOWS.values() if fences in objects}
     return {name:hashlib.sha256(objects[name].encode()).hexdigest() if objects.get(name) is not None else None for name in sorted(names)}

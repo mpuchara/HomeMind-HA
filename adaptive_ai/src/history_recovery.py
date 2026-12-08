@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 from archive_reads import archive_read_snapshot, open_archive_reader
-from model_generations import active_experience_generation, stage_experiences
+from model_generations import active_experience_generation, inherited_experience_prefix, stage_experiences
 
 CONTRACT = "training-history-generation-v2"
 CORRECT_TABLES = ('rl_feedback', 'teaching_labels', 'teaching_rl_labels',
@@ -190,8 +190,21 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
         with store.conn() as conn, archive_read_snapshot(conn):
             if _publication_receipt(conn, agent_id, job_id):
                 return
-            _validate_publication(store, conn, manifest, agent_id, expected_fingerprint, fingerprint)
+            _, previous_model, _ = _validate_publication(store, conn, manifest, agent_id, expected_fingerprint, fingerprint)
             base_generation = active_experience_generation(conn, agent_id)
+        prefix_limit = 0
+        inherited_count, inherited_last_id, segments = 0, 0, []
+        boundary = (manifest.get("snapshot_lifecycle") or {}).get("boundary") or {}
+        if (manifest.get("rebuild") is False and previous_model is not None and base_generation
+                and "historical_experiences" in boundary.get("tables", {})):
+            prefix_limit = int(json.loads(previous_model[0]).get("_history_watermark") or 0)
+            with store.conn() as conn:
+                try:
+                    inherited_count, inherited_last_id, segments = inherited_experience_prefix(
+                        conn, trained, agent_id, base_generation, prefix_limit, cancelled=cancelled,
+                    )
+                except ValueError as exc:
+                    raise RecoveryUnavailable(str(exc)) from exc
 
         model_row = trained.execute(
             "SELECT model_json,updated_at FROM rl_models WHERE agent_id=?", (agent_id,),
@@ -223,10 +236,15 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
             source_watermark=source_watermark, updated_at=model_row["updated_at"],
             neural_available=neural_available,
         )
+        if inherited_count:
+            publication.update(inherited_count=inherited_count, prefix_limit=prefix_limit)
         try:
             stage_experiences(store, trained, agent_id, generation_id, job_id, base_generation,
                               model_row["model_json"], json.dumps(tuple(lifecycle)), neural_json,
                               json.dumps(publication),
+                              inherited_watermark=prefix_limit if segments else 0,
+                              inherited_count=inherited_count, inherited_last_id=inherited_last_id,
+                              segments=segments,
                               cancelled=cancelled)
         except RecoveryUnavailable:
             if generation_already_published(store, agent_id, job_id):
@@ -256,7 +274,7 @@ def _activate_generation(store, agent_id, expected_fingerprint, fingerprint, gen
         publication = json.loads(staged["publication_json"])
         if (publication["expected_fingerprint"] != expected_fingerprint
                 or publication["expected_count"] != staged["experience_count"]
-                or publication["source_watermark"] != staged["source_cursor"]):
+                or max(publication["source_watermark"], publication.get("prefix_limit", 0)) != staged["source_cursor"]):
             raise RecoveryUnavailable("Staged experience evidence does not match the worker result")
         if active_experience_generation(conn, agent_id) != staged["base_generation"]:
             raise RecoveryUnavailable("Active experience generation changed before publication")

@@ -2,7 +2,7 @@
 from contextlib import closing
 import time
 
-from archive_reads import bounded_archive_batch
+from archive_reads import archive_read_snapshot, bounded_archive_batch
 
 
 EXPERIENCE_COLUMNS = (
@@ -21,6 +21,15 @@ EXPERIENCE_TABLE = """CREATE TABLE historical_experiences (
     dwell_seconds REAL NOT NULL, features_json TEXT NOT NULL, user_id TEXT,
     generation_id TEXT NOT NULL DEFAULT '',
     UNIQUE(agent_id, generation_id, target_history_id))"""
+INSERT_ACTIVE_EXPERIENCE = f"""
+    INSERT OR IGNORE INTO historical_experiences({EXPERIENCE_NAMES},generation_id)
+    SELECT ?,?,?,?,?,?,?,?,?,COALESCE((SELECT training_experience_generation FROM agents WHERE id=?),'')
+    WHERE NOT EXISTS (SELECT 1 FROM active_historical_experiences
+                      WHERE agent_id=? AND target_history_id=?)
+"""
+INHERITED_EXPERIENCE = """EXISTS (SELECT 1 FROM training_experience_segments s
+    WHERE s.generation_id=? AND s.source_generation=historical_experiences.generation_id
+      AND historical_experiences.id<=s.through_id)"""
 
 
 def install_experience_generations(connection):
@@ -74,11 +83,21 @@ def install_experience_generations(connection):
 
 
 def install_active_experience_view(connection):
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='training_experience_segments'"
+    ).fetchone():
+        connection.execute("""CREATE TABLE training_experience_segments(
+            generation_id TEXT NOT NULL, source_generation TEXT NOT NULL, through_id INTEGER NOT NULL,
+            PRIMARY KEY(generation_id,source_generation)) WITHOUT ROWID""")
+        connection.execute("DROP VIEW IF EXISTS active_historical_experiences")
     columns = ", ".join(f"h.{name}" for name in ("id", *EXPERIENCE_COLUMNS))
     connection.execute(
         f"CREATE VIEW IF NOT EXISTS active_historical_experiences AS SELECT {columns} "
         "FROM agents a CROSS JOIN historical_experiences h "
         "WHERE h.agent_id=a.id AND h.generation_id=a.training_experience_generation "
+        f"UNION ALL SELECT {columns} FROM agents a CROSS JOIN training_experience_segments s "
+        "CROSS JOIN historical_experiences h WHERE s.generation_id=a.training_experience_generation "
+        "AND h.agent_id=a.id AND h.generation_id=s.source_generation AND h.id<=s.through_id "
         f"UNION ALL SELECT {columns} FROM historical_experiences h "
         "WHERE h.generation_id='' AND NOT EXISTS (SELECT 1 FROM agents WHERE id=h.agent_id)"
     )
@@ -91,8 +110,65 @@ def active_experience_generation(connection, agent_id):
     return row[0] if row is not None else ""
 
 
+def delete_experience_generations(connection, agent_id=None):
+    where, params = (" WHERE agent_id=?", (agent_id,)) if agent_id is not None else ("", ())
+    connection.execute(
+        "DELETE FROM training_experience_segments WHERE generation_id IN "
+        f"(SELECT generation_id FROM training_model_generations{where})", params,
+    )
+    connection.execute(f"DELETE FROM training_model_generations{where}", params)
+
+
+def inherited_experience_prefix(connection, trained, agent_id, base_generation, watermark, *, cancelled):
+    """Compare the stored rows and IDs before referencing the existing experiences."""
+    from storage import ARCHIVE_REPLAY_PAGE_BYTES
+
+    if not base_generation or watermark <= 0:
+        return 0, 0, []
+    sql = (f"SELECT id,{EXPERIENCE_NAMES} FROM active_historical_experiences "
+           "WHERE agent_id=? AND id>? AND id<=? ORDER BY id LIMIT 129")
+
+    def page(reader, after):
+        with closing(reader.execute(sql, (agent_id, after, watermark))) as cursor:
+            return bounded_archive_batch(cursor, ARCHIVE_REPLAY_PAGE_BYTES, max_rows=128)
+
+    count = last = 0
+    while True:
+        if cancelled():
+            raise InterruptedError("Training generation staging cancelled")
+        with archive_read_snapshot(connection):
+            if active_experience_generation(connection, agent_id) != base_generation:
+                raise ValueError("Active experience generation changed while comparing the Resume prefix")
+            live = page(connection, last)
+        worker = page(trained, last)
+        if live != worker:
+            raise ValueError("Resume changed or lost an existing experience")
+        rows, has_more = live
+        if rows:
+            count += len(rows)
+            last = rows[-1]["id"]
+        if not has_more:
+            break
+    if not count:
+        return 0, 0, []
+    segments = [tuple(row) for row in connection.execute(
+        """WITH candidates(source_generation,through_id) AS (
+               SELECT ?,? UNION ALL
+               SELECT source_generation,MIN(through_id,?) FROM training_experience_segments WHERE generation_id=?
+           ), present AS (
+               SELECT source_generation,(SELECT MAX(id) FROM historical_experiences h
+                   WHERE h.generation_id=candidates.source_generation AND h.agent_id=?
+                     AND h.id<=candidates.through_id) AS through_id FROM candidates
+           )
+           SELECT source_generation,through_id FROM present WHERE through_id IS NOT NULL ORDER BY source_generation""",
+        (base_generation, watermark, watermark, base_generation, agent_id),
+    )]
+    return count, last, segments
+
+
 def stage_experiences(store, trained, agent_id, generation_id, job_id, base_generation,
-                      model_json, lifecycle_json, neural_json, publication_json, *, cancelled):
+                      model_json, lifecycle_json, neural_json, publication_json, *,
+                      inherited_watermark=0, inherited_count=0, inherited_last_id=0, segments=(), cancelled):
     """Commit a complete isolated experience set in bounded, restartable transactions."""
     from history_recovery import RecoveryUnavailable
     from storage import ARCHIVE_REPLAY_PAGE_BYTES
@@ -102,13 +178,18 @@ def stage_experiences(store, trained, agent_id, generation_id, job_id, base_gene
         raise InterruptedError("Training generation staging cancelled")
     with store.lock, store.conn() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
+        inserted = connection.execute(
             """INSERT OR IGNORE INTO training_model_generations(
                 generation_id,agent_id,job_id,base_generation,model_json,lifecycle_json,neural_json,
-                publication_json,status,created_at)
-                VALUES(?,?,?,?,?,?,?,?,'staging',?)""",
-            (generation_id, *identity, time.time()),
+                publication_json,status,created_at,source_cursor,experience_count,watermark)
+                VALUES(?,?,?,?,?,?,?,?,'staging',?,?,?,?)""",
+            (generation_id, *identity, time.time(), inherited_watermark, inherited_count, inherited_last_id),
         )
+        if inserted.rowcount:
+            connection.executemany(
+                "INSERT INTO training_experience_segments VALUES(?,?,?)",
+                [(generation_id, source, through_id) for source, through_id in segments],
+            )
         stored = connection.execute(
             """SELECT agent_id,job_id,base_generation,model_json,lifecycle_json,neural_json,publication_json,
                       source_cursor,status
