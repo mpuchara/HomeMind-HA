@@ -337,6 +337,29 @@ class TrainingWALTests(unittest.TestCase):
             reference.close()
             shared.close()
 
+    def test_causal_home_checkpoint_is_shared_even_without_presence_sensors(self):
+        from archive_reads import open_archive_reader
+        from causal_home_statistics import CausalHomeStatistics
+        from context_engine import ContextEngine
+        from settings import DEFAULT_OPTIONS
+        from training_snapshot import SharedTrainingPayloadGuard
+
+        with self.store.conn() as conn:
+            conn.execute('CREATE TABLE IF NOT EXISTS home_checkpoints(ts REAL PRIMARY KEY,model TEXT NOT NULL)')
+            conn.execute('INSERT INTO home_checkpoints VALUES(?,?)', (800., '{}'))
+        report = self.fixture.prepare()
+        boundary = report['snapshot_lifecycle']['boundary']
+        source = (self.store.path, boundary, set(self.fixture.fixture.entities))
+        context = ContextEngine(DEFAULT_OPTIONS)
+        with closing(open_archive_reader(self.fixture.fixture.destination)) as private:
+            guard = SharedTrainingPayloadGuard()
+            private.set_authorizer(guard.authorize)
+            stats = CausalHomeStatistics(private, context, 900., 5000., shared_archive=source)
+            self.assertEqual(stats.entities, [])
+            self.assertEqual(stats._checkpoint()[0], '{}')
+            self.assertTrue(stats.reusable_for(private, context, 900., 5000., shared_archive=source))
+            guard.require_clean()
+
     def test_causal_home_statistics_match_frozen_copy_in_global_receipt_order(self):
         from archive_reads import open_archive_reader
         import causal_home_statistics as stats

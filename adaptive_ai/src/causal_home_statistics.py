@@ -36,6 +36,8 @@ class CausalHomeStatistics:
         self.start, self.end = float(start), float(end)
         self.entities = sorted(eid for eid in context.relevant_entities()
                                if context.evidence_metadata(eid).get('role') in self.ROLES)
+        # A global checkpoint is valid even when there are no scoped sensor events.
+        self.checkpoint_archive = shared_archive
         self.shared_archive = self._eligible_archive(shared_archive, self.entities, self.end)
         self.shared_reader = shared_reader
         self.shared_pages = 0
@@ -95,7 +97,7 @@ class CausalHomeStatistics:
         if (connection is not self.conn or context is not self.context
                 or float(start) != self.start or float(end) != self.end
                 or self._scope(context) != self._build_scope
-                or self._eligible_archive(shared_archive, self.entities, end) != self.shared_archive):
+                or shared_archive != self.checkpoint_archive):
             return False
         checkpoint = self._checkpoint()
         digest = hashlib.sha256()
@@ -127,7 +129,7 @@ class CausalHomeStatistics:
 
     def _checkpoint(self):
         return context_checkpoint_before(
-            self.conn, "home_checkpoints", self.start, self.shared_archive, source=self.shared_reader,
+            self.conn, "home_checkpoints", self.start, self.checkpoint_archive, source=self.shared_reader,
         )
 
     def _reader(self, path):
