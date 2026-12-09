@@ -3,7 +3,9 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
@@ -98,6 +100,55 @@ class RealRecoveryTests(unittest.TestCase):
                 (self.entities[0], 1000),
             ).fetchone()
             self.assertEqual(row, ("changed",))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'supervised Linux scratch policy')
+    def test_supervised_replay_rejects_unavailable_or_full_tmpfs_without_disk_fallback(self):
+        import storage
+        import training_process as process
+        import training_scratch as scratch
+        from storage_budget import StoragePressure
+
+        agent = self.store.create_agent(support.agent(target_entity=self.entities[0]))
+        job = dict(agent_id=agent['id'], options={}, result_path=str(self.root / 'capacity.result.json'),
+                   start_ts=900, end_ts=77000, generation_rebuild=True)
+        with patch.object(scratch, '_verified_tmpfs', return_value=False):
+            with self.assertRaises(StoragePressure) as unavailable:
+                process._prepare_parent_generation(SimpleNamespace(), job, self.store)
+        self.assertEqual(unavailable.exception.reason, 'training_tmpfs_unavailable')
+
+        directory = process._generation_path(job).parent
+        with (patch.object(storage, 'STORE', self.store),
+              patch.object(scratch.shutil, 'disk_usage', return_value=SimpleNamespace(free=12 * 1024**2))):
+            with self.assertRaises(StoragePressure) as full:
+                process._prepare_parent_generation(SimpleNamespace(), job, self.store)
+        self.assertEqual(full.exception.reason, 'training_tmpfs_capacity')
+        self.assertFalse((self.root / 'history_generations').exists())
+        self.assertEqual(list(directory.iterdir()), [])
+        directory.rmdir()
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'supervised Linux scratch policy')
+    def test_interrupted_replay_retires_tmpfs_artifact_only_after_worker_exit(self):
+        import training_process as process
+        from training_scratch import verify_directory
+
+        job = dict(job_id='abandoned', agent_id='agent', generation_storage='tmpfs',
+                   result_path=str(self.root / 'abandoned.result.json'),
+                   status_path=str(self.root / 'abandoned.status.json'))
+        job_path = self.root / 'abandoned.job.json'
+        job['checksum'] = process.descriptor_checksum(job)
+        process._atomic_json(job_path, job)
+        process._atomic_json(job['status_path'], {'worker_pid': 67532})
+        generation = process._generation_path(job)
+        verify_directory(generation.parent, create=True)
+        self.addCleanup(process._remove_worker_generation, job)
+        generation.write_bytes(b'isolated incomplete replay')
+        with patch.object(process, '_same_process_alive', return_value=True):
+            with self.assertRaises(process.WorkerSQLiteBusy):
+                process._retire_abandoned_replay(job, job_path)
+        self.assertTrue(generation.is_file())
+        with patch.object(process, '_same_process_alive', return_value=False):
+            process._retire_abandoned_replay(job, job_path)
+        self.assertFalse(generation.exists())
 
     def test_empty_rebuild_target_stops_before_copying_its_context(self):
         from training_generation import Preparation
@@ -357,12 +408,20 @@ class RealRecoveryTests(unittest.TestCase):
                    result_path=str(self.root / "ready.result.json"),
                    context_fingerprint=process.runtime_context_fingerprint({}, {}, dict(process.OPTIONS)))
         job_path = self.root / "ready.job.json"
+        if sys.platform.startswith('linux'):
+            job['generation_storage'] = 'tmpfs'
         job["checksum"] = process.descriptor_checksum(job)
         process._atomic_json(job_path, job)
         generation_path = process._generation_path(job)
-        generation_path.parent.mkdir()
+        if job.get('generation_storage') == 'tmpfs':
+            from training_scratch import verify_directory
+
+            verify_directory(generation_path.parent, create=True)
+        else:
+            generation_path.parent.mkdir()
+        self.addCleanup(process._remove_worker_generation, dict(job))
         trained_model = trained.get_model(aid)
-        self.destination.replace(generation_path)
+        shutil.copyfile(self.destination, generation_path)
         process._atomic_json(job["result_path"], dict(
             ok=True, format=process.RESULT_FORMAT, version=process.RESULT_VERSION, job_id=job["job_id"],
             generation_path=str(generation_path), generation_model=trained_model,
@@ -392,6 +451,7 @@ class RealRecoveryTests(unittest.TestCase):
             patch.object(process, "_snapshot_parent_context", return_value=({}, {}, {})),
             patch.object(process, "_run_isolated_training_attempt_impl") as start_worker,
         ):
+            job.pop('generation_storage', None)
             with self.assertRaisesRegex(sqlite3.IntegrityError, 'interrupted activation'):
                 process._run_isolated_training_attempt(history, 900, 77000, job, job_path)
             self.assertEqual(reopened.get_model(aid), before)
@@ -407,6 +467,7 @@ class RealRecoveryTests(unittest.TestCase):
                 conn.execute("""CREATE TRIGGER no_payload_delete_on_activation BEFORE DELETE ON historical_experiences
                     BEGIN SELECT RAISE(ABORT,'activation deleted replay rows'); END""")
             generation_path.unlink()
+            job.pop('generation_storage', None)
             self.assertEqual(process._run_isolated_training_attempt(history, 900, 77000, job, job_path), 301)
         start_worker.assert_not_called()
         self.assertTrue(history.training_process_status["resumed_publication"])

@@ -32,7 +32,7 @@ Przyjęcie pasywnego zdarzenia Candidate korzysta z osobnej krótkiej blokady ko
 
 Porcjowany replay używa kursora SQLite `(ts,id)` w trybie read-only. Każda porcja ma limit liczby rekordów i 2 MiB szacowanego ładunku w Pythonie. Pojedynczy większy rekord jest zwracany osobno. Migawka SQL jest zamykana przed przekazaniem porcji, co pozwala na checkpoint WAL podczas konsumpcji. Trackery i indeks RAM korzystają z odczytu. Budowa indeksu sprawdza budżet po każdym rekordzie, a aktualizacja causal seed Home Belief wybiera najnowszy przyczynowo dostępny rekord na encję. Raw okno Home Belief pozostaje bez zmian.
 
-Porcje przygotowania generacji walidują granicę encji i czytają rekordy w tej samej krótkiej migawce SQLite. Obejmuje to zwykły odczyt historii, causal seed i metadane obserwacji oraz provenance, wraz z odczytem kluczy i rekordów przy odzyskiwaniu tych metadanych. Pełna walidacja źródła nadal obowiązuje przed akceptacją generacji. Worker nadal zapisuje prywatną kopię na dysku.
+Porcje przygotowania generacji walidują granicę encji i czytają rekordy w tej samej krótkiej migawce SQLite. Obejmuje to zwykły odczyt historii, causal seed i metadane obserwacji oraz provenance, wraz z odczytem kluczy i rekordów przy odzyskiwaniu tych metadanych. Pełna walidacja źródła nadal obowiązuje przed akceptacją generacji.
 
 Tracker łączy odczyty SQL archiwum i dziennika cech w jednej migawce dla odczytu as-of, porcji przyrostowej i aktualizacji causal seed. Odczyt przejść z archiwum obejmuje stan początkowy i przedział w jednej migawce. Migawki kończą się przed interpretacją wyników. Regresja wykonuje commit między odczytem archiwum i dziennika oraz sprawdza widoczność dopiero przy następnej operacji.
 
@@ -64,7 +64,9 @@ Selekcja cech i ocena kontekstu czytają wiele encji ze wspólnej historii. Każ
 
 Domyślne przygotowanie zdrowego workera waliduje historię, dziennik cech, provenance i checkpointy kontekstu porcjami bez kopiowania tych danych. Prywatna baza przechowuje metadane, trwałe kursory walidacji, konfigurację, doświadczenia i wynik. Tryb shared_verified blokuje próbę odczytu pustego ładunku z prywatnej bazy i odrzuca wynik, gdy wspólne wejście przestaje być dostępne.
 
-Znana luka Recorder lub wykryte podczas walidacji uszkodzenie uruchamia istniejące izolowane odzyskiwanie. Kursor kopiowania jest wtedy niezależny od kursora walidacji. Prywatna baza wynikowa oraz baza używana do odzyskiwania nadal powstają na dysku.
+Nowe nadzorowane treningi na Linuksie tworzą bazę przygotowania, replayu i wyników w prywatnym katalogu zweryfikowanego `tmpfs` pod `/dev/shm`. Proces nadrzędny i worker sprawdzają rzeczywiste montowanie. Limit uwzględnia wolne miejsce, pamięć hosta i cgroup, rezerwę 8 MiB oraz miejsce na dziennik SQLite. Brak montowania albo pojemności zatrzymuje zadanie z zachowaniem aktywnego modelu. Po utracie `tmpfs` kompletny wynik w trwałym rejestrze nadal można aktywować. Niedokończony trening można ponowić na podstawie zachowanego archiwum.
+
+Znana luka Recorder lub wykryte podczas walidacji uszkodzenie nadal uruchamia izolowaną kopię z własnym kursorem w `tmpfs`. Bezpośrednie testy Windows korzystają z lokalnego systemu plików. Fizyczne zapisy związane ze swapem systemowym i limity na Raspberry Pi wymagają pomiaru na urządzeniu.
 
 Proces nadrzędny zapisuje nową generację doświadczeń porcjami do trwałego rejestru. W trakcie zapisu widoczne pozostają model i doświadczenia poprzedniej generacji. Aktywacja przełącza w jednej transakcji wskaźnik doświadczeń, model, wynik walidacji, stan Shadow i powiązany model neuronowy. Correct, odczyty Candidate, deduplikacja oraz wznowienie korzystają z aktywnego zakresu.
 

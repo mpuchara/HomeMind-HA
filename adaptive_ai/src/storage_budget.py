@@ -152,7 +152,7 @@ class StorageBudget:
         return {'ADAPTIVE_AI_STORAGE_WORKER': '1',
                 'ADAPTIVE_AI_STORAGE_BUDGET': json.dumps(data, separators=(',', ':'))}
 
-    def generation_budget(self, path, maximum_bytes):
+    def generation_budget(self, path, maximum_bytes, *, volatile=False):
         """Retarget trusted frozen policy to an owned generation, not env input.
 
         The inherited environment remains bound to the original database. Parsing
@@ -165,6 +165,14 @@ class StorageBudget:
         child.__dict__=dict(self.__dict__)
         child.path=Path(path)
         child.db_limit=min(self.db_limit,max(4096,int(maximum_bytes)))
+        if volatile:
+            from training_scratch import TMPFS_RESERVE
+
+            child.mode = 'manual'
+            child.reserve = TMPFS_RESERVE
+            child.hard_reserve = TMPFS_RESERVE // 2
+            child.wal_limit = min(self.wal_limit, child.db_limit)
+            child.transport_disk_budget = self
         child.lock=threading.Lock()
         child.local=threading.local()
         child.recovery_event=None

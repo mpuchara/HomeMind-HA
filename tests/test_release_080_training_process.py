@@ -1060,6 +1060,14 @@ class ActualWorkerSmoke(unittest.TestCase):
                         self.assertTrue(resumed["reused"])
                 descriptor["checksum"] = training_process.descriptor_checksum(descriptor)
                 path.write_text(json.dumps(descriptor), encoding="utf-8")
+                if sys.platform.startswith('linux'):
+                    from training_scratch import verify_directory
+
+                    self.assertEqual(descriptor['generation_storage'], 'tmpfs')
+                    generation = training_process._generation_path(descriptor)
+                    verify_directory(generation.parent)
+                    self.assertFalse((Path(root) / 'history_generations').exists())
+                    self.addCleanup(training_process._remove_worker_generation, dict(descriptor))
 
             preceding_models = {}
             if corruption_recovery:

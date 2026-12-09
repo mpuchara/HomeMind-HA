@@ -39,3 +39,7 @@ Próba publikacji 5002 doświadczeń na Windowsie. Weryfikacja i zapis kolejnych
 Próba rzeczywistego Resume na Windowsie zachowała 479 istniejących doświadczeń i ich ID. Do głównej tabeli dopisano 119 nowych wierszy. Model i aktywny zestaw doświadczeń sprawdzono po ponownym otwarciu Store.
 
 W porównaniu workera odczytującego odziedziczone doświadczenia ze wspólnej bazy z workerem kopiującym wejście prywatna tabela zawierała 119 zamiast 598 wierszy. Obie próby opublikowały zgodny model i zestaw doświadczeń, zachowując ID poprzednich prób. Wynik dotyczy liczby zapisanych wierszy w tej tabeli.
+
+W kontenerze linuksowym z `tmpfs` o rozmiarze 64 MiB uruchomiono Resume, ponowny start workera i dwa warianty odzyskiwania. Kontener z rzeczywistym montowaniem 12 MiB odmówił rozpoczęcia zadania z kodem `training_tmpfs_capacity`. Te pomiary opisują pojemność montowania i działanie limitu. Pomiar zapisów fizycznych i zużycia pamięci na Raspberry Pi pozostaje otwarty.
+
+Próba kolejki przez HTTP w kontenerze AMD64 objęła 3 agentów, 4 encje i 1920 obserwacji. Wszystkie trzy zadania opublikowały Shadow, a proces po restarcie ponownie odczytał pierwsze dwa modele. Worker trwał od 3,69 do 3,73 s z raportowanym szczytem RSS do 72,92 MiB. Test wykonał 7 zapytań do imitacji Recorder i 0 wywołań Control.

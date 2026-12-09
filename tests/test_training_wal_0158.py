@@ -1106,6 +1106,18 @@ process._supervise_generation(history,900,77000,job,root/'kill-wait.job.json')
         self.assertIsNot(generation.lock,source.lock)
         self.assertIsNot(generation.stats,source.stats)
 
+        from storage_files import atomic_text
+        from training_scratch import TMPFS_RESERVE
+
+        volatile = source.generation_budget(path, 16 * 1048576, volatile=True)
+        self.assertEqual(volatile.reserve, TMPFS_RESERVE)
+        self.assertEqual(volatile.db_limit, 16 * 1048576)
+        with (patch('storage_files.worker_storage_budget', return_value=volatile),
+              patch.object(source, 'sample', return_value={'sample_error': None}),
+              patch('storage_files.shutil.disk_usage', return_value=SimpleNamespace(free=source.reserve - 1))):
+            with self.assertRaisesRegex(StoragePressure, 'worker file would consume disk reserve'):
+                atomic_text(path.parent / 'tmpfs-result.json', '{}')
+
 
 if __name__=='__main__':
     unittest.main()

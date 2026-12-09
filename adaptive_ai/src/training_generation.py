@@ -690,9 +690,14 @@ class Preparation:
             store.lock.release()
 
     def run(self, http_gaps, *, bootstrap_only=False, require_bootstrap=False, source_store=None,
-            prefer_shared_history=False):
+            prefer_shared_history=False, volatile=False):
         require_bootstrap = require_bootstrap or os.environ.get("ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY") == "1"
-        self.destination.parent.mkdir(parents=True,exist_ok=True)
+        if volatile:
+            from training_scratch import TMPFS_RESERVE, generation_limit, verify_directory
+
+            verify_directory(self.destination.parent)
+        else:
+            self.destination.parent.mkdir(parents=True,exist_ok=True)
         if self.destination.exists():
             raise RecoveryUnavailable('Training generation already exists')
         if self.working.is_symlink():
@@ -718,8 +723,14 @@ class Preparation:
         from training_snapshot import install, capture, validate
         from storage_files import worker_storage_budget
         guard = worker_storage_budget()
-        self.reserve = guard.reserve
-        self.disk = generation_capacity(self.source, self.working, guard)
+        if volatile:
+            self.reserve = TMPFS_RESERVE
+            existing = self.working.stat().st_size if self.working.is_file() else 0
+            self.disk = generation_limit(self.working.parent, existing_bytes=existing,
+                                         maximum_bytes=guard.db_limit)
+        else:
+            self.reserve = guard.reserve
+            self.disk = generation_capacity(self.source, self.working, guard)
         if self.disk < 16*MIB or self.disk < scratch_bytes(self.working):
             raise generation_pressure('generation_capacity', self.working, self.disk, self.reserve)
         self.checkpoint()
@@ -790,6 +801,9 @@ class Preparation:
                 closing(sqlite3.connect(self.working,timeout=5)) as self.dst:
             self.src.row_factory = sqlite3.Row
             self.src.execute('PRAGMA query_only=ON')
+            if volatile:
+                self.src.execute('PRAGMA temp_store=MEMORY')
+                self.dst.execute('PRAGMA temp_store=MEMORY')
             # Payload budget and SQLite page cache are different resources.
             # Split the already RAM-admitted worker cache across these two connections.
             self.src.execute(f'PRAGMA cache_size=-{self.cache_mb*512}')
@@ -1400,7 +1414,7 @@ class Preparation:
 def prepare_generation(source,destination,entities,start,end,*,options=None,cancelled=lambda:False,
                        progress=lambda **kw:None,http_gaps=(),agent_id=None,rebuild=False,
                        restart_stale_history=False, bootstrap_only=False, require_bootstrap=False,
-                       source_store=None, prefer_shared_history=False):
+                       source_store=None, prefer_shared_history=False, volatile=False):
     # A retry closes its connections before waiting or opening another snapshot.
     entities=tuple(entities)
     deadline=None
@@ -1412,7 +1426,7 @@ def prepare_generation(source,destination,entities,start,end,*,options=None,canc
         try:
             report=preparation.run(http_gaps, bootstrap_only=bootstrap_only,
                                    require_bootstrap=require_bootstrap, source_store=source_store,
-                                   prefer_shared_history=prefer_shared_history)
+                                   prefer_shared_history=prefer_shared_history, volatile=volatile)
             report['sqlite_busy_retries']=retries
             report['sqlite_busy_wait_seconds']=round(busy_wait_seconds,3)
             if restarted_history:

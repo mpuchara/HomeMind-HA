@@ -1,4 +1,5 @@
 """A long index build is not a stalled history keyset."""
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -30,7 +31,7 @@ class FinalizationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             source=root/'archive.db'
-            with sqlite3.connect(source) as conn:
+            with closing(sqlite3.connect(source)) as conn, conn:
                 conn.execute('CREATE TABLE rl_models(agent_id TEXT PRIMARY KEY,model_json TEXT)')
                 conn.execute('CREATE TABLE entity_history(id INTEGER PRIMARY KEY AUTOINCREMENT,ts REAL)')
                 install(conn)
@@ -53,7 +54,7 @@ class FinalizationTests(unittest.TestCase):
             scratch=root/'history_generations'/('.preparing-'+key+'.db')
             scratch.parent.mkdir()
             identity=dict(contract=CONTRACT,source=str(source.resolve()),entities=['light.test'],start=0.,end=100.,agent_id='a',rebuild=True)
-            with sqlite3.connect(scratch) as conn:
+            with closing(sqlite3.connect(scratch)) as conn, conn:
                 conn.execute('CREATE TABLE __training_copy_state(id INTEGER PRIMARY KEY,payload TEXT)')
                 conn.execute('INSERT INTO __training_copy_state VALUES(1,?)',(json.dumps(dict(identity=identity,bootstrap_complete=True,boundary=boundary,model_fingerprint=None)),))
             history=SimpleNamespace(training_generation_rebuild=True)
@@ -62,7 +63,7 @@ class FinalizationTests(unittest.TestCase):
                 self.assertIsNotNone(adopted)
                 self.assertEqual(adopted['job']['app_version'],process.APP_VERSION)
                 self.assertEqual(adopted['job']['sequence_target_end_ts'],100.)
-                with sqlite3.connect(source) as conn:
+                with closing(sqlite3.connect(source)) as conn, conn:
                     conn.execute("UPDATE __training_prefix_versions SET epoch=epoch+1 WHERE name='entity_history'")
                 self.assertIsNone(process._recover_01510_preparation(history,'a',store))
 

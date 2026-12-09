@@ -659,7 +659,26 @@ def _generation_path(job):
     # SQLite data has its own quota; it must not consume the 128 MiB JSON/log
     # transport directory budget while a valid large generation is prepared.
     result=Path(job['result_path']).resolve()
-    return result.parent/'history_generations'/result.with_suffix('.generation.db').name
+    directory = result.parent / 'history_generations'
+    if job.get('generation_storage') == 'tmpfs':
+        from training_scratch import generation_directory
+
+        directory = generation_directory(result.parent)
+    return directory / result.with_suffix('.generation.db').name
+
+
+def _checked_generation_path(job, result):
+    from history_recovery import RecoveryUnavailable
+
+    generation = _generation_path(job)
+    reported_path = result.get('generation_path')
+    if not reported_path or Path(reported_path).resolve() != generation or generation.is_symlink():
+        raise RecoveryUnavailable('Worker reported an unexpected training generation path')
+    if job.get('generation_storage') == 'tmpfs' and generation.exists():
+        from training_scratch import verify_directory
+
+        verify_directory(generation.parent)
+    return generation
 
 
 def _prune_job_files(keep=12):
@@ -1437,6 +1456,7 @@ def _publish_completed_generation(history, store, job, result):
     from sqlite_background import background_sqlite
     publish_stop = getattr(history, 'stop_event', threading.Event())
     publish_cancel = getattr(history, 'job_cancel_event', None)
+    generation = _checked_generation_path(job, result)
 
     def publication_cancelled():
         return publish_stop.is_set() or (publish_cancel is not None and publish_cancel.is_set())
@@ -1445,7 +1465,7 @@ def _publish_completed_generation(history, store, job, result):
         # The transaction rolls back on BUSY. Release Store.lock before
         # backoff; do not rerun the already successful training.
         with background_sqlite(store, retryable=False):
-            return publish_generation(store,result['generation_path'],agent_id,
+            return publish_generation(store,generation,agent_id,
                 job['agent_fingerprint'],agent_config_fingerprint,job_id=job['job_id'],
                 publication_token=(result.get('history_recovery') or {}).get('publication_token'),
                 cancelled=publication_cancelled,
@@ -1489,40 +1509,68 @@ def _retained_worker_result(store, job, job_path):
             or result.get("format") != RESULT_FORMAT or result.get("version") != RESULT_VERSION
             or result.get("job_id") != job["job_id"]):
         return None
-    generation = _generation_path(job)
-    if (not result.get("generation_path") or Path(result["generation_path"]).resolve() != generation
-            or generation.is_symlink()):
-        return None
     from contextlib import closing
     from archive_reads import archive_read_snapshot, open_archive_reader
     from history_recovery import RecoveryUnavailable, staged_generation_matches
 
+    try:
+        generation = _checked_generation_path(descriptor, result)
+    except RecoveryUnavailable:
+        return None
     token = (result.get("history_recovery") or {}).get("publication_token")
     if not generation.is_file():
-        return result if staged_generation_matches(
+        if not staged_generation_matches(
             store, job["agent_id"], job["job_id"], token, result.get("generation_model"),
-        ) else None
-    with closing(open_archive_reader(generation)) as reader, archive_read_snapshot(reader):
-        manifest = json.loads(reader.execute("SELECT payload FROM recovery_manifest").fetchone()[0])
-        model = reader.execute(
-            "SELECT model_json FROM rl_models WHERE agent_id=?", (job["agent_id"],),
-        ).fetchone()
-    if (not token or token != manifest.get("publication_token")
-            or manifest["status"] != "TRAINED" or manifest.get("agent_id") != job["agent_id"]
-            or model is None or json.loads(model[0]) != result.get("generation_model")):
-        raise RecoveryUnavailable("Retained worker result does not match the saved generation")
+        ):
+            return None
+    else:
+        with closing(open_archive_reader(generation)) as reader, archive_read_snapshot(reader):
+            manifest = json.loads(reader.execute("SELECT payload FROM recovery_manifest").fetchone()[0])
+            model = reader.execute(
+                "SELECT model_json FROM rl_models WHERE agent_id=?", (job["agent_id"],),
+            ).fetchone()
+        if (not token or token != manifest.get("publication_token")
+                or manifest["status"] != "TRAINED" or manifest.get("agent_id") != job["agent_id"]
+                or model is None or json.loads(model[0]) != result.get("generation_model")):
+            raise RecoveryUnavailable("Retained worker result does not match the saved generation")
+    # The resume marker can predate preparation and carry no storage backend.
+    job['generation_storage'] = descriptor.get('generation_storage')
     return result
 
 
 def _remove_worker_generation(job):
     generation = _generation_path(job)
-    if generation.parent.parent != Path(job['result_path']).resolve().parent:
+    if job.get('generation_storage') == 'tmpfs':
+        from training_scratch import verify_directory
+
+        try:
+            verify_directory(generation.parent)
+        except StoragePressure:
+            return
+    elif generation.parent.parent != Path(job['result_path']).resolve().parent:
         return
     for suffix in ('', '-wal', '-shm', '-journal'):
         try:
             Path(str(generation) + suffix).unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _retire_abandoned_replay(job, job_path):
+    descriptor = _read_json(job_path, None)
+    if (not isinstance(descriptor, dict) or descriptor.get('checksum') != descriptor_checksum(descriptor)
+            or descriptor.get('generation_storage') != 'tmpfs'
+            or any(descriptor.get(key) != job.get(key) for key in ('job_id', 'agent_id', 'status_path', 'result_path'))):
+        return
+    generation = _generation_path(descriptor)
+    if not generation.is_file():
+        return
+    status_path = descriptor.get('status_path')
+    status = (_read_json(status_path, {}) if status_path else {}) or {}
+    pid = status.get('worker_pid')
+    if not isinstance(pid, int) or _same_process_alive(pid):
+        raise WorkerSQLiteBusy('Waiting for the previous worker to release its replay generation')
+    _remove_worker_generation(descriptor)
 
 
 def _publish_retained_worker_result(history, store, job, result):
@@ -1552,6 +1600,7 @@ def _run_isolated_training_attempt(history,start_ts,end_ts,job,job_path):
             result = _retained_worker_result(STORE, job, job_path)
             if result is not None:
                 return _publish_retained_worker_result(history, STORE, job, result)
+            _retire_abandoned_replay(job, job_path)
             return _run_isolated_training_attempt_impl(history,start_ts,end_ts,job,job_path)
     return _run_isolated_training_attempt_impl(history,start_ts,end_ts,job,job_path)
 
@@ -1576,6 +1625,13 @@ def _prepare_parent_generation(history, job, store):
     entities = sorted(training_history_scope(job, store))
     resource_profile = job.get("resource_profile", {})
     preparation_options = {**job["options"], **resource_profile.get("worker_options", {})}
+    job['generation_storage'] = 'tmpfs' if sys.platform.startswith('linux') else 'host_test_filesystem'
+    generation = _generation_path(job)
+    volatile = job['generation_storage'] == 'tmpfs'
+    if volatile:
+        from training_scratch import verify_directory
+
+        verify_directory(generation.parent, create=True)
     history.training_process_status = {
         "state": "starting", "message": "Preparing source boundary in the parent",
         "training_preparation_active": True,
@@ -1586,12 +1642,12 @@ def _prepare_parent_generation(history, job, store):
         )
 
     result = prepare_generation(
-        store.path, _generation_path(job), entities,
+        store.path, generation, entities,
         float(job.get("sequence_start_ts", job["start_ts"])),
         float(job.get("sequence_target_end_ts", job["end_ts"])),
         options=preparation_options, cancelled=cancelled, progress=progress,
         agent_id=str(job["agent_id"]), rebuild=bool(job.get("generation_rebuild")),
-        bootstrap_only=True, restart_stale_history=True, source_store=store,
+        bootstrap_only=True, restart_stale_history=True, source_store=store, volatile=volatile,
     )
     job["generation_entities"] = entities
     job["generation_bootstrap_retries"] = int(result["sqlite_busy_retries"])
@@ -2248,6 +2304,7 @@ def _worker_main(job, transport):
         from training_generation import TrainingBootstrapRequired
         from training_snapshot import SharedTrainingPayloadGuard
         generation_path = str(_generation_path(job))
+        volatile = job.get('generation_storage') == 'tmpfs'
         boot_status('Preparing consistent training generation', stage='history_recovery')
         entities = job.get("generation_entities")
         def recovery_progress(**fields):
@@ -2259,6 +2316,14 @@ def _worker_main(job, transport):
         try:
             if not isinstance(entities, list):
                 raise TrainingBootstrapRequired('Training worker descriptor has no parent source boundary')
+            if sys.platform.startswith('linux') and not volatile:
+                raise TrainingBootstrapRequired('Training worker descriptor has no verified tmpfs generation')
+            if volatile:
+                from training_scratch import verify_directory
+
+                directory = Path(generation_path).parent
+                verify_directory(directory)
+                os.environ['SQLITE_TMPDIR'] = str(directory)
             generation_report = prepare_generation(
                 STORE.path, generation_path, entities,
                 float(job.get('sequence_start_ts', job['start_ts'])),
@@ -2267,12 +2332,14 @@ def _worker_main(job, transport):
                 rebuild=bool(job.get('generation_rebuild')),
                 require_bootstrap=True,
                 prefer_shared_history=True,
+                volatile=volatile,
                 cancelled=lambda: bool(parent and not _same_process_alive(parent, job.get('parent_start_token'))),
                 progress=recovery_progress,
                 http_gaps=json.loads(STORE.meta_get('training_history_gaps_v1', '[]'))
                     + json.loads(STORE.meta_get('discovery_recorder_gaps_v1', '[]')),
             )
             generation_report["boundary_owner"] = "parent"
+            generation_report['generation_storage'] = job.get('generation_storage', 'legacy_filesystem')
             generation_report["parent_sqlite_busy_retries"] = int(job.get("generation_bootstrap_retries", 0))
         except Exception as exc:
             write_result(dict(format=RESULT_FORMAT, version=RESULT_VERSION,
@@ -2291,7 +2358,7 @@ def _worker_main(job, transport):
         STORE.path = generation_path
         STORE.recovery_generation = True
         generation_limit=int(generation_report['generation_limit_bytes'])
-        STORE.storage_budget = STORE.storage_budget.generation_budget(generation_path,generation_limit)
+        STORE.storage_budget = STORE.storage_budget.generation_budget(generation_path, generation_limit, volatile=volatile)
         STORE._meta_cache.clear()
         STORE._load_meta_cache()
         if job.get('generation_rebuild'):

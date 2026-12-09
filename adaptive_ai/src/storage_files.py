@@ -60,6 +60,8 @@ def _directory_lock(root):
 
 def _check(root, incoming):
     budget = worker_storage_budget()
+    # Job descriptors, status and results remain under the HA disk reserve.
+    budget = getattr(budget, 'transport_disk_budget', budget)
     if budget.sample().get('sample_error') is not None:
         raise budget.pressure()
     reserve = budget.reserve
