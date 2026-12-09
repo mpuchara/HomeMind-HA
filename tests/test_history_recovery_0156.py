@@ -182,10 +182,12 @@ class RealRecoveryTests(unittest.TestCase):
 
         with closing(sqlite3.connect(self.destination)) as connection, connection:
             connection.executescript("""
-                CREATE TABLE recovery_rows(entity_id TEXT, ts REAL, received_ts REAL);
-                INSERT INTO recovery_rows VALUES
+                CREATE TABLE recovery_rows(id INTEGER PRIMARY KEY, entity_id TEXT, ts REAL, received_ts REAL);
+                INSERT INTO recovery_rows(entity_id,ts,received_ts) VALUES
                     ('a', 1, 9), ('a', 3, 5), ('b', 4, NULL), ('b', 6, 12);
             """)
+            connection.executemany('INSERT INTO recovery_rows(entity_id,ts,received_ts) VALUES(?,?,?)',
+                                   [('a', 1., 12.)] * 512)
         with closing(sqlite3.connect(self.destination)) as connection:
             self.assertIsNone(trusted_segment_start(connection, ["a", "b"], 6, 10))
             first = trusted_segment_start(connection, ["a", "b"], 1, 10)
@@ -300,9 +302,68 @@ class RealRecoveryTests(unittest.TestCase):
                              conn.execute('SELECT COUNT(DISTINCT id) FROM entity_history').fetchone()[0])
 
     def test_E_combined_http_and_physical_damage(self):
+        agent = self.store.create_agent(support.agent(target_entity=self.entities[0]))
         self.damage(self.pages[3][0])
-        report = self.recover(http_gaps=[dict(entity_id=self.entities[0], start=20000., end=21000.)])
+        report = self.recover(agent_id=agent['id'], prefer_shared_history=True,
+                              http_gaps=[dict(entity_id=self.entities[0], start=20000., end=21000.)])
+        self.assertEqual(report['history_payload_mode'], 'copied_generation')
+        self.assertTrue(report['shared_validation_corruption'])
         self.assertEqual({g['failure_reason'] for g in report['gaps']}, {'HISTORY_GAP_SQLITE_CORRUPT','HISTORY_GAP_HTTP500'})
+
+    def test_shared_recorder_projection_preserves_receipt_cutoffs_and_frozen_ids(self):
+        from history_recovery import trusted_segment_start
+        from training_snapshot import SharedTrainingPayloadGuard, validate
+
+        target = self.entities[0]
+        agent = self.store.create_agent(support.agent(target_entity=target))
+        self.store.archive_batch([(target, 850., 'seed', {}, None, 'fixture'),
+                                  (target, 2055., 'late', {}, None, 'fixture', 2300.)])
+        with self.store.conn() as conn:
+            conn.execute('CREATE TABLE feature_observation_events(event_key TEXT PRIMARY KEY, entity_id TEXT, '
+                         'event_time REAL, received_time REAL)')
+            conn.executemany('INSERT INTO feature_observation_events VALUES(?,?,?,?)', [
+                ('before', target, 2000., 2001.), ('late', target, 2020., 2300.), ('after', target, 2250., 2251.),
+            ])
+        gaps = [dict(entity_id=target, start=2100., end=2200.)]
+        copied_path = self.destination
+        self.recover(agent_id=agent['id'], http_gaps=gaps)
+        self.destination = self.root / 'shared-recorder.db'
+        report = self.recover(agent_id=agent['id'], http_gaps=gaps, prefer_shared_history=True)
+        boundary = report['snapshot_lifecycle']['boundary']
+        self.assertEqual(report['history_payload_mode'], 'shared_recorder_segments')
+        self.assertEqual(report['shared_segment_entities'][target][0], 850.)
+        with patch.dict('os.environ', ADAPTIVE_AI_TRAINING_WORKER='1'):
+            worker = Store(self.destination)
+        guard = SharedTrainingPayloadGuard(recorder_source=(
+            self.source, boundary, self.entities, [target], report['shared_segment_entities'],
+        ))
+        worker.training_shared_payload_guard = guard
+        self.store.archive_batch([(target, 2070., 'after-freeze', {}, None, 'fixture')])
+        segments = safe_segments(report, 900., 77000.)
+        with worker.conn() as shared, closing(open_archive_reader(copied_path)) as copied:
+            for lo, hi in segments:
+                self.assertEqual(trusted_segment_start(shared, self.entities, lo, hi),
+                                 trusted_segment_start(copied, self.entities, lo, hi))
+        for (lo, hi), keys in zip(segments, [['before'], ['after']]):
+            worker.set_replay_segment(lo, hi)
+            with closing(worker.open_archive_reader()) as shared, \
+                    closing(open_archive_reader(copied_path, segment=(lo, hi))) as copied:
+                self.assertEqual(shared.execute('SELECT * FROM entity_history ORDER BY id').fetchall(),
+                                 copied.execute('SELECT * FROM entity_history ORDER BY id').fetchall())
+                self.assertEqual([row[0] for row in shared.execute('SELECT event_key FROM feature_observation_events')], keys)
+                self.assertEqual(shared.execute('SELECT * FROM home_checkpoints').fetchall(), [])
+        guard.require_clean()
+        with worker.conn() as shared:
+            with self.assertRaisesRegex(sqlite3.DatabaseError, 'not authorized'):
+                shared.execute('DELETE FROM recorder_source.entity_history')
+        with closing(open_archive_reader(self.source)) as live:
+            validate(live, boundary)
+        with self.store.conn() as writer:
+            writer.execute('UPDATE entity_history SET state=? WHERE entity_id=? AND ts=?',
+                           ('changed', target, 2055.))
+        with closing(open_archive_reader(self.source)) as live:
+            with self.assertRaisesRegex(RuntimeError, 'prefix changed: entity_history'):
+                validate(live, boundary)
 
     def test_F_cancellation_does_not_modify_source_and_retry_uses_new_generation(self):
         before = self.source.read_bytes()
@@ -315,6 +376,17 @@ class RealRecoveryTests(unittest.TestCase):
     def test_G_unknown_time_loss_excludes_entire_window(self):
         segments = safe_segments(dict(gaps=[dict(start_ts=900, end_ts=77000, failure_reason='HISTORY_UNKNOWN')]),900,77000)
         self.assertEqual(segments, [])
+
+    def test_worker_stops_before_validating_history_when_recorder_gaps_cover_window(self):
+        agent = self.store.create_agent(support.agent(target_entity=self.entities[0]))
+        gaps = [dict(entity_id=self.entities[0], start=900., end=77000.)]
+        with patch('storage.STORE', self.store):
+            self.recover(agent_id=agent['id'], bootstrap_only=True)
+        with patch('training_generation.Preparation.validate_shared_payload') as validation:
+            with self.assertRaisesRegex(RecoveryUnavailable, 'no trustworthy replay interval'):
+                self.recover(agent_id=agent['id'], http_gaps=gaps, require_bootstrap=True, prefer_shared_history=True)
+        validation.assert_not_called()
+        self.assertFalse(self.destination.exists())
 
     def test_H_wal_snapshot_does_not_leak_concurrent_commits(self):
         inserted = []

@@ -2355,6 +2355,11 @@ def _worker_main(job, transport):
             ranges = generation_report.get("shared_resume_experiences")
             source = (STORE.path, str(job['agent_id']), ranges) if ranges is not None else None
             shared_payload_guard = SharedTrainingPayloadGuard(source)
+        elif generation_report.get('history_payload_mode') == 'shared_recorder_segments':
+            source = (STORE.path, generation_report['snapshot_lifecycle']['boundary'],
+                      tuple(entities), generation_report['training_window']['target_provenance_entities'],
+                      generation_report['shared_segment_entities'])
+            shared_payload_guard = SharedTrainingPayloadGuard(recorder_source=source)
         STORE.path = generation_path
         STORE.recovery_generation = True
         generation_limit=int(generation_report['generation_limit_bytes'])
@@ -2471,9 +2476,12 @@ def _worker_main(job, transport):
             segments = safe_segments(generation_report, lo, hi)
             synchronized_segments = []
             with STORE.conn() as conn:
-                entities = [row[0] for row in conn.execute('SELECT DISTINCT entity_id FROM recovery_rows')]
+                if 'shared_segment_entities' in generation_report:
+                    entities = generation_report['shared_segment_entities']
+                else:
+                    entities = [row[0] for row in conn.execute('SELECT DISTINCT entity_id FROM recovery_rows')]
                 for left, right in segments:
-                    first = trusted_segment_start(conn, entities, left, right)
+                    first = trusted_segment_start(conn, entities, left, right, cancelled=history.stop_event.is_set)
                     if first is not None and first < right:
                         synchronized_segments.append((left, right, first))
             segments = synchronized_segments
@@ -2614,7 +2622,8 @@ def _worker_main(job, transport):
         if generation_report is not None:
             from history_recovery import RecoveryUnavailable
 
-            if generation_report.get('shared_resume_experiences') is not None:
+            if ('shared_resume_experiences' in generation_report
+                    or generation_report.get('history_payload_mode') == 'shared_recorder_segments'):
                 from contextlib import closing
                 from archive_reads import archive_read_snapshot, open_archive_reader
                 from training_snapshot import validate

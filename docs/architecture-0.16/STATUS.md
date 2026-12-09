@@ -66,7 +66,9 @@ Domyślne przygotowanie zdrowego workera waliduje historię, dziennik cech, prov
 
 Nowe nadzorowane treningi na Linuksie tworzą bazę przygotowania, replayu i wyników w prywatnym katalogu zweryfikowanego `tmpfs` pod `/dev/shm`. Proces nadrzędny i worker sprawdzają rzeczywiste montowanie. Limit uwzględnia wolne miejsce, pamięć hosta i cgroup, rezerwę 8 MiB oraz miejsce na dziennik SQLite. Brak montowania albo pojemności zatrzymuje zadanie z zachowaniem aktywnego modelu. Po utracie `tmpfs` kompletny wynik w trwałym rejestrze nadal można aktywować. Niedokończony trening można ponowić na podstawie zachowanego archiwum.
 
-Znana luka Recorder lub wykryte podczas walidacji uszkodzenie nadal uruchamia izolowaną kopię z własnym kursorem w `tmpfs`. Bezpośrednie testy Windows korzystają z lokalnego systemu plików. Fizyczne zapisy związane ze swapem systemowym i limity na Raspberry Pi wymagają pomiaru na urządzeniu.
+Przy znanej luce Recorder i czytelnym SQLite worker odczytuje synchronizowane segmenty ze wspólnego źródła w trybie `mode=ro`. Widoki połączenia ograniczają historię i obserwacje do okna segmentu oraz czasu odbioru. Provenance ma zakres zamrożony podczas przygotowania. Po luce worker czeka na pierwszą dostępną obserwację każdej encji wymaganej do synchronizacji, a kontekst startuje bez checkpointu sprzed luki. Zmiana zamrożonego prefiksu wstrzymuje publikację.
+
+Wykryte podczas walidacji fizyczne uszkodzenie nadal uruchamia izolowaną kopię z własnym kursorem w `tmpfs`. Bezpośrednie testy Windows korzystają z lokalnego systemu plików. Fizyczne zapisy związane ze swapem systemowym i limity na Raspberry Pi wymagają pomiaru na urządzeniu.
 
 Proces nadrzędny zapisuje nową generację doświadczeń porcjami do trwałego rejestru. W trakcie zapisu widoczne pozostają model i doświadczenia poprzedniej generacji. Aktywacja przełącza w jednej transakcji wskaźnik doświadczeń, model, wynik walidacji, stan Shadow i powiązany model neuronowy. Correct, odczyty Candidate, deduplikacja oraz wznowienie korzystają z aktywnego zakresu.
 

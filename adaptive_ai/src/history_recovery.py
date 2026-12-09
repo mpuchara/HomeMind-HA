@@ -78,18 +78,33 @@ def safe_segments(report, start, end):
     return segments
 
 
-def trusted_segment_start(connection, entities, lo, hi):
-    """First timestamp with a causal observation for every archived entity."""
+def trusted_segment_start(connection, entities, lo, hi, *, cancelled=lambda: False):
+    """Find the first causal observation per entity in short timestamp-ordered pages."""
+    page_size = 512
     common = None
     for entity in entities:
-        row = connection.execute(
-            "SELECT MIN(MAX(ts,COALESCE(received_ts,ts))) FROM recovery_rows "
-            "WHERE entity_id=? AND ts>=? AND ts<=? AND (received_ts IS NULL OR received_ts<=?)",
-            (entity, lo, hi, hi),
-        ).fetchone()
-        if row[0] is None:
+        after = (lo, 0)
+        first = None
+        while True:
+            if cancelled():
+                raise InterruptedError('Training segment synchronization cancelled')
+            with closing(connection.execute(
+                'SELECT ts,id,received_ts FROM recovery_rows WHERE entity_id=? '
+                'AND (ts,id)>(?,?) AND ts<=? ORDER BY ts,id LIMIT ?',
+                (entity, *after, hi if first is None else first, page_size),
+            )) as cursor:
+                page = cursor.fetchall()
+            if not page:
+                break
+            for stamp, _, received in page:
+                available = max(stamp, received) if received is not None else stamp
+                if available <= hi and (first is None or available < first):
+                    first = available
+            after = tuple(page[-1][:2])
+            if len(page) < page_size or (first is not None and after[0] >= first):
+                break
+        if first is None:
             return None
-        first = float(row[0])
         common = first if common is None else max(common, first)
     return common
 

@@ -6,7 +6,7 @@
 | Provenance i ACK | provenance_runtime wiąże decyzje i identyfikatory zdarzeń. Osobne bufory przekazują dane do Store. |
 | Obserwacje i Candidate | observation_contract oraz candidate_shadow_persistence i candidate_shadow_deferred mają niezależne bufory. |
 | Correct, Control, workflow | Ścieżki HTTP i wykonawcze korzystają z transakcji Store. Zapis obserwacji manual feedback i zlecenie etykiety są na osobnej kolejce. Przygotowanie może czytać konfigurację i model. Para daty i źródła ręcznej blokady jest atomowa. |
-| Trening | Proces nadrzędny rejestruje granicę przez Store. Nowe nadzorowane zadanie linuksowe zapisuje metadane przygotowania, kursor i wynik replayu w zweryfikowanym `tmpfs`. Worker otwiera źródło w `mode=ro`. Zdrowa ścieżka czyta historię bez kopii, odzyskiwanie korzysta z izolowanej kopii w RAM. Deskryptor zadania, wynik JSON i rejestr publikacji pozostają trwałe. |
+| Trening | Proces nadrzędny rejestruje granicę przez Store. Nowe nadzorowane zadanie linuksowe zapisuje metadane przygotowania, kursor i wynik replayu w zweryfikowanym `tmpfs`. Worker otwiera źródło w `mode=ro`. Zdrowa ścieżka i segmenty po luce Recorder czytają historię bez kopii. Fizyczne uszkodzenie uruchamia izolowaną kopię w RAM. Deskryptor zadania, wynik JSON i rejestr publikacji pozostają trwałe. |
 | Maintenance | wal_checkpoint i storage_retention rejestrują i wykonują operacje SQLite swoimi ścieżkami. |
 
 To mapa punktów wejścia. Przed domknięciem koordynatora trzeba policzyć wszystkie rzeczywiste połączenia i mutacje, także w procesie potomnym, startupie i odzyskiwaniu.
@@ -28,3 +28,5 @@ W trybie shared_verified worker zapisuje w prywatnej bazie kursory walidacji i w
 Proces nadrzędny zapisuje doświadczenia przygotowywanej generacji w transakcjach do 128 rekordów z limitem szacowanego ładunku 2 MiB. Większy pojedynczy rekord ma osobną porcję. Stronę z pliku workera odczytuje przed wejściem pod blokadę zapisu. Transakcja aktywacji zmienia wskaźnik, model, cykl życia i potwierdzenie publikacji. Retencja pomija aktywnie przygotowywane wyniki.
 
 Przy Resume proces nadrzędny zapisuje zakresy odziedziczonych doświadczeń i nowe rekordy. Każdy zakres wskazuje bezpośrednio fizyczną generację źródłową. Zdrowy worker odczytuje te zakresy przez lokalny widok SQLite, z główną bazą podłączoną w `mode=ro`. Prywatne wiersze mają ID powyżej granicy poprzedniego modelu. Odczyt i deduplikacja korzystają z obu części. Publikacja sprawdza granicę mutacji, liczbę widocznych rekordów i najwyższe ID podane przez worker.
+
+Przy samej luce Recorder prywatna generacja przechowuje metadane, kursory walidacji i wynik. Odczyt historii, obserwacji i provenance wykorzystuje widoki `TEMP` nad źródłem `mode=ro`. Synchronizacja pobiera porcje po 512 identyfikatorów i znaczników czasu. Kopia ładunku jest potrzebna w ścieżce uszkodzenia SQLite.

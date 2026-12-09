@@ -472,10 +472,11 @@ class Store:
                     c.execute("PRAGMA mmap_size=67108864")
                 except sqlite3.DatabaseError:
                     pass
-                if self.replay_segment is not None:
+                guard = self.training_shared_payload_guard
+                if self.replay_segment is not None and not (guard and guard.recorder_source):
                     install_replay_segment(c, self.replay_segment)
-                if self.training_shared_payload_guard is not None:
-                    self.training_shared_payload_guard.install(c)
+                if guard is not None:
+                    guard.install(c, segment=self.replay_segment)
                 if isinstance(c, BudgetConnection):
                     self.storage_budget.install(c)
                     c.storage_write_admission = self.admit_background_write
@@ -1581,10 +1582,16 @@ class Store:
         self.replay_segment = (lo, hi)
 
     def open_archive_reader(self):
-        reader = open_archive_reader(self.path, segment=self.replay_segment)
-        if self.training_shared_payload_guard is not None:
-            reader.set_authorizer(self.training_shared_payload_guard.authorize)
-        return reader
+        guard = self.training_shared_payload_guard
+        private_segment = None if guard and guard.recorder_source else self.replay_segment
+        reader = open_archive_reader(self.path, segment=private_segment)
+        try:
+            if guard is not None:
+                guard.install(reader, segment=self.replay_segment, include_experiences=False)
+            return reader
+        except BaseException:
+            reader.close()
+            raise
 
     def archive_iter(self, start_ts=None, end_ts=None, entity_ids=None, chunk_size=2000):
         """Stream history rows without materializing the archive.

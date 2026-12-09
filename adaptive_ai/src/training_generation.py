@@ -15,7 +15,8 @@ from pathlib import Path
 import sqlite3
 import time
 
-from history_recovery import CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint, correct_predicate
+from history_recovery import (CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint,
+                              correct_predicate, safe_segments)
 from model_generations import (INHERITED_EXPERIENCE, active_experience_generation,
                                install_active_experience_view, resume_experience_ranges)
 from sqlite_background import is_sqlite_corruption, is_sqlite_busy
@@ -931,13 +932,22 @@ class Preparation:
                 self.target_entities=[target[0]]
                 if require_bootstrap and self.rebuild and target[0] in self.entities:
                     self.check_target_archive(target[0])
-            known_gaps = [gap for gap in http_gaps if gap.get('entity_id') in self.entities]
+            known_gaps = [
+                dict(entity_id=gap['entity_id'], start_ts=float(gap.get('start_ts', gap.get('start'))),
+                     end_ts=float(gap.get('end_ts', gap.get('end'))), source='ha_recorder',
+                     failure_reason=('HISTORY_GAP_HTTP500' if not gap.get('failure_reason')
+                                     or 'HTTP500' in gap.get('failure_reason', '') else 'HISTORY_UNKNOWN'),
+                     recovery_attempts=0)
+                for gap in http_gaps if gap.get('entity_id') in self.entities
+            ]
+            if require_bootstrap and known_gaps and not safe_segments({'gaps': known_gaps}, self.start, self.end):
+                raise RecoveryUnavailable('History quality insufficient: no trustworthy replay interval')
             targets = set(self.target_entities) & set(self.entities)
             ordered_entities = sorted(self.entities, key=lambda entity: (entity not in targets, entity))
             prior_payload_copy = any(self.state['tables'].get(name, {}).get('rows_copied')
                                      for name in REPLAY_PAYLOAD_TABLES)
             shared_history = bool(
-                prefer_shared_history and targets and not known_gaps and not prior_payload_copy
+                prefer_shared_history and targets and not prior_payload_copy
                 and self.state['boundary'].get('history_window')
                 and 'context_checkpoint_floor' in self.state['boundary']
                 and not self.state.get('shared_validation_corruption')
@@ -953,7 +963,8 @@ class Preparation:
                     self.save()
             # Normal metadata copying has no corruption time budget; all work still
             # uses cooperative CPU throttling, bounded batches, disk quota and cancel.
-            resume_ranges = self.state.get('resume_experience_ranges') if shared_history else None
+            shared_recorder = shared_history and bool(known_gaps)
+            resume_ranges = self.state.get('resume_experience_ranges') if shared_history and not shared_recorder else None
             if self.state['tables'].get('historical_experiences', {}).get('rows_copied'):
                 resume_ranges = None
             for name,item in tables.items():
@@ -1062,10 +1073,7 @@ class Preparation:
             if report['metadata_recoveries']:
                 report['archive_status']='ARCHIVE_CORRUPTED'
             validate(self.src,self.state['boundary'])
-            for gap in known_gaps:
-                report['gaps'].append(dict(entity_id=gap['entity_id'],start_ts=float(gap.get('start_ts',gap.get('start'))),
-                        end_ts=float(gap.get('end_ts',gap.get('end'))),source='ha_recorder',
-                        failure_reason='HISTORY_GAP_HTTP500' if not gap.get('failure_reason') or 'HTTP500' in gap.get('failure_reason','') else 'HISTORY_UNKNOWN',recovery_attempts=0))
+            report['gaps'].extend(known_gaps)
             index_seconds = 0.
             skipped_retention_indexes = []
             for item in self.schema:
@@ -1093,6 +1101,14 @@ class Preparation:
                 generation_limit_bytes=self.disk, recovery_disk_limit_bytes=self.recovery_disk,
                 copy_tables=self.state['tables'],resumed=self.resumed,availability='PARTIAL' if report['gaps'] else 'HISTORY_OK')
             report['history_payload_mode'] = 'shared_verified' if shared_history else 'copied_generation'
+            if shared_recorder:
+                verified = self.state['queries']
+                report['history_payload_mode'] = 'shared_recorder_segments'
+                report['shared_segment_entities'] = {
+                    entity: seed for entity in ordered_entities
+                    if ((seed := verified['verify:seed:' + entity]['last']) is not None
+                        or verified['verify:history:' + entity]['last'] is not None)
+                }
             if resume_ranges is not None:
                 report['shared_resume_experiences'] = resume_ranges
             report['shared_validation_tables'] = self.state.get('verified_tables', {})

@@ -812,10 +812,16 @@ class ActualWorkerSmoke(unittest.TestCase):
             self.assertEqual(shared[key], copied["resume"][key], key)
 
     def test_generation_worker_projects_recorder_gap_without_writing_projection(self):
-        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
-                                         inherit_storage_budget=True, http_gap=True)
+        arguments = dict(samples=480, corruption_recovery=True, qualify=True,
+                         inherit_storage_budget=True, http_gap=True, linked_own_command=True)
+        result = self.run_worker_fixture(**arguments)
+        copied = self.run_worker_fixture(**arguments, force_history_copy=True)
         self.assertEqual(result["history_recovery"]["segment_projection"], "worker_connection_local")
-        self.assertEqual(result["history_recovery"]["history_payload_mode"], "copied_generation")
+        self.assertEqual(result["history_recovery"]["history_payload_mode"], "shared_recorder_segments")
+        self.assertEqual(result["history_recovery"]["recovered_records"], 0)
+        self.assertGreater(copied["history_recovery"]["recovered_records"], 0)
+        for key in ("learning_hash", "benchmark_counts", "frozen_holdout_counts"):
+            self.assertEqual(result[key], copied[key], key)
         self.assertTrue(result["history_recovery"]["gaps"])
         self.assertEqual(result["agent_mode"], "shadow")
 
@@ -1418,6 +1424,12 @@ runpy.run_path(args[0],run_name='__main__')
                         self.assertIsNone(generation.execute(
                             "SELECT name FROM sqlite_master WHERE name='recovery_projection'"
                         ).fetchone())
+                        if result['history_recovery']['history_payload_mode'] == 'shared_recorder_segments':
+                            for table in ('recovery_rows', 'recovery_observation_rows', 'provenance_events',
+                                          'provenance_history_links', 'home_checkpoints'):
+                                if not generation.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone():
+                                    continue
+                                self.assertEqual(generation.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0)
                 publish_generation(store,result['generation_path'],agent['id'],job['agent_fingerprint'],agent_config_fingerprint)
                 for preceding_id, preceding_model in preceding_models.items():
                     self.assertEqual(store.get_model(preceding_id), preceding_model)
