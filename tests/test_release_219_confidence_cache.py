@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -73,7 +74,7 @@ class ConfidenceCache219Tests(unittest.TestCase):
             self.assertTrue(connection.in_transaction)
             self.assertFalse(self.store.try_confidence_cache_write(TABLE,SQL,self.params('inner')))
             self.assertTrue(connection.in_transaction)
-            with sqlite3.connect(self.store.path) as external:
+            with closing(sqlite3.connect(self.store.path)) as external:
                 self.assertEqual(external.execute('SELECT COUNT(*) FROM confidence_probability_report_cache').fetchone()[0],0)
             connection.rollback()
         self.assertEqual(self.count(),0)

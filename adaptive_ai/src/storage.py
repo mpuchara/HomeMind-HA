@@ -1,5 +1,5 @@
 from itertools import islice
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from collections import deque
 import json
 import os
@@ -137,8 +137,11 @@ class Store:
                 self._count_confidence_cache_write('transaction_skips')
                 return False
             try:
-                with self.background_sqlite(timeout_ms=0), self.conn() as connection:
+                def write(connection):
                     connection.execute(sql, parameters)
+
+                with self.background_sqlite(timeout_ms=0):
+                    self.persist("confidence_report", write, wait_for_store=False)
             except StoragePressure:
                 self._count_confidence_cache_write('pressure_skips')
                 return False
@@ -255,15 +258,19 @@ class Store:
         if self._persistence is not None:
             self._persistence.close()
 
-    def persist(self, name, operation, *, durable=False):
+    def persist(self, name, operation, *, durable=False, batch=False, wait_for_store=True):
         # Hold the existing caller-side ordering barrier until unmigrated
         # transactions no longer rely on it. The writer never takes this lock.
-        with self.lock:
+        def apply(connection):
+            with connection.storage_batch() if batch else nullcontext():
+                return operation(connection)
+
+        with self.lock if wait_for_store else nullcontext():
             nested = getattr(self._connection_session, 'correct_label', None)
             if self._persistence is None or nested is not None:
                 with self.conn(durable=durable) as connection:
-                    return operation(connection)
-            return self._persistence.submit(name, operation, durable=durable)
+                    return apply(connection)
+            return self._persistence.submit(name, apply, durable=durable, wait=wait_for_store)
 
     def start_runtime_cache(self):
         if self.training_worker_process or self._runtime_sqlite_cache is not None:
@@ -975,7 +982,7 @@ class Store:
         from additional_signal import normalize
         signal = normalize(payload.get("additional_signal"))
         agent_id = str(uuid.uuid4())[:8]
-        with self.lock, self.conn() as c:
+        def write(c):
             c.execute(
                 """
                 INSERT INTO agents
@@ -1006,6 +1013,8 @@ class Store:
             )
             c.execute("UPDATE agents SET training_state='waiting', mode='paused', training_progress=0, training_updated_at=? WHERE id=?", (iso_now(), agent_id))
             c.execute("UPDATE agents SET additional_signal=? WHERE id=?", (json.dumps(signal), agent_id))
+
+        self.persist("storage.create_agent", write)
         timing = {k: payload[k] for k in ("ack_timeout", "settling_seconds", "manual_hold_seconds") if k in payload}
         if timing:
             self.update_agent(agent_id, timing)
@@ -1039,8 +1048,10 @@ class Store:
                 values.append(val)
         if updates:
             values.append(agent_id)
-            with self.lock, self.conn() as c:
+            def write(c):
                 c.execute(f"UPDATE agents SET {', '.join(updates)} WHERE id=?", values)
+
+            self.persist("storage.update_agent", write)
         if reset_model:
             # Configuration edits invalidate inference but do not start a phantom job.
             # Stage 8 makes the structural cause explicit so the next Train/Rebuild
@@ -1061,18 +1072,20 @@ class Store:
             self.set_training_state(
                 agent_id, "needs_retrain", detail=detail
             )
-            with self.conn() as c:
+            def write(c):
                 c.execute(
                     'UPDATE agents SET training_cursor_ts=NULL,training_progress=0 WHERE id=?',
                     (agent_id,),
                 )
+
+            self.persist("storage.update_agent", write)
         if updates:
             self.touch_agent_index()
         self.event(agent_id, "info", "agent_updated", "Agent settings updated", payload)
         return self.get_agent(agent_id)
 
     def delete_agent(self, agent_id):
-        with self.lock, self.conn() as c:
+        def write(c):
             c.execute("DELETE FROM rl_feedback WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (agent_id,))
             delete_experience_generations(c, agent_id)
@@ -1081,17 +1094,21 @@ class Store:
             for table in ('teaching_labels', 'decision_history'):
                 if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     c.execute(f"DELETE FROM {table} WHERE agent_id=?", (agent_id,))
+
+        self.persist("storage.delete_agent", write)
         self.touch_agent_index()
         self.event(agent_id, "info", "agent_deleted", "Agent deleted", None)
 
     def add_feedback(self, agent_id, action_index, action_value, reward, reason, features, user_id=None, source="live"):
-        with self.lock, self.conn() as c:
+        def write(c):
             c.execute(
                 """INSERT INTO rl_feedback(agent_id,created_at,action_index,action_value,reward,reason,features_json,user_id,source)
                    VALUES(?,?,?,?,?,?,?,?,?)""",
                 (agent_id, iso_now(), int(action_index), float(action_value), float(reward), reason,
                  json.dumps({str(k): v for k, v in features.items()}), user_id, source),
             )
+
+        self.persist("storage.add_feedback", write)
 
     def list_feedback(self, agent_id, limit=100):
         with self.conn() as c:
@@ -1329,9 +1346,11 @@ class Store:
         return self.training_agent_ids(unstarted_only=True)
 
     def pause_stale_training_agents(self):
-        with self.lock, self.conn() as c:
+        def write(c):
             cur = c.execute("UPDATE agents SET training_state='paused', mode='paused', training_updated_at=? WHERE training_state='training'", (iso_now(),))
-            changed = int(cur.rowcount or 0)
+            return int(cur.rowcount or 0)
+
+        changed = self.persist("storage.pause_stale_training_agents", write)
         if changed:
             self.touch_agent_index()
         return changed
@@ -1341,7 +1360,7 @@ class Store:
 
     def clear_historical_models(self):
         """Rebuild offline policies without deleting live feedback or the long-term archive."""
-        with self.lock, self.conn() as c:
+        def write(c):
             c.execute("DELETE FROM historical_experiences")
             c.execute("DELETE FROM rl_models")
             delete_experience_generations(c)
@@ -1350,6 +1369,8 @@ class Store:
                        benchmark_source=NULL, benchmark_detail_json='{}', benchmark_updated_at=NULL,
                        training_cursor_ts=NULL, training_window_start_ts=NULL, training_window_end_ts=NULL,
                        training_progress=0, training_updated_at=?""", (iso_now(),))
+
+        self.persist("storage.clear_historical_models", write)
         self.touch_agent_index()
         self.meta_set("candidate_qualification_complete", "0")
         self.event(None, "info", "training_revision", "Rebuilding offline RL policies for the new predictive feature revision", None)
@@ -1762,8 +1783,10 @@ class Store:
         if float(keep_days) <= 0:
             return
         cutoff = now_ts() - float(keep_days) * 86400.0
-        with self.lock, self.conn() as c:
+        def write(c):
             c.execute("DELETE FROM entity_history WHERE ts<?", (cutoff,))
+
+        self.persist("storage.purge_archive", write)
 
     @staticmethod
     def _pack_historical_experience(agent_id, target_history_id, action_index, action_value,

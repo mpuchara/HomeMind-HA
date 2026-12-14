@@ -1,6 +1,6 @@
 from bisect import bisect_left
 from bisect import bisect_right
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import deque
 import hashlib
 import json
@@ -1005,7 +1005,7 @@ class HistoricalTemporalTracker:
 
 def build_explicit_features(schema, state_map, temporal, at_ts=None, agent=None, excluded_entities=None):
     at_ts = float(at_ts if at_ts is not None else now_ts())
-    dt = datetime.fromtimestamp(at_ts).astimezone()
+    dt = datetime.fromtimestamp(at_ts, timezone.utc).astimezone()
     hour = dt.hour + dt.minute / 60 + dt.second / 3600
     dow = dt.weekday()
     fast_profile = bool(agent and is_fast_reactive_agent(agent))

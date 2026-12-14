@@ -2,6 +2,7 @@
 from collections import Counter, deque
 from concurrent.futures import Future
 from contextlib import ExitStack
+import sqlite3
 from threading import Condition, Thread, current_thread
 from time import monotonic
 
@@ -21,7 +22,7 @@ class PersistenceCoordinator:
         self.worker = Thread(target=self._run, name='adaptive-ai-persistence', daemon=True)
         self.worker.start()
 
-    def submit(self, name, operation, *, durable=False):
+    def submit(self, name, operation, *, durable=False, wait=True):
         if current_thread() is self.worker:
             raise RuntimeError('Nested persistence callback')
         local = self.store._connection_session
@@ -29,6 +30,8 @@ class PersistenceCoordinator:
         task = (name, operation, durable, getattr(local, 'busy_timeout_ms', None),
                 getattr(local, 'retryable_write', True), receipt)
         with self.condition:
+            if not wait and (self.normal or self.urgent or self.inflight):
+                raise sqlite3.OperationalError('database is locked')
             self.condition.wait_for(lambda: self.closed or
                                     len(self.normal) + len(self.urgent) + self.inflight < self.capacity)
             if self.closed:

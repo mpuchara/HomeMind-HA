@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from array import array
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -367,7 +367,7 @@ def observation_as_of(
     # directly, so normalize both forms here.
     causal_state_map = getattr(temporal, "state_map", None) or state_map
     causal_temporal = getattr(temporal, "history", None) or temporal
-    dt = datetime.fromtimestamp(at_ts).astimezone()
+    dt = datetime.fromtimestamp(at_ts, timezone.utc).astimezone()
     hour = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
     dow = dt.weekday()
     global_values = {

@@ -199,6 +199,10 @@ class AutomaticCorrectIntegrationTests(unittest.TestCase):
         self.service = install_automatic_correct(self.core)
 
     def tearDown(self):
+        self.e.stop_event.set()
+        self.e.provenance_writer_event.set()
+        self.e.provenance_writer_thread.join(timeout=5)
+        self.assertFalse(self.e.provenance_writer_thread.is_alive())
         self.fixture.tearDown()
 
     def _seed(self, **overrides):

@@ -765,9 +765,9 @@ def _entity_observation(schema, eid, state_map, temporal, at_ts, agent, excluded
 
 
 def build_observation_features(schema, state_map, temporal, at_ts=None, agent=None, excluded_entities=None):
-    from datetime import datetime
+    from datetime import datetime, timezone
     at_ts = float(at_ts if at_ts is not None else now_ts())
-    dt = datetime.fromtimestamp(at_ts).astimezone()
+    dt = datetime.fromtimestamp(at_ts, timezone.utc).astimezone()
     hour = dt.hour + dt.minute / 60.0 + dt.second / 3600.0 + dt.microsecond / 3_600_000_000.0
     dow = dt.weekday()
     fast_profile = bool(agent and is_fast_reactive_agent(agent))
@@ -1041,8 +1041,7 @@ class FeatureJournal:
         # with busy_timeout=0. Protection lookup + insert remain in the SAME
         # BEGIN IMMEDIATE transaction: another window writer cannot interleave.
         # The default path retains its existing Store serialization.
-        admission=self.store.lock if wait_for_store else nullcontext()
-        with admission, self.store.conn() as c, c.storage_batch():
+        def write(c):
             # Read protection and insert observations in one writer snapshot.
             # Preserve the connection's normal WAL/checkpoint admission before
             # explicitly reserving the writer, including direct record() calls.
@@ -1112,12 +1111,15 @@ class FeatureJournal:
                        WHERE excluded.received_time<feature_observation_events.received_time
                           OR excluded.protected_until>feature_observation_events.protected_until
                           OR excluded.quality>feature_observation_events.quality''')
-            with self._write_count_lock:
-                previous_writes = self._writes
-                self._writes += len(prepared)
-                if self._writes // 128 > previous_writes // 128:
-                    self._prune_pending = True
-                    self._prune_entity = prepared[-1]['entity_id']
+
+        self.store.persist("observation_contract.record_batch", write, batch=True, wait_for_store=wait_for_store)
+
+        with self._write_count_lock:
+            previous_writes = self._writes
+            self._writes += len(prepared)
+            if self._writes // 128 > previous_writes // 128:
+                self._prune_pending = True
+                self._prune_entity = prepared[-1]['entity_id']
 
         self.flush_pending_prune(wait_for_store=wait_for_store)
         return [row["event_key"] for row in prepared]
@@ -1176,7 +1178,7 @@ class FeatureJournal:
             })
         if not prepared:
             return 0
-        with self.store.lock, self.store.conn() as c, c.storage_batch():
+        def write(c):
             protections = {}
             window_values = []
             for row in prepared:
@@ -1238,6 +1240,8 @@ class FeatureJournal:
                                   WHERE start<=event.event_time AND end>=event.event_time
                                     AND expiry>event.protected_until)''', params)
             self._prune_window_owners(c, sorted(set(row['agent_id'] for row in prepared)))
+
+        self.store.persist("observation_contract.open_windows_batch", write, batch=True)
         return len(prepared)
 
     def _prune_window_owners(self, connection, owners):
@@ -1310,7 +1314,7 @@ class FeatureJournal:
         from training_snapshot import feature_retention_filter, retention_protected
         now = float(self.clock())
         cutoff = now - self.retention_hours * 3600.0
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute("DELETE FROM feature_window_entities WHERE window_id IN "
                       "(SELECT window_id FROM feature_windows WHERE protected_until<?)", (now,))
             c.execute("DELETE FROM feature_windows WHERE protected_until<?", (now,))
@@ -1363,6 +1367,8 @@ class FeatureJournal:
             retention_changed=getattr(self.store,'_universal_training_retention_changed',None)
             if retention_changed is not None and c.total_changes>observations_before:
                 retention_changed(c)
+
+        self.store.persist("observation_contract.prune", write)
         return True
 
     def stats(self):

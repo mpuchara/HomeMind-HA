@@ -322,7 +322,7 @@ class ProvenanceJournal:
         ]
         links = [(str(row["entity_id"]), float(row["event_time"]), str(row["event_id"])) for row in rows]
         try:
-            with self.store.lock, self.store.conn() as c, c.storage_batch():
+            def write(c):
                 insert_bounded_rows(c,
                     """INSERT INTO provenance_events
                        (event_id,contract_version,event_time,received_time,entity_id,context_id,
@@ -343,6 +343,8 @@ class ProvenanceJournal:
                     "INSERT INTO provenance_history_links(entity_id,event_time,event_id)", links, 3,
                     " ON CONFLICT(entity_id,event_time) DO UPDATE SET event_id=excluded.event_id"
                     " WHERE provenance_history_links.event_id IS NOT excluded.event_id")
+
+            self.store.persist("provenance.flush_events_batch", write, batch=True)
             return len(rows)
         except Exception as exc:
             with self._event_cache_lock:
@@ -515,11 +517,13 @@ class ProvenanceJournal:
                 if pending is not None and pending.get("processed_time") is None:
                     pending["processed_time"] = processed_time
                 return
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute(
                 "UPDATE provenance_events SET processed_time=COALESCE(processed_time,?) WHERE event_id=? AND processed_time IS NULL",
                 (processed_time, event_id),
             )
+
+        self.store.persist("provenance.mark_event_processed", write)
 
     def history_provenance(self, entity_id, event_time, *, cache_only=False):
         key = (str(entity_id), float(event_time))
@@ -573,7 +577,7 @@ class ProvenanceJournal:
         probability = _finite(action_probability)
         if probability is not None and not 0.0 <= probability <= 1.0:
             probability = None
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute(
                 """INSERT OR IGNORE INTO provenance_decisions
                    (decision_id,contract_version,created_time,agent_id,generation_id,trigger_event_id,
@@ -589,6 +593,8 @@ class ProvenanceJournal:
                  int(teaching_id) if teaching_id else None, _finite(teaching_desired),
                  experiment_id, episode_id, probability),
             )
+
+        self.store.persist("provenance.record_decision", write, durable=True)
         return str(decision_id)
 
     def record_decisions_batch(self, rows):
@@ -619,7 +625,7 @@ class ProvenanceJournal:
             ))
         if not prepared:
             return 0
-        with self.store.lock, self.store.conn() as c, c.storage_batch():
+        def write(c):
             before = c.total_changes
             insert_bounded_rows(c,
                 """INSERT OR IGNORE INTO provenance_decisions
@@ -631,6 +637,8 @@ class ProvenanceJournal:
                    """, prepared, 22,
             )
             return int(c.total_changes - before)
+
+        return self.store.persist("provenance.record_decisions_batch", write, batch=True)
 
     def decision(self, decision_id):
         flush = getattr(self.store, "_flush_provenance_decisions", None)
@@ -649,33 +657,39 @@ class ProvenanceJournal:
         return out
 
     def mark_decision_status(self, decision_id, status, reason=None):
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute(
                 "UPDATE provenance_decisions SET dispatch_status=?,dispatch_reason=? WHERE decision_id=?",
                 (str(status), None if reason is None else str(reason), str(decision_id)),
             )
 
+        self.store.persist("provenance.mark_decision_status", write)
+
     def mark_dispatch(self, decision_id, value, dispatched_time=None, episode_id=None):
         dispatched_time = float(self.clock() if dispatched_time is None else dispatched_time)
         episode_id = episode_id or str(decision_id)
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute(
                 """UPDATE provenance_decisions SET dispatch_status='ACCEPTED',dispatch_time=?,
                    dispatch_value=?,episode_id=COALESCE(episode_id,?) WHERE decision_id=?""",
                 (dispatched_time, _finite(value), episode_id, str(decision_id)),
             )
+
+        self.store.persist("provenance.mark_dispatch", write)
         return episode_id
 
     def mark_ack(self, decision_id, event_id=None, ack_time=None):
         if not decision_id:
             return
         ack_time = float(self.clock() if ack_time is None else ack_time)
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute(
                 """UPDATE provenance_decisions SET ack_event_id=COALESCE(?,ack_event_id),
                     ack_time=COALESCE(ack_time,?) WHERE decision_id=?""",
                 (event_id, ack_time, str(decision_id)),
             )
+
+        self.store.persist("provenance.mark_ack", write)
 
     def mark_acks_batch(self, rows):
         """Persist deferred HA acknowledgement links in one transaction.
@@ -703,7 +717,7 @@ class ProvenanceJournal:
             ))
         if not prepared:
             return 0
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             before = c.total_changes
             c.executemany(
                 """UPDATE provenance_decisions SET ack_event_id=COALESCE(?,ack_event_id),
@@ -712,16 +726,20 @@ class ProvenanceJournal:
             )
             return int(c.total_changes - before)
 
+        return self.store.persist("provenance.mark_acks_batch", write)
+
     def mark_outcome(self, decision_id, reward, reason, outcome_time=None):
         if not decision_id:
             return
         outcome_time = float(self.clock() if outcome_time is None else outcome_time)
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute(
                 """UPDATE provenance_decisions SET outcome_reward=?,outcome_reason=?,outcome_time=?
                    WHERE decision_id=?""",
                 (_finite(reward), None if reason is None else str(reason), outcome_time, str(decision_id)),
             )
+
+        self.store.persist("provenance.mark_outcome", write)
 
     def reserve_command(self, agent, value, *, decision_id=None, command_id=None,
                         created_time=None, command_origin="own_command"):
@@ -729,7 +747,7 @@ class ProvenanceJournal:
         expires = created_time + max(30.0, float(agent.get("ack_timeout") or 0.0) * 2.0, 10.0)
         command_id = str(command_id or decision_id or uuid.uuid4())
         command_origin = str(command_origin or "own_command")
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute(
                 """INSERT INTO provenance_commands
                    (command_id,decision_id,entity_id,target_property,desired_value,deadband,
@@ -747,6 +765,8 @@ class ProvenanceJournal:
                  float(value), float(agent.get("deadband") or 0.0), created_time, None, expires,
                  "pending", command_origin),
             )
+
+        self.store.persist("provenance.reserve_command", write, durable=True)
         with self._command_cache_lock:
             self._purge_command_cache(created_time)
             previous = dict(self._command_cache.get(command_id) or {})
@@ -794,7 +814,7 @@ class ProvenanceJournal:
                 return
             cached = dict(row)
             expires = float(cached["expires_time"])
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute(
                 "UPDATE provenance_commands SET dispatched_time=?,status='dispatched' WHERE command_id=?",
                 (dispatched_time, command_id),
@@ -806,6 +826,8 @@ class ProvenanceJournal:
                        command_id=excluded.command_id,expires_time=excluded.expires_time""",
                     (context_id, command_id, float(expires)),
                 )
+
+        self.store.persist("provenance.dispatch_command", write)
         with self._command_cache_lock:
             cached["dispatched_time"] = dispatched_time
             cached["status"] = "dispatched"
@@ -818,10 +840,12 @@ class ProvenanceJournal:
             return
         command_id = str(command_id)
         now = float(self.clock())
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             c.execute("UPDATE provenance_commands SET status='failed',expires_time=? WHERE command_id=?",
                       (now, command_id))
             c.execute("DELETE FROM provenance_command_contexts WHERE command_id=?", (command_id,))
+
+        self.store.persist("provenance.fail_command", write)
         with self._command_cache_lock:
             self._command_cache.pop(command_id, None)
             for context_id, (cached_id, _expires) in list(self._command_context_cache.items()):
@@ -872,7 +896,7 @@ class ProvenanceJournal:
                           episode_id=None, action_index=None, action_value=None, reward=None,
                           features=None, metadata=None, created_time=None):
         created_time = float(self.clock() if created_time is None else created_time)
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             cur = c.execute(
                 """INSERT OR IGNORE INTO provenance_experiences
                    (experience_key,contract_version,created_time,agent_id,decision_id,source_event_id,
@@ -885,7 +909,9 @@ class ProvenanceJournal:
                  _json({str(k): v for k, v in (features or {}).items()}) if features is not None else None,
                  _json(metadata or {}) if metadata is not None else None),
             )
-        return bool(cur.rowcount)
+            return bool(cur.rowcount)
+
+        return self.store.persist("provenance.record_experience", write)
 
     def record_experiences_batch(self, records):
         """Persist a bounded group of provenance facts in one transaction.
@@ -917,7 +943,7 @@ class ProvenanceJournal:
                  if row.get("features") is not None else None),
                 (_json(row.get("metadata") or {}) if row.get("metadata") is not None else None),
             ))
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             before = int(c.total_changes)
             c.executemany(
                 """INSERT OR IGNORE INTO provenance_experiences
@@ -928,6 +954,8 @@ class ProvenanceJournal:
                 packed,
             )
             return max(0, int(c.total_changes) - before)
+
+        return self.store.persist("provenance.record_experiences_batch", write)
 
     def commit_feedback_model(self, *, experience_key, agent_id, model, action_index,
                               action_value, reward, reason, features, user_id=None,
@@ -942,7 +970,7 @@ class ProvenanceJournal:
         restart cannot apply the same update twice.
         """
         model = dict(model)
-        with self.store.lock, self.store.conn() as c:
+        def write(c):
             if c.execute("SELECT 1 FROM provenance_experiences WHERE experience_key=?",
                          (str(experience_key),)).fetchone():
                 return False
@@ -977,7 +1005,9 @@ class ProvenanceJournal:
                  int(action_index), float(action_value), float(reward),
                  _json({str(k): v for k, v in features.items()}), _json(metadata or {})),
             )
-        return True
+            return True
+
+        return self.store.persist("provenance.commit_feedback_model", write, durable=True)
 
     def list_experiences(self, agent_id=None):
         with self.store.conn() as c:

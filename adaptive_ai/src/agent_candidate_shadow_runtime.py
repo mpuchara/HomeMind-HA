@@ -16,7 +16,7 @@ import math
 import threading
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from context import target_value
@@ -445,17 +445,6 @@ def _counter_epoch_valid(connection, expected):
     return True
 
 
-@contextmanager
-def _summary_connection(manager, derive, counter_connection):
-    if counter_connection is not None:
-        if derive or not counter_connection.in_transaction:
-            raise ValueError('Counter connection requires a reserved counter-only transaction')
-        yield counter_connection
-    else:
-        with manager.store.lock, manager.store.conn() as connection, (nullcontext() if derive else connection.storage_batch()):
-            yield connection
-
-
 def _persist_summary_unlocked(manager, edge, summary, *, derive=True, observed_root=None, expected_epochs=None, counter_connection=None):
     summary["updated_ts"] = time.time()
     parent_gid = edge["parent_generation_id"]
@@ -467,7 +456,7 @@ def _persist_summary_unlocked(manager, edge, summary, *, derive=True, observed_r
     # Counter persistence cannot grant readiness. Actual status/Promote still
     # derive every existing quality gate freshly from the committed counters.
     state = "ready" if derived and derived.get("promotable") else "comparing"
-    with _summary_connection(manager, derive, counter_connection) as c:
+    def write_summary(c):
         if not derive and not _counter_epoch_valid(c, expected_epochs):
             return False
         c.execute(
@@ -492,7 +481,17 @@ def _persist_summary_unlocked(manager, edge, summary, *, derive=True, observed_r
                WHERE generation_id=?"""+active,
             (raw, state, time.time(), child_gid),
         )
-    return derived if derive else True
+        return derived if derive else True
+
+    return _write_summary(manager, derive, counter_connection, write_summary)
+
+
+def _write_summary(manager, derive, counter_connection, write_summary):
+    if counter_connection is not None:
+        if derive or not counter_connection.in_transaction:
+            raise ValueError('Counter connection requires a reserved counter-only transaction')
+        return write_summary(counter_connection)
+    return manager.store.persist('candidate.summary', write_summary, batch=not derive)
 
 
 def _rebuild_summary(manager, edge):
@@ -900,13 +899,14 @@ def install(manager):
         from sqlite_bulk_rows import insert_bounded_rows
         decisions = [bundle for bundle in bundles if bundle.get('kind') != 'false_early']
         for start in range(0, len(decisions), 32):
-            with manager.store.lock, manager.store.conn() as c, c.storage_batch():
+            def write_decisions(c):
                 insert_bounded_rows(c, """INSERT OR REPLACE INTO candidate_generation_decisions
                     (root_agent_id,generation_id,event_id,ts,current,desired,confidence,model_revision,schema_revision)""",
                     ((bundle["root_agent_id"], gid, bundle["event_id"], float(bundle["ts"]),
                       float(bundle["current"]), float(result["desired"]), result.get("confidence"),
                       result.get("model_revision"), result.get("schema_revision"))
                      for bundle in decisions[start:start+32] for gid,result in bundle["results"].items()), 9)
+            manager.store.persist('candidate.decisions', write_decisions, batch=True)
             for bundle in decisions[start:start+32]:
                 decision_writes.acknowledge(bundle['event_id'], bundle)
         with manager.lock:

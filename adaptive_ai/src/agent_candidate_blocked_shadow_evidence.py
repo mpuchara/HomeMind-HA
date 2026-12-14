@@ -106,7 +106,7 @@ def _persist_summary_unlocked(manager, edge, summary, *, derive=True, observed_r
     blocked_state = _blocked_state(current_row) if derive else None
     next_state = blocked_state or ("ready" if derived and derived.get("promotable") else "comparing")
 
-    with shadow_runtime._summary_connection(manager, derive, counter_connection) as c:
+    def write_summary(c, next_state=next_state):
         if not derive:
             if not shadow_runtime._counter_epoch_valid(c, expected_epochs):
                 return False
@@ -141,7 +141,9 @@ def _persist_summary_unlocked(manager, edge, summary, *, derive=True, observed_r
                WHERE generation_id=?"""+active,
             (raw, next_state, time.time(), child_gid),
         )
-    return derived if derive else True
+        return derived if derive else True
+
+    return shadow_runtime._write_summary(manager, derive, counter_connection, write_summary)
 
 
 def install(manager):

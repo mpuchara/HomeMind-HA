@@ -88,13 +88,15 @@ class WorkflowRequestQueue(threading.Thread):
         # A process can stop after claiming a request but before Candidate orchestration
         # commits.  Re-admit that request on startup; the request_id and generation
         # workflow coalescing make replay deterministic and idempotent.
-        with self.store.lock, self.store.conn() as c:
+        def recover(c):
             c.execute(
                 """UPDATE agent_workflow_requests
                    SET state=?,started_ts=NULL,updated_ts=?
                    WHERE state=?""",
                 (STATE_ACCEPTED, time.time(), STATE_PROCESSING),
             )
+
+        self.store.persist("workflow.recover", recover)
 
     @staticmethod
     def _public(row):
@@ -141,7 +143,7 @@ class WorkflowRequestQueue(threading.Thread):
         read_parent = getattr(self.manager, "workflow_correct_parent_token", None)
         parent = read_parent(ref) if callable(read_parent) else None
         payload = json.dumps({"generation_ref": ref, "parent": parent}, separators=(",", ":"))
-        with self.store.lock, self.store.conn(durable=True) as c:
+        def enqueue(c):
             existing = c.execute(
                 "SELECT * FROM agent_workflow_requests WHERE request_id=?",
                 (rid,),
@@ -171,6 +173,9 @@ class WorkflowRequestQueue(threading.Thread):
                     "error": None,
                     "durable": True,
                 }
+            return result
+
+        result = self.store.persist("workflow.enqueue_correct", enqueue, durable=True)
         self.wake_event.set()
         return result
 
@@ -184,14 +189,17 @@ class WorkflowRequestQueue(threading.Thread):
         if row is None:
             return None
         now = time.time()
-        with self.store.background_sqlite(retryable=False), self.store.lock, self.store.conn() as c:
+        def claim(c):
             updated = c.execute(
                 """UPDATE agent_workflow_requests
                    SET state=?,started_ts=COALESCE(started_ts,?),updated_ts=?
                    WHERE request_id=? AND state=?""",
                 (STATE_PROCESSING, now, now, row["request_id"], STATE_ACCEPTED),
             )
-            if updated.rowcount != 1:
+            return updated.rowcount == 1
+
+        with self.store.background_sqlite(retryable=False):
+            if not self.store.persist("workflow.claim", claim):
                 return None
         claimed = dict(row)
         claimed["state"] = STATE_PROCESSING
@@ -202,7 +210,7 @@ class WorkflowRequestQueue(threading.Thread):
         raw = json.dumps(result or {}, separators=(",", ":"), default=str)
         while not self.stop_event.is_set():
             try:
-                with self.store.background_sqlite(retryable=False), self.store.lock, self.store.conn() as c:
+                def finish(c):
                     now = time.time()
                     if state == STATE_FAILED and has_parent:
                         c.execute(
@@ -216,6 +224,8 @@ class WorkflowRequestQueue(threading.Thread):
                         (state, raw, error, None if state == STATE_ACCEPTED else now,
                          now, request_id, STATE_PROCESSING),
                     )
+                with self.store.background_sqlite(retryable=False):
+                    self.store.persist("workflow.finish", finish)
                 return True
             except Exception as exc:
                 if not is_sqlite_busy(exc):
