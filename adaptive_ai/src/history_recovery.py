@@ -173,6 +173,15 @@ def _result_generation_id(agent_id, job_id, token):
     return hashlib.sha256(json.dumps([agent_id, job_id, token]).encode()).hexdigest()
 
 
+def _staged_digest(model, lifecycle, neural, segments):
+    """Cover activation metadata without rereading the experience payload."""
+    digest = hashlib.sha256()
+    for value in (model, lifecycle, neural, sorted(segments)):
+        digest.update(json.dumps(value, separators=(',', ':')).encode())
+        digest.update(b'\0')
+    return digest.hexdigest()
+
+
 def staged_generation_matches(store, agent_id, job_id, token, model):
     if not job_id or not token or not isinstance(model, dict):
         return False
@@ -272,7 +281,9 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
         neural_json = json.dumps(dict(neural)) if neural is not None else None
         token = manifest.get("publication_token") or uuid.uuid4().hex
         generation_id = _result_generation_id(agent_id, job_id, token)
+        lifecycle_json = json.dumps(tuple(lifecycle))
         publication = dict(
+            staged_digest=_staged_digest(model_row["model_json"], lifecycle_json, neural_json, segments),
             manifest={key: manifest[key] for key in ("agent_id", "snapshot_lifecycle", "correct_agent_ids",
                        "correct_fingerprint", "model_fingerprint", "neural_fingerprint",
                        "shared_resume_experiences") if key in manifest},
@@ -284,7 +295,7 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
             publication.update(inherited_count=inherited_count, prefix_limit=prefix_limit)
         try:
             stage_experiences(store, trained, agent_id, generation_id, job_id, base_generation,
-                              model_row["model_json"], json.dumps(tuple(lifecycle)), neural_json,
+                              model_row["model_json"], lifecycle_json, neural_json,
                               json.dumps(publication),
                               inherited_watermark=prefix_limit if segments else 0,
                               inherited_count=inherited_count, inherited_last_id=inherited_last_id,
@@ -316,6 +327,13 @@ def _activate_generation(store, agent_id, expected_fingerprint, fingerprint, gen
         if staged is None or staged["status"] != "ready" or staged["job_id"] != job_id:
             raise RecoveryUnavailable("Incomplete staged experiences; previous model retained")
         publication = json.loads(staged["publication_json"])
+        segments = [tuple(row) for row in conn.execute(
+            "SELECT source_generation,through_id FROM training_experience_segments WHERE generation_id=?",
+            (generation_id,),
+        )]
+        if publication.get("staged_digest") != _staged_digest(
+                staged["model_json"], staged["lifecycle_json"], staged["neural_json"], segments):
+            raise RecoveryUnavailable("Staged model or inherited segments changed before activation")
         if (publication["expected_fingerprint"] != expected_fingerprint
                 or publication["expected_count"] != staged["experience_count"]
                 or max(publication["source_watermark"], publication.get("prefix_limit", 0)) != staged["source_cursor"]):

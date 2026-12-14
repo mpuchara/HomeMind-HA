@@ -630,6 +630,40 @@ class RealRecoveryTests(unittest.TestCase):
                 (generation,),
             )], before_rows)
 
+    def test_ready_generation_rejects_modified_metadata_after_scratch_loss(self):
+        agent, before = self._trained_generation()
+        aid = agent['id']
+        args = (self.store, self.destination, aid, agent_config_fingerprint(agent), agent_config_fingerprint)
+        options = dict(job_id='scratch-loss', publication_token='trained-fixture')
+
+        def interrupt():
+            raise InterruptedError('ready')
+
+        with self.assertRaisesRegex(InterruptedError, 'ready'):
+            publish_generation(*args, **options, before_activation=interrupt)
+        self.destination.unlink()
+        with self.store.conn() as conn:
+            generation, model = conn.execute(
+                "SELECT generation_id,model_json FROM training_model_generations WHERE status='ready'"
+            ).fetchone()
+            conn.execute("UPDATE training_model_generations SET model_json='{}' WHERE generation_id=?", (generation,))
+        with self.assertRaisesRegex(RecoveryUnavailable, 'Staged model'):
+            publish_generation(*args, **options)
+        with self.store.conn() as conn:
+            conn.execute("UPDATE training_model_generations SET model_json=? WHERE generation_id=?", (model, generation))
+            conn.execute("INSERT INTO training_experience_segments VALUES(?,?,?)", (generation, 'wrong', 123))
+        with self.assertRaisesRegex(RecoveryUnavailable, 'inherited segments'):
+            publish_generation(*args, **options)
+        self.assertEqual(self.store.get_model(aid), before)
+        self.assertEqual(self.store.historical_experience_target_ids(aid), {1})
+        with self.store.conn() as conn:
+            conn.execute("DELETE FROM training_experience_segments WHERE generation_id=?", (generation,))
+        publish_generation(*args, **options)
+        published = self.store.get_model(aid)
+        self.assertEqual(published['marker'], 'trained')
+        publish_generation(*args, **options)
+        self.assertEqual(self.store.get_model(aid), published)
+
     def test_correct_arriving_after_staging_prevents_activation(self):
         import history_recovery
 
