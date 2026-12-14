@@ -284,7 +284,7 @@ def prepare_fixture(store, journal, rich, scale=None):
     }
 
 
-def main(folder, recorder, rich=False, scale=None):
+def main(folder, recorder, rich=False, scale=None, timeout=None, dense=False):
     from observation_contract import FeatureJournal
     from storage import STORE as store
 
@@ -293,11 +293,14 @@ def main(folder, recorder, rich=False, scale=None):
     if rich or scale:
         kitchen = [RADAR, *TARGETS, 'sensor.fixture_illuminance_0']
         entities = [
-            {'entity_id': row['entity_id'], 'area_id': 'kitchen' if row['entity_id'] in kitchen else 'other'}
-            for row in recorder.states
+            {'entity_id': row['entity_id'],
+             'area_id': ('kitchen' if row['entity_id'] in kitchen else
+                         'other' if dense or not scale else f'room_{index % 24}')}
+            for index, row in enumerate(recorder.states)
         ]
+        fixture['areas'] = len({row['area_id'] for row in entities})
         (folder/'fixture-topology.json').write_text(json.dumps(entities), encoding='utf-8')
-    training_timeout = 3600 if rich else 360 if scale else 90
+    training_timeout = timeout or (3600 if rich else 360 if scale else 90)
     env = dict(os.environ, HA_BASE_URL=f'http://127.0.0.1:{recorder.server_port}/api',
                SUPERVISOR_TOKEN='', HA_TOKEN='', PYTHONHASHSEED='0', OPENBLAS_NUM_THREADS='1')
     successes = []
@@ -315,7 +318,20 @@ def main(folder, recorder, rich=False, scale=None):
                             raise AssertionError(payload.get('error'))
             return outcome
 
-        outcome = until(check_publication, timeout=training_timeout)
+        try:
+            outcome = until(check_publication, timeout=training_timeout)
+        except TimeoutError:
+            print(json.dumps({"incomplete": True, "fixture": fixture,
+                              "completed_models": len(successes), "timeout_seconds": training_timeout}),
+                  file=sys.stderr)
+            for path in (folder / "training_jobs").glob("*.status.json"):
+                try:
+                    status = json.loads(path.read_bytes())
+                except (OSError, ValueError):
+                    continue
+                print(json.dumps({key: status.get(key) for key in
+                                  ("message", "progress", "work_done", "work_total")}), file=sys.stderr)
+            raise
         path = f'/api/agents/{aid}/training-diagnostics'
         report = until(lambda: (row if (row := call(port, path))['overall'].get('completed') else None))
         profile = call(port, '/api/status')['history']['recent_training_profiles'][aid]
@@ -336,6 +352,7 @@ def main(folder, recorder, rich=False, scale=None):
         completed(port, agent_ids[1])
     prior_models = {aid: store.get_model(aid) for aid in agent_ids[:2]}
     http_latency = []
+    status_latency = []
     with runtime(folder, env, 'restarted') as port:
         assert all(durable_shadow(store, aid) for aid in agent_ids[:2])
         aid = agent_ids[2]
@@ -361,6 +378,9 @@ def main(folder, recorder, rich=False, scale=None):
             began = time.perf_counter()
             call(port, '/api/agents')
             http_latency.append((time.perf_counter()-began)*1000)
+            began = time.perf_counter()
+            call(port, '/api/status')
+            status_latency.append((time.perf_counter()-began)*1000)
         completed(port, aid)
         cap_probe = json.loads((folder / 'restarted.cap.json').read_text(encoding='utf-8'))
         assert cap_probe == {'older_history_updated': True, 'evicted': 1, 'frozen_row_retained': True,
@@ -378,7 +398,9 @@ def main(folder, recorder, rich=False, scale=None):
     percentiles = {f'p{pct}': ordered[math.ceil(pct / 100 * len(ordered)) - 1] for pct in (50, 95, 99)}
     print(json.dumps({'fixture': fixture, 'completed': successes, 'recorder_requests': recorder.recorder_requests,
                       'control_requests': recorder.control_requests, 'cap_probe': cap_probe, 'http_ms': http_latency,
-                      'http_percentiles_ms': percentiles, 'jobs': timings}, indent=2))
+                      'http_percentiles_ms': percentiles, 'status_ms': status_latency,
+                      'status_p95_ms': sorted(status_latency)[math.ceil(.95 * len(status_latency))-1],
+                      'jobs': timings}, indent=2))
 
 
 if __name__ == '__main__':
@@ -389,7 +411,11 @@ if __name__ == '__main__':
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--rich", action="store_true")
         parser.add_argument("--scale", type=int, choices=(24, 50, 100))
+        parser.add_argument("--dense", action="store_true", help="stress one room with all non-kitchen sources")
+        parser.add_argument("--timeout", type=int, help="seconds allowed per training job")
         args = parser.parse_args()
+        if args.timeout is not None and args.timeout <= 0:
+            parser.error("--timeout must be positive")
         with tempfile.TemporaryDirectory(prefix='hm-training-queue-e2e-') as temp:
             folder = Path(temp)
             os.environ['ADAPTIVE_AI_DATA'] = temp
@@ -403,7 +429,7 @@ if __name__ == '__main__':
                 thread = threading.Thread(target=recorder.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    main(folder, recorder, rich=args.rich, scale=args.scale)
+                    main(folder, recorder, rich=args.rich, scale=args.scale, timeout=args.timeout, dense=args.dense)
                 finally:
                     recorder.shutdown()
                     thread.join()
