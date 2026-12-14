@@ -1860,7 +1860,7 @@ class HistoryManager(threading.Thread):
         self._persistent_continuation_seed_state = None
         self._persistent_neural_sample_state = {}
 
-    def _training_home_statistics(self, connection, start, end, persistent_cache):
+    def _training_home_statistics(self, connection, start, end, persistent_cache, ram_index=None):
         from causal_home_statistics import CausalHomeStatistics
         cached = getattr(self, '_persistent_home_statistics', None) if persistent_cache else None
         shared_archive = getattr(self.engine, "shared_training_archive", None)
@@ -1874,6 +1874,8 @@ class HistoryManager(threading.Thread):
                 if not is_sqlite_corruption(exc):
                     raise
                 shared_archive = None
+        if cached is not None and cached.ram_index is not None and cached.ram_index is not ram_index:
+            cached = None
         if cached is not None:
             cached.shared_reader = reader
         started = time.perf_counter()
@@ -1886,7 +1888,7 @@ class HistoryManager(threading.Thread):
             cached.begin_chunk()
         else:
             cached = CausalHomeStatistics(connection, self.engine.context, start, end,
-                                          shared_archive=shared_archive, shared_reader=reader)
+                                          shared_archive=shared_archive, shared_reader=reader, ram_index=ram_index)
         if resources is not None:
             resources.callback(setattr, cached, "shared_reader", None)
         if persistent_cache:
@@ -4310,7 +4312,7 @@ class HistoryManager(threading.Thread):
             shared_archive=getattr(self.engine, "shared_training_archive", None),
         )
         home_statistics = self._training_home_statistics(
-            timeline.conn, ram_cover_start, ram_cover_end, persistent_cache)
+            timeline.conn, ram_cover_start, ram_cover_end, persistent_cache, ram_replay_index)
         timeline.home_statistics = home_statistics
         self.training_phase_timings['causal_home_statistics'] = home_statistics.status()
         persistence_timeline = SQLiteTemporalTracker(

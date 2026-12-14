@@ -257,6 +257,23 @@ class _RAMEntityTimeline:
         chosen.reverse()
         return [self.row(i) for i in chosen]
 
+    def causal_streams(self, lo, hi):
+        # Split by the later clock. Each stream is already sorted by
+        # (availability, event time, row ID), including equal receipts.
+        def events():
+            for i in range(bisect.bisect_right(self.ts, lo), bisect.bisect_right(self.ts, hi)):
+                if self.available[i] <= self.ts[i]:
+                    yield self.ts[i], self.ts[i], self.ids[i], self, i
+
+        def late():
+            for j in range(bisect.bisect_right(self.received_sorted, lo),
+                           bisect.bisect_right(self.received_sorted, hi)):
+                i = self.received_order[j]
+                if self.available[i] > self.ts[i]:
+                    yield self.available[i], self.ts[i], self.ids[i], self, i
+
+        return events(), late()
+
     def interval_rows(self, lo, hi, per_entity_limit=None):
         lo, hi = float(lo), float(hi)
         if hi <= lo:
@@ -341,6 +358,8 @@ class RAMReplayIndex:
         self.sql_queries = 0
         self.rows_loaded = 0
         self.shared_index_entities = 0
+        self.shared_timelines = set()
+        self.archive_source = None
         self.lookup_calls = 0
         self.lookup_rows = 0
         self.fallback_lookups = 0
@@ -482,6 +501,7 @@ class RAMReplayIndex:
               seed_rows=None, shared_archive=None):
         index = cls(cover_start, cover_end, max_bytes, seed_rows=seed_rows)
         index.requested_entities = cls._dedupe_entities(entity_ids)
+        index.archive_source = shared_archive
         started = time.perf_counter()
 
         if index.max_bytes <= 0 or index.cover_end <= index.cover_start:
@@ -540,6 +560,7 @@ class RAMReplayIndex:
                 index.timelines[eid] = timeline
                 if used_shared:
                     index.shared_index_entities += 1
+                    index.shared_timelines.add(eid)
                 index.rows += len(timeline)
                 index.actual_bytes += timeline.payload_bytes()
                 index.estimated_bytes += estimated_entity_bytes

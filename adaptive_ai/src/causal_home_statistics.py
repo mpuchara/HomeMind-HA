@@ -8,6 +8,7 @@ import bisect
 from contextlib import closing, nullcontext
 import copy
 import hashlib
+import heapq
 import json
 import sqlite3
 from archive_reads import archive_query, bounded_archive_batch, open_archive_reader
@@ -31,7 +32,7 @@ class CausalHomeStatistics:
     PAGE_ROWS = 256
 
     def __init__(self, connection, context, start, end, *, max_bytes=8 * 1024 * 1024,
-                 shared_archive=None, shared_reader=None):
+                 shared_archive=None, shared_reader=None, ram_index=None):
         self.conn, self.context = connection, context
         self.start, self.end = float(start), float(end)
         self.entities = sorted(eid for eid in context.relevant_entities()
@@ -41,6 +42,13 @@ class CausalHomeStatistics:
         self.shared_archive = self._eligible_archive(shared_archive, self.entities, self.end)
         self.shared_reader = shared_reader
         self.shared_pages = 0
+        self.index_rows = 0
+        self.ram_index = None
+        if (ram_index is not None and self.shared_archive is not None
+                and ram_index.archive_source == self.shared_archive
+                and ram_index.covers(self.start, self.end)
+                and set(self.entities).issubset(ram_index.shared_timelines)):
+            self.ram_index = ram_index
         self.times, self.snapshots = [], []
         self.max_bytes = int(max_bytes)
         self.bytes = self.rows = 0
@@ -52,6 +60,7 @@ class CausalHomeStatistics:
         self._build_scope = self._scope(context)
         source_digest = hashlib.sha256()
         checkpoint = self._checkpoint()
+        self._initial_checkpoint = hashlib.sha256(checkpoint[0].encode()).digest() if checkpoint else None
         source_digest.update(repr(checkpoint[0] if checkpoint else None).encode())
         model = RoomBeliefModel(context.options.get('home_model_half_life_days', 45),
                                json.loads(checkpoint[0]) if checkpoint else None)
@@ -102,6 +111,13 @@ class CausalHomeStatistics:
                 or shared_archive != self.checkpoint_archive):
             return False
         checkpoint = self._checkpoint()
+        if self.ram_index is not None:
+            # The index belongs to this exact frozen generation. Check the
+            # mutation fence even when a chunk has no new observations.
+            path, boundary, _ = self.shared_archive
+            with self._reader(path) as reader:
+                with shared_history_group_snapshot(reader, boundary, self.entities):
+                    return (hashlib.sha256(checkpoint[0].encode()).digest() if checkpoint else None) == self._initial_checkpoint
         digest = hashlib.sha256()
         digest.update(repr(checkpoint[0] if checkpoint else None).encode())
         for row in self._seeds():
@@ -166,8 +182,29 @@ class CausalHomeStatistics:
                 yield dict(row)
             TRAINING_BUDGET.checkpoint('home_statistics_seed')
 
+    def _indexed_rows(self, lo, hi):
+        path, boundary, _ = self.shared_archive
+        streams = [stream for eid in self.entities
+                   for stream in self.ram_index.timelines[eid].causal_streams(lo, hi)]
+        with self._reader(path) as reader:
+            def validate():
+                with shared_history_group_snapshot(reader, boundary, self.entities):
+                    pass
+            validate()
+            for n, (stamp, _, _, timeline, position) in enumerate(heapq.merge(*streams)):
+                if n and n % self.PAGE_ROWS == 0:
+                    TRAINING_BUDGET.checkpoint('home_statistics_stream')
+                    validate()
+                row = timeline.row(position)
+                row['causal_at'] = stamp
+                self.index_rows += 1
+                yield row
+
     def _rows(self, lo, hi):
         if not self.entities or hi <= lo:
+            return
+        if self.ram_index is not None:
+            yield from self._indexed_rows(lo, hi)
             return
         after = None
         if self.shared_archive is not None:
@@ -285,7 +322,7 @@ class CausalHomeStatistics:
         # Never retain a partial receipt group, even on a byte/row boundary.
         if hi <= lo:
             return
-        if self.shared_archive is None:
+        if self.shared_archive is None or self.ram_index is not None:
             yield from self._rows(lo, hi)
             return
         if self._window and self._window[0] <= lo and hi <= self._window[1]:
@@ -390,7 +427,7 @@ class CausalHomeStatistics:
 
     def status(self):
         return {'contract': self.CONTRACT, 'direct_sources': len(self.entities),
-                'shared_pages': self.shared_pages, 'source_rows': self.rows, 'snapshots': len(self.times),
+                'index_rows': self.index_rows, 'shared_pages': self.shared_pages, 'source_rows': self.rows, 'snapshots': len(self.times),
                 'compressed_bytes': self.bytes,
                 'query_calls': self.query_calls, 'query_rows': self.query_rows,
                 'cursor_hits': self.cursor_hits, 'cursor_restores': self.cursor_restores,

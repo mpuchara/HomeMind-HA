@@ -390,6 +390,17 @@ class TrainingWALTests(unittest.TestCase):
         with closing(open_archive_reader(self.fixture.fixture.destination)) as private:
             legacy = stats.CausalHomeStatistics(private, context, 825., 5000.)
             shared = stats.CausalHomeStatistics(private, context, 825., 5000., shared_archive=source)
+            from replay import RAMReplayIndex
+            index = RAMReplayIndex.build(private, shared.entities, 825., 5000., max_bytes=8*1024*1024,
+                                         shared_archive=source)
+            indexed = stats.CausalHomeStatistics(private, context, 825., 5000., shared_archive=source,
+                                                 ram_index=index)
+            self.assertGreater(indexed.index_rows, 520)
+            self.assertEqual(indexed.shared_pages, 0)
+            self.assertEqual(indexed.source_fingerprint, legacy.source_fingerprint)
+            self.assertEqual(indexed.identity, legacy.identity)
+            with patch.object(indexed, '_rows', side_effect=AssertionError('repeated full scan')):
+                self.assertTrue(indexed.reusable_for(private, context, 825., 5000., shared_archive=source))
             self.assertEqual(len(shared.entities), 2)
             self.assertGreater(shared.status()["shared_pages"], 3)
             self.assertEqual(shared.source_fingerprint, legacy.source_fingerprint)
@@ -397,7 +408,9 @@ class TrainingWALTests(unittest.TestCase):
             expected_rows = list(legacy._rows(825., 5000.))
             self.assertEqual(list(shared._rows(825., 5000.)), expected_rows)
             for stamp in (884., 885., 1020., 1021., 1200., 1199., 4424., 4425., 4800.):
-                self.assertEqual(shared.statistics_at(stamp), legacy.statistics_at(stamp))
+                expected = legacy.statistics_at(stamp)
+                self.assertEqual(shared.statistics_at(stamp), expected)
+                self.assertEqual(indexed.statistics_at(stamp), expected)
             self.assertGreater(shared.window_hits, 0)
             status = shared.status()
             self.assertLessEqual(status['window_bytes'] + status['compressed_bytes'] + status['cursor_bytes'],
@@ -423,6 +436,8 @@ class TrainingWALTests(unittest.TestCase):
                     list(rows)
             with self.assertRaises(TrainingInputChanged):
                 list(shared._query_rows(825., 885.))
+            with self.assertRaises(TrainingInputChanged):
+                indexed.reusable_for(private, context, 825., 5000., shared_archive=source)
 
     def test_training_count_matches_copy_across_count_slices(self):
         from storage import Store
