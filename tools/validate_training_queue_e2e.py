@@ -1,7 +1,10 @@
 """Train three agents through the shipped HTTP runtime on disposable SQLite.
 
 Use --rich for a seven-day, 25-agent archive with 240 entities and >2M observations.
+Use --scale 24, 50 or 100 for 780 states and 252 context inputs.
+Combine --scale with --rich for the seven-day 2.5M observation variant.
 """
+import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -231,18 +234,24 @@ def durable_shadow(store, aid):
             'features': features, 'watermark': watermark, 'holdout_per_action': holdout}
 
 
-def prepare_fixture(store, journal, rich):
+def prepare_fixture(store, journal, rich, scale=None):
     targets = TARGETS if not rich else TARGETS + [f'switch.training_fixture_{i}' for i in range(3, 25)]
+    if scale:
+        targets = TARGETS + [f'switch.training_fixture_{i}' for i in range(3, scale)]
+    samples = 10000 if rich else 480
     context = {}
-    if rich:
+    if rich or scale:
         for kind, domain, count in (('occupancy', 'binary_sensor', 24), ('illuminance', 'sensor', 40),
-                                    ('temperature', 'sensor', 75), ('humidity', 'sensor', 75)):
+                                    ('temperature', 'sensor', 75), ('humidity', 'sensor', 112 if scale else 75)):
             for number in range(count):
                 context[f'{domain}.fixture_{kind}_{number}'] = kind
     states = [state(entity, 'off') for entity in [RADAR, *targets]]
     for entity, kind in context.items():
         states.append({'entity_id': entity, 'state': 'off' if kind == 'occupancy' else '20',
                        'attributes': {'device_class': kind}})
+    if scale:
+        states.extend(state(f"switch.idle_{n}", "off") for n in range(780-len(states)))
+        assert len(states) == 780 and len(context) + 1 == 252
     ids = [store.create_agent(dict(
         name=target, target_entity=target, target_property='power', min_value=0, max_value=1,
         deadband=.5, confidence_threshold=.78, action_interval=30, exploration_step=1,
@@ -254,14 +263,14 @@ def prepare_fixture(store, journal, rich):
     store.archive_batch([(entity, base + index * step + (2 if entity != RADAR else 0),
                            'on' if index % 2 else 'off', state(entity, 'off')['attributes'], None, 'test')
                          for index in range(480) for entity in [RADAR, *targets]])
-    if rich:
+    if rich or scale:
         for entity, kind in context.items():
             attributes = {'device_class': kind}
-            for start in range(0, 10000, 500):
+            for start in range(0, samples, 500):
                 store.archive_batch([
-                    (entity, base + index * duration / 10000,
+                    (entity, base + index * duration / samples,
                      ('on' if index % 2 else 'off') if kind == 'occupancy' else str(20 + index % 9),
-                     attributes, None, 'test') for index in range(start, start + 500)])
+                     attributes, None, 'test') for index in range(start, min(samples, start + 500))])
         for aid in ids[:3]:
             store.add_feedback(aid, 0, 0., -1., 'Correct fixture', {0: 1.}, source='manual_feedback')
     frozen_stamp = max(base+30, time.time()-6*3600)
@@ -270,25 +279,25 @@ def prepare_fixture(store, journal, rich):
     journal.record(RADAR, state(RADAR, 'on'), event_time=frozen_stamp + 120, received_time=frozen_stamp + 120,
                    source='ha_event', event_key=CAP_FROZEN)
     return ids[:3], states, frozen_stamp, {
-        'agents': len(ids), 'entities': len(states), 'seeded_observations': 480*(len(targets)+1)+10000*len(context),
+        'agents': len(ids), 'entities': len(states), 'seeded_observations': 480*(len(targets)+1)+samples*len(context),
         'archive_window_hours': duration / 3600.,
     }
 
 
-def main(folder, recorder, rich=False):
+def main(folder, recorder, rich=False, scale=None):
     from observation_contract import FeatureJournal
     from storage import STORE as store
 
     journal = FeatureJournal(store)
-    agent_ids, recorder.states, frozen_stamp, fixture = prepare_fixture(store, journal, rich)
-    if rich:
+    agent_ids, recorder.states, frozen_stamp, fixture = prepare_fixture(store, journal, rich, scale)
+    if rich or scale:
         kitchen = [RADAR, *TARGETS, 'sensor.fixture_illuminance_0']
         entities = [
             {'entity_id': row['entity_id'], 'area_id': 'kitchen' if row['entity_id'] in kitchen else 'other'}
             for row in recorder.states
         ]
         (folder/'fixture-topology.json').write_text(json.dumps(entities), encoding='utf-8')
-    training_timeout = 1800 if rich else 90
+    training_timeout = 3600 if rich else 360 if scale else 90
     env = dict(os.environ, HA_BASE_URL=f'http://127.0.0.1:{recorder.server_port}/api',
                SUPERVISOR_TOKEN='', HA_TOKEN='', PYTHONHASHSEED='0', OPENBLAS_NUM_THREADS='1')
     successes = []
@@ -377,6 +386,10 @@ if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == '--serve':
         serve(Path(sys.argv[2]))
     else:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--rich", action="store_true")
+        parser.add_argument("--scale", type=int, choices=(24, 50, 100))
+        args = parser.parse_args()
         with tempfile.TemporaryDirectory(prefix='hm-training-queue-e2e-') as temp:
             folder = Path(temp)
             os.environ['ADAPTIVE_AI_DATA'] = temp
@@ -390,7 +403,7 @@ if __name__ == '__main__':
                 thread = threading.Thread(target=recorder.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    main(folder, recorder, rich='--rich' in sys.argv)
+                    main(folder, recorder, rich=args.rich, scale=args.scale)
                 finally:
                     recorder.shutdown()
                     thread.join()
