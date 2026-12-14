@@ -284,7 +284,57 @@ def prepare_fixture(store, journal, rich, scale=None):
     }
 
 
-def main(folder, recorder, rich=False, scale=None, timeout=None, dense=False):
+def correct_during_training(port, store, parent, training):
+    """Inject only a synthetic decision, then use the real Correct HTTP workflow."""
+    def active():
+        queue = call(port, '/api/status')['training_queue']
+        return (queue.get('active') or {}).get('agent_id') == training
+
+    until(active, timeout=60)
+    before = store.get_model(parent)
+    stamp = time.time() - 3
+    with store.conn() as c:
+        c.execute("INSERT INTO decision_history(agent_id,ts,current,desired) VALUES(?,?,0,0)",
+                  (parent, stamp))
+    path = f'/api/agent-workflow/{parent}'
+    point = call(port, f'{path}/correct-point?ts={stamp}')
+    assert point['context_complete'], point
+    payload = dict(request_id="fixture-point-001", sample_ts=stamp,
+                   desired_value=1. if point['desired'] < .5 else 0.,
+                   generation_id=point['generation_id'], generation_number=point['generation_number'])
+    began = time.perf_counter()
+    saved = call(port, path+'/correct-label', payload)
+    elapsed = (time.perf_counter()-began)*1000
+    assert saved['durable'] and saved['parent_model_unchanged'] and active()
+    assert call(port, path+'/correct-label', payload) == saved
+    rid = 'fixture-correct-001'
+    call(port, path+'/correct', {'request_id': rid})
+
+    def finished():
+        job = call(port, '/api/agent-workflow-requests/'+rid)
+        assert job['state'] != 'failed', job
+        return job['result'] if job['state'] == 'done' else None
+
+    result = until(finished)
+    assert saved['label_id'] in result['correct_label_ids']
+    assert store.get_model(parent) == before
+    return saved['label_id'], result['child_generation_id'], elapsed
+
+
+def verify_correct(store, parent, receipt):
+    label, generation, elapsed = receipt
+    with store.conn() as c:
+        row = c.execute("SELECT parent_generation_id,agent_id FROM agent_candidate_generations "
+                        "WHERE generation_id=?", (generation,)).fetchone()
+        assert row and row[0] == 'root:'+parent and row[1] and row[1] != parent
+        assert c.execute("SELECT 1 FROM teaching_rl_labels WHERE id=? AND agent_id=? AND undone_ts IS NULL",
+                         (label, parent)).fetchone()
+        assert c.execute("SELECT 1 FROM agent_correct_point_receipts WHERE request_id='fixture-point-001'").fetchone()
+    assert store.get_model(row[1]) is not None
+    return dict(label_ms=elapsed, child_model_reopened=True, synthetic_decision=True)
+
+
+def main(folder, recorder, rich=False, scale=None, timeout=None, dense=False, correct=False):
     from observation_contract import FeatureJournal
     from storage import STORE as store
 
@@ -349,12 +399,14 @@ def main(folder, recorder, rich=False, scale=None, timeout=None, dense=False):
         assert queue['active']['agent_id'] == agent_ids[0], queue
         assert queue['queued'][0]['agent_id'] == agent_ids[1], queue
         completed(port, agent_ids[0])
+        receipt = correct_during_training(port, store, *agent_ids[:2]) if correct else None
         completed(port, agent_ids[1])
     prior_models = {aid: store.get_model(aid) for aid in agent_ids[:2]}
     http_latency = []
     status_latency = []
     with runtime(folder, env, 'restarted') as port:
         assert all(durable_shadow(store, aid) for aid in agent_ids[:2])
+        correction = verify_correct(store, agent_ids[0], receipt) if receipt else None
         aid = agent_ids[2]
         enqueue(port, aid, 2)
 
@@ -400,7 +452,7 @@ def main(folder, recorder, rich=False, scale=None, timeout=None, dense=False):
                       'control_requests': recorder.control_requests, 'cap_probe': cap_probe, 'http_ms': http_latency,
                       'http_percentiles_ms': percentiles, 'status_ms': status_latency,
                       'status_p95_ms': sorted(status_latency)[math.ceil(.95 * len(status_latency))-1],
-                      'jobs': timings}, indent=2))
+                      'correct': correction, 'jobs': timings}, indent=2))
 
 
 if __name__ == '__main__':
@@ -411,6 +463,7 @@ if __name__ == '__main__':
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--rich", action="store_true")
         parser.add_argument("--scale", type=int, choices=(24, 50, 100))
+        parser.add_argument("--correct", action="store_true", help="submit Correct during job two and reopen child")
         parser.add_argument("--dense", action="store_true", help="stress one room with all non-kitchen sources")
         parser.add_argument("--timeout", type=int, help="seconds allowed per training job")
         args = parser.parse_args()
@@ -429,7 +482,7 @@ if __name__ == '__main__':
                 thread = threading.Thread(target=recorder.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    main(folder, recorder, rich=args.rich, scale=args.scale, timeout=args.timeout, dense=args.dense)
+                    main(folder, recorder, rich=args.rich, scale=args.scale, timeout=args.timeout, dense=args.dense, correct=args.correct)
                 finally:
                     recorder.shutdown()
                     thread.join()
