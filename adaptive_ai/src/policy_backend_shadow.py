@@ -130,8 +130,8 @@ class PolicyBackendShadowService:
 
     def _persist(self, agent_id, backend):
         raw = backend.serialize()
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('policy_backend_shadow',
                 """INSERT INTO policy_backend_shadow_models
                    (agent_id,backend,backend_version,model_json,updated_ts)
                    VALUES(?,?,?,?,?)
@@ -143,8 +143,8 @@ class PolicyBackendShadowService:
             )
 
     def _event(self, agent_id, event_type, payload):
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('policy_backend_shadow',
                 "INSERT INTO policy_backend_shadow_events(agent_id,ts,event_type,payload_json) VALUES(?,?,?,?)",
                 (str(agent_id), time.time(), str(event_type),
                  json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)),
@@ -294,7 +294,7 @@ class PolicyBackendShadowService:
         now = time.time()
         # Model state and source marker commit together: restart cannot count the same
         # TrialRecord twice even if the process stops immediately after this transaction.
-        with self.store.lock, self.store.conn() as c:
+        def write_policy_backend_shadow(c):
             c.execute(
                 """INSERT INTO policy_backend_shadow_models
                    (agent_id,backend,backend_version,model_json,updated_ts) VALUES(?,?,?,?,?)
@@ -317,6 +317,8 @@ class PolicyBackendShadowService:
                     "counterfactual_rewards_added": 0,
                 }, sort_keys=True, separators=(",", ":"), allow_nan=False)),
             )
+
+        self.store.persist('policy_backend_shadow', write_policy_backend_shadow)
         return True
 
     def diagnostics(self, agent_id=None):

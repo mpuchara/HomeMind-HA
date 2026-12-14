@@ -8,7 +8,16 @@ import agent_candidate_preference_metrics as preference
 import performance_f22_order_guard as order_guard
 
 
+from storage import Store
+
+
 class MemoryStore:
+    persist_statement = Store.persist_statement
+
+    def persist(self, name, operation, *, batch=False, durable=False):
+        with self.lock, self.conn() as connection:
+            return operation(connection)
+
     def __init__(self):
         self.db = sqlite3.connect(":memory:")
         self.db.row_factory = sqlite3.Row

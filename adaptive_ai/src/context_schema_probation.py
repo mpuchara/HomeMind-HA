@@ -196,8 +196,8 @@ def install_schema_probation(service):
         now = time.time()
         stats = dict(row.get("stats") or {})
         samples = int(stats.get("samples") or row.get("samples") or 0)
-        with service.store.lock, service.store.conn() as c:
-            c.execute(
+        with service.store.lock:
+            service.store.persist_statement('context_schema_probation',
                 """UPDATE context_schema_probation SET status=?,samples=?,stats_json=?,
                    last_target=?,pending_json=?,updated_ts=? WHERE history_id=?""",
                 (
@@ -217,8 +217,8 @@ def install_schema_probation(service):
             raise RuntimeError("Previous policy snapshot does not match pre-promotion schema")
         actions = [float(x) for x in action_values(service.store.get_agent_config(history_row["agent_id"]))]
         now = time.time()
-        with service.store.lock, service.store.conn() as c:
-            c.execute(
+        with service.store.lock:
+            service.store.persist_statement('context_schema_probation',
                 """INSERT OR IGNORE INTO context_schema_probation
                    (history_id,agent_id,created_ts,previous_model_json,previous_schema_json,
                     promoted_schema_json,status,samples,stats_json,last_target,pending_json,updated_ts)

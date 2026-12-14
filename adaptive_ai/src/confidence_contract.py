@@ -1223,8 +1223,8 @@ class EvaluationEpochJournal:
             return None
         cutoff = max(float(row.get("outcome_ts") or 0.0) for row in rows)
         now = time.time()
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('confidence_contract',
                 """INSERT OR IGNORE INTO confidence_evaluation_epochs
                    (parent_generation_id,child_generation_id,model_revision,backend_key,
                     contract_version,selection_cutoff_ts,final_target,min_per_action,created_ts)
@@ -1277,8 +1277,8 @@ class EvaluationEpochJournal:
         epoch = None
         if selection["sufficient_evidence"] and selection.get("cutoff_ts") is not None:
             now = time.time()
-            with self.store.lock, self.store.conn() as c:
-                c.execute(
+            with self.store.lock:
+                self.store.persist_statement('confidence_contract',
                     """INSERT OR IGNORE INTO confidence_evaluation_epochs
                        (parent_generation_id,child_generation_id,model_revision,backend_key,
                         contract_version,selection_cutoff_ts,final_target,min_per_action,created_ts)
@@ -1424,8 +1424,8 @@ class EvaluationEpochJournal:
                     break
             if locked_end is not None:
                 now = time.time()
-                with self.store.lock, self.store.conn() as c:
-                    c.execute(
+                with self.store.lock:
+                    self.store.persist_statement('confidence_contract',
                         """UPDATE confidence_evaluation_epochs SET final_end_ts=?,completed_ts=?
                            WHERE parent_generation_id=? AND child_generation_id=?
                              AND model_revision=? AND contract_version=? AND final_end_ts IS NULL""",

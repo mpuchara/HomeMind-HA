@@ -54,8 +54,8 @@ def _row(store, parent_gid, child_gid):
 def _save_guard(store, parent_gid, child_gid, *, last_rowid, max_outcome_ts, fallback,
                 cache_key=None, metrics=None):
     raw = None if metrics is None else json.dumps(metrics, separators=(",", ":"), sort_keys=True)
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('performance_f22_order_guard',
             """INSERT INTO candidate_fast_order_guard
                (parent_generation_id,child_generation_id,guard_version,last_checked_rowid,
                 max_outcome_ts,fallback_legacy,cache_key,metrics_json,updated_ts)

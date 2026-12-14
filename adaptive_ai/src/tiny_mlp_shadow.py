@@ -194,8 +194,8 @@ def publish_training_artifact(store, artifact):
     if callable(guard):
         guard(agent_id, model)
     now = time.time()
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('tiny_mlp_shadow',
             """
             INSERT INTO tiny_mlp_shadow_models
                 (agent_id,backend,backend_version,feature_schema_id,feature_mask_id,
@@ -313,8 +313,8 @@ class TinyMLPShadowService:
         mask_encoded = json.dumps(
             mask.export(), sort_keys=True, separators=(",", ":"), allow_nan=False
         )
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('tiny_mlp_shadow',
                 """
                 INSERT INTO tiny_mlp_shadow_models
                     (agent_id,backend,backend_version,feature_schema_id,

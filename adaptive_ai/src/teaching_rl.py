@@ -202,8 +202,8 @@ class RLTeaching:
     def _set_inputs_direct(self, agent_id, inputs):
         """Temporary internal selector change without triggering user-facing config reset."""
         raw = json.dumps(list(inputs or ["*"]), separators=(",", ":"))
-        with self.store.lock, self.store.conn() as c:
-            c.execute("UPDATE agents SET input_entities=? WHERE id=?", (raw, str(agent_id)))
+        with self.store.lock:
+            self.store.persist_statement('teaching_rl', "UPDATE agents SET input_entities=? WHERE id=?", (raw, str(agent_id)))
         self.store.touch_agent_index()
 
     def _recover_interrupted_jobs(self):
@@ -217,8 +217,8 @@ class RLTeaching:
             try:
                 original = json.loads(row["original_inputs_json"] or '["*"]')
                 self._set_inputs_direct(row["agent_id"], original)
-                with self.store.lock, self.store.conn() as c:
-                    c.execute("UPDATE teaching_rl_jobs SET state='interrupted' WHERE agent_id=?", (row["agent_id"],))
+                with self.store.lock:
+                    self.store.persist_statement('teaching_rl', "UPDATE teaching_rl_jobs SET state='interrupted' WHERE agent_id=?", (row["agent_id"],))
                 self.store.event(row["agent_id"], "warning", "teach_rl_interrupted",
                                  "Interrupted Teach RL job restored the normal input selector", None)
             except Exception:
@@ -540,8 +540,8 @@ class RLTeaching:
             "labels": len(self.labels(agent["id"])), "selected": [], "added": [], "removed": [],
             "scores": {}, "candidates": len(self.eligible_entities(agent)), "stage": "queued",
         }
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('teaching_rl',
                 """INSERT INTO teaching_rl_jobs(agent_id,requested_ts,state,original_inputs_json,pre_schema_json,selected_inputs_json,report_json)
                    VALUES(?,?,?,?,?,?,?)
                    ON CONFLICT(agent_id) DO UPDATE SET requested_ts=excluded.requested_ts,state=excluded.state,
@@ -591,8 +591,8 @@ class RLTeaching:
         # If evidence is insufficient, `selected` is the existing schema, so Teach still
         # fine-tunes actions without changing which sensors the policy uses.
         self._set_inputs_direct(agent["id"], selected)
-        with self.store.lock, self.store.conn() as c:
-            c.execute("UPDATE teaching_rl_jobs SET state='selected',selected_inputs_json=?,report_json=? WHERE agent_id=?",
+        with self.store.lock:
+            self.store.persist_statement('teaching_rl',"UPDATE teaching_rl_jobs SET state='selected',selected_inputs_json=?,report_json=? WHERE agent_id=?",
                       (json.dumps(selected), json.dumps(report), agent["id"]))
         message = (f"Teach RL selected {len(selected)} features for the offline rebuild"
                    if report["feature_selection_eligible"] else
@@ -624,8 +624,8 @@ class RLTeaching:
             row = c.execute("SELECT * FROM teaching_rl_jobs WHERE agent_id=?", (agent_id,)).fetchone()
         if not row:
             return None
-        with self.store.lock, self.store.conn() as c:
-            c.execute("UPDATE teaching_rl_jobs SET state='finalizing' WHERE agent_id=?", (agent_id,))
+        with self.store.lock:
+            self.store.persist_statement('teaching_rl', "UPDATE teaching_rl_jobs SET state='finalizing' WHERE agent_id=?", (agent_id,))
         original_inputs = json.loads(row["original_inputs_json"] or '["*"]')
         pre_schema = json.loads(row["pre_schema_json"] or '[]')
         report = json.loads(row["report_json"] or '{}')
@@ -679,8 +679,8 @@ class RLTeaching:
                 "teach_fit_after": (after_correct/len(usable) if usable else None),
                 "benchmark_score": (restored or {}).get("benchmark_score"), "stage": "done",
             })
-            with self.store.lock, self.store.conn() as c:
-                c.execute("UPDATE teaching_rl_jobs SET state='done',report_json=? WHERE agent_id=?",
+            with self.store.lock:
+                self.store.persist_statement('teaching_rl',"UPDATE teaching_rl_jobs SET state='done',report_json=? WHERE agent_id=?",
                           (json.dumps(report), agent_id))
             rt = self.engine.runtime.setdefault(agent_id, {})
             rt["last_inference_ts"] = 0
@@ -690,8 +690,8 @@ class RLTeaching:
             return report
         except Exception as exc:
             self._set_inputs_direct(agent_id, original_inputs)
-            with self.store.lock, self.store.conn() as c:
-                c.execute("UPDATE teaching_rl_jobs SET state='failed',report_json=? WHERE agent_id=?",
+            with self.store.lock:
+                self.store.persist_statement('teaching_rl',"UPDATE teaching_rl_jobs SET state='failed',report_json=? WHERE agent_id=?",
                           (json.dumps({**report, "error": f"{type(exc).__name__}: {exc}"}), agent_id))
             self.store.event(agent_id, "error", "teach_rl_failed", str(exc), report)
             raise
@@ -703,8 +703,8 @@ class RLTeaching:
         self._set_inputs_direct(agent_id, original)
         report = self._job_report(agent_id)
         report.update({"stage": "failed", "error": f"{type(exc).__name__}: {exc}"})
-        with self.store.lock, self.store.conn() as c:
-            c.execute("UPDATE teaching_rl_jobs SET state='failed',report_json=? WHERE agent_id=?",
+        with self.store.lock:
+            self.store.persist_statement('teaching_rl',"UPDATE teaching_rl_jobs SET state='failed',report_json=? WHERE agent_id=?",
                       (json.dumps(report), agent_id))
 
     def status(self, agent_id):

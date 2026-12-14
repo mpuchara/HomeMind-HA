@@ -443,7 +443,7 @@ def install(service):
                     (aid, json.dumps(metrics, separators=(",", ":"), sort_keys=True), now)
                     for aid, metrics in metrics_batch.items()
                 ]
-                with store.lock, store.conn() as c:
+                def write_fast_light_objective(c):
                     c.executemany(
                         """INSERT INTO fast_light_timing_metrics(agent_id,metrics_json,updated_ts)
                            VALUES(?,?,?)
@@ -451,6 +451,8 @@ def install(service):
                              metrics_json=excluded.metrics_json,updated_ts=excluded.updated_ts""",
                         packed,
                     )
+
+                store.persist('fast_light_objective', write_fast_light_objective)
             model_rows = []
             for aid, expected_identity in model_batch.items():
                 policy = engine.models.get(aid)

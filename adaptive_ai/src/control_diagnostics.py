@@ -179,8 +179,8 @@ class SchemaAgeTracker:
             self._best_initial_ts(agent, active, now)
             if not cached else now
         )
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('control_diagnostics',
                 f"""INSERT INTO {DIAGNOSTIC_TABLE}
                     (agent_id,schema_revision,schema_signature,schema_changed_ts,updated_ts)
                     VALUES(?,?,?,?,?)

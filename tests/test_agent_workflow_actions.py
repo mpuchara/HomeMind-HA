@@ -338,6 +338,34 @@ class AgentWorkflowActionTests(unittest.TestCase):
         self.store.clear_learning.assert_not_called()
         self.assertEqual(self.model(self.root["id"]), before)
 
+    def test_correct_lineage_reopens_with_coordinator(self):
+        aid = self.root["id"]
+        before = self.store.get_model(aid)
+        self.store.start_persistence()
+        try:
+            label = self.add_correct_label(self.root)
+            result = self.manager.workflow_correct_commit(aid, request_id="owned-correct")
+            stats = self.store._persistence.snapshot()
+            self.assertGreater(stats["committed"].get("agent_candidate_lineage", 0), 0)
+        finally:
+            self.store.stop_persistence()
+        reopened = storage.Store(self.store.path)
+        self.assertEqual(reopened.get_model(aid), before)
+        with reopened.conn() as c:
+            row = c.execute(
+                "SELECT label_ids_json,child_generation_id FROM agent_correct_operations "
+                "WHERE operation_id='owned-correct' AND status='committed'").fetchone()
+            self.assertEqual(json.loads(row[0]), [label])
+            self.assertEqual(row[1], result["child_generation_id"])
+            generation = c.execute(
+                "SELECT parent_generation_id,agent_id FROM agent_candidate_generations "
+                "WHERE generation_id=?", (row[1],)).fetchone()
+            self.assertEqual(generation[0], f"root:{aid}")
+            self.assertTrue(generation[1])
+            self.assertNotEqual(generation[1], aid)
+            self.assertIsNotNone(reopened.get_agent_config(generation[1]))
+            self.assertIsNotNone(reopened.get_model(generation[1]))
+
     def test_live_correct_creates_child_and_preserves_parent(self):
         before = self.model(self.root["id"])
         self.add_correct_label(self.root)

@@ -123,8 +123,8 @@ def _set_path(manager, row, **fields):
         **fields,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute(
+    with manager.store.lock:
+        manager.store.persist_statement('candidate_neural_correct',
             f"UPDATE agent_candidates SET {_PATH_COLUMN}=?,updated_ts=? "
             "WHERE parent_agent_id=? AND candidate_id=?",
             (
@@ -496,7 +496,7 @@ def _create_batch(manager, row, source_generation, backend, mask, *, batch_id=No
     batch_id = str(batch_id or uuid.uuid4())
     now = time.time()
     raw = backend.serialize()
-    with manager.store.lock, manager.store.conn() as c:
+    def write_candidate_neural_correct(c):
         c.execute(
             """
             INSERT INTO tiny_mlp_correct_batches
@@ -542,6 +542,8 @@ def _create_batch(manager, row, source_generation, backend, mask, *, batch_id=No
             "DELETE FROM tiny_mlp_correct_samples WHERE batch_id=?",
             (batch_id,),
         )
+
+    manager.store.persist('candidate_neural_correct', write_candidate_neural_correct)
     return batch_id
 
 
@@ -583,8 +585,8 @@ def _save_sample_audit(manager, batch_id, rows):
 
 
 def _finish_batch(manager, batch_id, status, report):
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute(
+    with manager.store.lock:
+        manager.store.persist_statement('candidate_neural_correct',
             """
             UPDATE tiny_mlp_correct_batches
             SET finished_ts=?,status=?,report_json=? WHERE batch_id=?
@@ -608,8 +610,8 @@ def _escalate_rebuild(manager, row, reason, detail, original_start):
         source_backend=TinyMLPBackend.BACKEND,
     )
     now = time.time()
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute(
+    with manager.store.lock:
+        manager.store.persist_statement('candidate_neural_correct',
             """
             UPDATE agent_candidates
             SET reason='schema_upgrade_rebuild',dirty=1,queued_ts=?,updated_ts=?
@@ -743,8 +745,8 @@ def install(manager):
         published = False
         try:
             now = time.time()
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('candidate_neural_correct',
                     """
                     UPDATE agent_candidates
                     SET state='building',build_revision=?,dirty=0,
@@ -961,8 +963,8 @@ def install(manager):
                 int(fresh.get("feedback_revision") or 0) > build_revision
                 or int(fresh.get("dirty") or 0)
             ):
-                with manager.store.lock, manager.store.conn() as c:
-                    c.execute(
+                with manager.store.lock:
+                    manager.store.persist_statement('candidate_neural_correct',
                         """
                         UPDATE agent_candidates
                         SET state='queued',dirty=1,updated_ts=?

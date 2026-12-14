@@ -2295,8 +2295,8 @@ def _repair_current_contract_state(store, agent):
     class_coverage = bool(detail.get("class_coverage", False))
     state = "qualified" if samples >= minimum and class_coverage and score > threshold else "paused"
 
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('observation_contract',
             """UPDATE agents SET training_state=?, mode='shadow',
                training_cursor_ts=COALESCE(training_window_end_ts,training_cursor_ts),
                training_progress=CASE WHEN training_window_end_ts IS NOT NULL THEN 1.0 ELSE training_progress END,
@@ -2334,8 +2334,8 @@ def _migrate_models(core):
             if state is not None:
                 repaired.append({"agent_id": agent["id"], "training_state": state})
             continue
-        with store.lock, store.conn() as c:
-            c.execute("""UPDATE agents SET training_state='needs_retrain',mode='paused',
+        with store.lock:
+            store.persist_statement('observation_contract',"""UPDATE agents SET training_state='needs_retrain',mode='paused',
                        training_progress=0,training_updated_at=? WHERE id=?""",
                       (iso_now(), agent["id"]))
         changed.append(agent["id"])

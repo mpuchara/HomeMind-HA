@@ -432,8 +432,8 @@ def readiness(manager, generation, agent):
 def _create_run(manager, row, generation, source, dataset, trusted_total):
     run_id = str(uuid.uuid4())
     now = time.time()
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute(
+    with manager.store.lock:
+        manager.store.persist_statement('candidate_offline_rl',
             """INSERT INTO candidate_offline_rl_runs
                (run_id,root_agent_id,parent_generation_id,parent_agent_id,candidate_id,
                 created_ts,status,source_model_revision,source_model_checksum,
@@ -462,8 +462,8 @@ def _create_run(manager, row, generation, source, dataset, trusted_total):
 
 
 def _finish_run(manager, run_id, status, *, trainer=None, gate=None, error=None):
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute(
+    with manager.store.lock:
+        manager.store.persist_statement('candidate_offline_rl',
             """UPDATE candidate_offline_rl_runs
                SET finished_ts=?,status=?,trainer_json=?,gate_json=?,error=?
                WHERE run_id=?""",
@@ -609,8 +609,8 @@ def install(manager):
         build_revision = int(row.get("feedback_revision") or 0)
         try:
             now = time.time()
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('candidate_offline_rl',
                     """UPDATE agent_candidates
                        SET state='building',build_revision=?,dirty=0,
                            build_started_ts=?,build_finished_ts=NULL,
@@ -809,8 +809,8 @@ def install(manager):
                 int(fresh.get("feedback_revision") or 0) > build_revision
                 or int(fresh.get("dirty") or 0)
             ):
-                with manager.store.lock, manager.store.conn() as c:
-                    c.execute(
+                with manager.store.lock:
+                    manager.store.persist_statement('candidate_offline_rl',
                         """UPDATE agent_candidates
                            SET state='queued',dirty=1,updated_ts=?
                            WHERE parent_agent_id=? AND candidate_id=?""",
@@ -836,8 +836,8 @@ def install(manager):
                 source["checksum"],
                 source["backend"].model_revision,
             ):
-                with manager.store.lock, manager.store.conn() as c:
-                    c.execute(
+                with manager.store.lock:
+                    manager.store.persist_statement('candidate_offline_rl',
                         """UPDATE agent_candidates
                            SET state='queued',dirty=1,updated_ts=?
                            WHERE parent_agent_id=? AND candidate_id=?""",

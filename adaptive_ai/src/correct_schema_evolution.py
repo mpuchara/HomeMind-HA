@@ -934,8 +934,8 @@ def _feedback_watermark(store, candidate_id):
 
 
 def _discard_probe_feedback(store, candidate_id, watermark):
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('correct_schema_evolution',
             "DELETE FROM rl_feedback WHERE agent_id=? AND id>?",
             (str(candidate_id), int(watermark)),
         )
@@ -1152,8 +1152,8 @@ def install(core, manager):
             if raw_model is not None and not _stable_model_schema_compatible(raw_model):
                 now = time.time()
                 detail = _schema_contract_detail(raw_model)
-                with manager.store.lock, manager.store.conn() as c:
-                    c.execute(
+                with manager.store.lock:
+                    manager.store.persist_statement('correct_schema_evolution',
                         """UPDATE agent_candidates
                            SET reason=?,state='queued',dirty=1,last_error=NULL,updated_ts=?
                            WHERE parent_agent_id=?""",

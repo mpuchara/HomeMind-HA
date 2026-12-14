@@ -218,8 +218,8 @@ def install(manager):
             except (TypeError, ValueError):
                 pass
         try:
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('agent_candidate_shadow_context',
                     """UPDATE candidate_generation_decisions SET ts=?
                        WHERE root_agent_id=? AND event_id=? AND ts=?""",
                     (context_ts, str(agent["id"]), str(bundle["event_id"]), old_ts),

@@ -243,8 +243,8 @@ def install(manager):
         row = _edge_for_ref(manager, parent_ref)
         if not row:
             raise ValueError("Candidate not found")
-        with manager.store.lock, manager.store.conn() as c:
-            c.execute(
+        with manager.store.lock:
+            manager.store.persist_statement('agent_candidate_atomic_promote',
                 "UPDATE agent_candidates SET promotion_target_mode=?,updated_ts=? WHERE parent_agent_id=?",
                 (mode, time.time(), str(row["parent_agent_id"])),
             )

@@ -88,8 +88,8 @@ def install(manager):
                 return result
             now = time.time()
             next_state = "building" if str(row.get("state")) == "building" else "queued"
-            with store.lock, store.conn() as c:
-                c.execute(
+            with store.lock:
+                store.persist_statement('agent_candidate_config_guard',
                     """UPDATE agent_candidates SET state=?,reason='config_change',dirty=1,queued_ts=?,
                        comparison_json=?,last_error=NULL,updated_ts=? WHERE parent_agent_id=?""",
                     (next_state, now, json.dumps(_blank_comparison()), now, str(agent_id)),

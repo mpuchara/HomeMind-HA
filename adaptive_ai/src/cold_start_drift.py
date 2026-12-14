@@ -311,8 +311,8 @@ class AdaptationService:
             return dict(row)
         revision, _ = self._preference_state(aid)
         now = time.time()
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('cold_start_drift',
                 """INSERT OR IGNORE INTO adaptation_state
                    (agent_id,contract_version,status,preference_revision_seen,updated_ts)
                    VALUES(?,?,?,?,?)""",
@@ -329,8 +329,8 @@ class AdaptationService:
         fields = dict(fields)
         fields["updated_ts"] = time.time()
         names = list(fields)
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('cold_start_drift',
                 "UPDATE adaptation_state SET " + ",".join(f"{name}=?" for name in names) + " WHERE agent_id=?",
                 [fields[name] for name in names] + [str(agent_id)],
             )
@@ -572,8 +572,8 @@ class AdaptationService:
     def record_environment(self, agent_id, ts, *, sensor_health, unavailable_fraction=0.0,
                            topology_signature=None, topology=None, registry_revision=None,
                            preference_revision=0, preference_latest_ts=None, context_bucket=None):
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('cold_start_drift',
                 """INSERT INTO adaptation_environment_snapshots
                    (agent_id,ts,sensor_health,unavailable_fraction,sensor_count,topology_signature,
                     topology_json,registry_revision,preference_revision,preference_latest_ts,
@@ -891,8 +891,8 @@ class AdaptationService:
                 "insufficient_replayable_anchors_stage13_still_required"
             ),
         }
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('cold_start_drift',
                 """INSERT INTO adaptation_regression_reports
                    (agent_id,candidate_generation_id,fingerprint,report_json,created_ts)
                    VALUES(?,?,?,?,?)
@@ -1146,8 +1146,8 @@ class AdaptationService:
                 try:
                     executor.take_control(restored, refresh=True)
                 except Exception:
-                    with self.store.lock, self.store.conn() as c:
-                        c.execute("UPDATE agents SET mode='shadow' WHERE id=?", (aid,))
+                    with self.store.lock:
+                        self.store.persist_statement('cold_start_drift', "UPDATE agents SET mode='shadow' WHERE id=?", (aid,))
                     self.store.touch_agent_index()
                     raise
         return True

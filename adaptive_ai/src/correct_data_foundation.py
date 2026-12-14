@@ -424,8 +424,8 @@ def capture_broad_context(core, agent, *, sample_ts, desired, rejected, source,
         )
     metadata["semantic_reliability"] = reliability
     if inserted_id is not None:
-        with core.STORE.lock, core.STORE.conn() as c:
-            c.execute(
+        with core.STORE.lock:
+            core.STORE.persist_statement('correct_data_foundation',
                 "UPDATE manual_context_feedback SET metadata_json=? WHERE id=?",
                 (
                     json.dumps(metadata, separators=(",", ":"), sort_keys=True),

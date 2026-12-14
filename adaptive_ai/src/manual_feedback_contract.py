@@ -382,8 +382,8 @@ class ManualFeedbackJournal:
             immediate.update(dict(immediate_effect))
         if learning_effect:
             learning.update(dict(learning_effect))
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('manual_feedback_contract',
                 """UPDATE manual_feedback_journal SET application_status=?,immediate_effect_json=?,
                    learning_effect_json=?,undo_status=COALESCE(?,undo_status) WHERE feedback_id=?""",
                 (str(status), _json(immediate), _json(learning), undo_status, str(feedback_id)),
@@ -395,8 +395,8 @@ class ManualFeedbackJournal:
 
     def link(self, feedback_id, effect_kind, ref_type, ref_id, *, status="applied", metadata=None):
         now = float(self.clock())
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('manual_feedback_contract',
                 """INSERT INTO manual_feedback_effects
                    (feedback_id,effect_kind,ref_type,ref_id,status,created_ts,updated_ts,metadata_json)
                    VALUES(?,?,?,?,?,?,?,?)
@@ -483,8 +483,8 @@ class ManualFeedbackJournal:
             return row
         now = float(self.clock())
         retired = self._retire_linked_labels(feedback_id, now)
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('manual_feedback_contract',
                 """UPDATE manual_feedback_journal SET undone_ts=?,application_status='undone',
                    undo_status='labels_retired' WHERE feedback_id=? AND undone_ts IS NULL""",
                 (now, str(feedback_id)),

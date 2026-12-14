@@ -192,8 +192,8 @@ def install_context_events(service):
 
     def _save_event_state(agent_id, entity_id, row):
         now = time.time()
-        with service.store.lock, service.store.conn() as c:
-            c.execute(
+        with service.store.lock:
+            service.store.persist_statement('context_tournament_events',
                 """INSERT INTO context_tournament_event_state
                    (agent_id,entity_id,evaluation_started_ts,evaluated_windows,
                     rejected_started_ts,unreliable_started_ts,updated_ts)

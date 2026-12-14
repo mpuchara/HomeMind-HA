@@ -466,8 +466,8 @@ class AgentCandidateManager(threading.Thread):
 
     def _set_generation(self, parent_id, generation):
         now = time.time()
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('agent_candidates',
                 """INSERT INTO agent_generation_state(agent_id,generation,updated_ts) VALUES(?,?,?)
                    ON CONFLICT(agent_id) DO UPDATE SET generation=excluded.generation,updated_ts=excluded.updated_ts""",
                 (str(parent_id), int(generation), now),
@@ -524,8 +524,8 @@ class AgentCandidateManager(threading.Thread):
             self.store.save_model(candidate["id"], live_model)
         generation = self._generation(parent["id"]) + 1
         now = time.time()
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('agent_candidates',
                 """INSERT INTO agent_candidates
                    (parent_agent_id,candidate_id,generation,state,reason,feedback_revision,build_revision,dirty,
                     queued_ts,comparison_json,updated_ts)
@@ -576,8 +576,8 @@ class AgentCandidateManager(threading.Thread):
             now = time.time()
             building = row.get("state") == "building"
             next_state = "building" if building else "queued"
-            with self.store.lock, self.store.conn() as c:
-                c.execute(
+            with self.store.lock:
+                self.store.persist_statement('agent_candidates',
                     """UPDATE agent_candidates SET feedback_revision=feedback_revision+1,dirty=1,state=?,reason=?,
                        queued_ts=?,comparison_json=?,last_error=NULL,discard_requested=0,updated_ts=?
                        WHERE parent_agent_id=?""",
@@ -667,8 +667,8 @@ class AgentCandidateManager(threading.Thread):
             if queued is None:
                 return False
             now = time.time()
-            with self.store.lock, self.store.conn() as c:
-                c.execute(
+            with self.store.lock:
+                self.store.persist_statement('agent_candidates',
                     """UPDATE agent_candidates SET state='building',build_revision=feedback_revision,dirty=0,
                        build_started_ts=?,build_finished_ts=NULL,comparison_started_ts=NULL,comparison_json=?,
                        last_error=NULL,updated_ts=? WHERE parent_agent_id=?""",
@@ -686,8 +686,8 @@ class AgentCandidateManager(threading.Thread):
 
     def _fail(self, row, error):
         now = time.time()
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('agent_candidates',
                 """UPDATE agent_candidates SET state='failed',last_error=?,updated_ts=?
                    WHERE parent_agent_id=? AND candidate_id=? AND discard_requested=0""",
                 (str(error), now, row["parent_agent_id"], row["candidate_id"]),
@@ -717,8 +717,8 @@ class AgentCandidateManager(threading.Thread):
             return True
         if int(fresh.get("feedback_revision") or 0) > int(fresh.get("build_revision") or 0) or int(fresh.get("dirty") or 0):
             now = time.time()
-            with self.store.lock, self.store.conn() as c:
-                c.execute("UPDATE agent_candidates SET state='queued',dirty=1,updated_ts=? WHERE parent_agent_id=?",
+            with self.store.lock:
+                self.store.persist_statement('agent_candidates',"UPDATE agent_candidates SET state='queued',dirty=1,updated_ts=? WHERE parent_agent_id=?",
                           (now, fresh["parent_agent_id"]))
             self.store.event(fresh["parent_agent_id"], "info", "agent_candidate_requeued",
                              "New feedback arrived during Candidate build; rebuilding the newer revision",
@@ -728,8 +728,8 @@ class AgentCandidateManager(threading.Thread):
             self.wake_event.set()
             return True
         now = time.time()
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('agent_candidates',
                 """UPDATE agent_candidates SET state='comparing',build_finished_ts=?,comparison_started_ts=?,
                    comparison_json=?,updated_ts=? WHERE parent_agent_id=?""",
                 (now, now, json.dumps(_blank_comparison()), now, fresh["parent_agent_id"]),
@@ -775,8 +775,8 @@ class AgentCandidateManager(threading.Thread):
                     cancel_active(row["candidate_id"], reason="candidate_discard")
                 )
             now = time.time()
-            with self.store.lock, self.store.conn() as c:
-                c.execute("UPDATE agent_candidates SET state='discarding',discard_requested=1,dirty=0,updated_ts=? WHERE parent_agent_id=?",
+            with self.store.lock:
+                self.store.persist_statement('agent_candidates',"UPDATE agent_candidates SET state='discarding',discard_requested=1,dirty=0,updated_ts=? WHERE parent_agent_id=?",
                           (now, str(parent_id)))
             # Wake the Candidate lifecycle worker now. It will wait only until the
             # isolated training process has actually exited, then delete the surrogate.
@@ -893,8 +893,8 @@ class AgentCandidateManager(threading.Thread):
         comp["updated_ts"] = time.time()
         summary = self._comparison_summary({**row, "comparison_json": json.dumps(comp)})
         state = "ready" if summary.get("promotable") else "comparing"
-        with self.store.lock, self.store.conn() as c:
-            c.execute("UPDATE agent_candidates SET comparison_json=?,state=?,updated_ts=? WHERE parent_agent_id=?",
+        with self.store.lock:
+            self.store.persist_statement('agent_candidates',"UPDATE agent_candidates SET comparison_json=?,state=?,updated_ts=? WHERE parent_agent_id=?",
                       (json.dumps(comp, separators=(",", ":")), state, time.time(), row["parent_agent_id"]))
 
     def before_live_process(self, agent, state_map):
@@ -1021,8 +1021,8 @@ class AgentCandidateManager(threading.Thread):
             if parent.get("mode") == "control":
                 self.engine.executor.release_control(parent, reason="candidate_promote")
             old_model = self.store.get_model(parent_id)
-            with self.store.lock, self.store.conn() as c:
-                c.execute(
+            with self.store.lock:
+                self.store.persist_statement('agent_candidates',
                     """INSERT INTO agent_generation_backups
                        (agent_id,generation,created_ts,expires_ts,model_json,agent_json,comparison_json)
                        VALUES(?,?,?,?,?,?,?)""",
@@ -1032,8 +1032,8 @@ class AgentCandidateManager(threading.Thread):
                      json.dumps(comparison, separators=(",", ":"))),
                 )
             self.store.save_model(parent_id, model)
-            with self.store.lock, self.store.conn() as c:
-                c.execute("UPDATE agents SET additional_signal=? WHERE id=?",
+            with self.store.lock:
+                self.store.persist_statement('agent_candidates',"UPDATE agents SET additional_signal=? WHERE id=?",
                           (json.dumps(candidate.get("additional_signal")), parent_id))
             self.store.touch_agent_index()
             self.store.set_training_state(
@@ -1232,8 +1232,8 @@ class AgentCandidateManager(threading.Thread):
         with self.store.conn() as c:
             if c.execute('SELECT 1 FROM agent_generation_backups WHERE expires_ts<? LIMIT 1', (now,)).fetchone() is None:
                 return
-        with self.store.lock, self.store.conn() as c:
-            c.execute("DELETE FROM agent_generation_backups WHERE expires_ts<?", (now,))
+        with self.store.lock:
+            self.store.persist_statement('agent_candidates', "DELETE FROM agent_generation_backups WHERE expires_ts<?", (now,))
 
     def _worker_maintenance_pass(self):
         changed = False

@@ -294,8 +294,8 @@ def _promotion_state(service, agent_id):
 
 def _save_promotion_state(service, agent_id, promoted, replaced, schema_revision, details, now):
     raw = json.dumps(details or {}, separators=(",", ":"), sort_keys=True)
-    with service.store.lock, service.store.conn() as c:
-        c.execute(
+    with service.store.lock:
+        service.store.persist_statement('context_tournament_promotion',
             """INSERT INTO context_tournament_promotions
                (agent_id,last_promotion_ts,promoted_entity,replaced_entity,schema_revision,details_json,updated_ts)
                VALUES(?,?,?,?,?,?,?)

@@ -272,6 +272,13 @@ class Store:
                     return apply(connection)
             return self._persistence.submit(name, apply, durable=durable, wait=wait_for_store)
 
+    def persist_statement(self, name, sql, parameters=()):
+        """Execute one DML statement without exporting a writer-owned cursor."""
+        def write(connection):
+            cursor = connection.execute(sql, parameters)
+            cursor.close()
+        self.persist(name, write)
+
     def start_runtime_cache(self):
         if self.training_worker_process or self._runtime_sqlite_cache is not None:
             return False

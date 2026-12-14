@@ -182,8 +182,8 @@ def _merge_result(store, session_id, *, status=None, patch=None, outcome_inc=0, 
     result = _json(session.get("result_json"), {})
     result.update(dict(patch or {}))
     now = time.time()
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('agent_explore',
             """UPDATE agent_explore_sessions SET status=?,outcome_count=outcome_count+?,
                measured_outcomes=measured_outcomes+?,result_json=?,updated_ts=? WHERE session_id=?""",
             (
@@ -247,8 +247,8 @@ def _insert_session(manager, parent, child_generation_id, *, mode, sensor=None,
     session_id = str(uuid.uuid4())
     now = time.time()
     status = status or ("collecting" if mode == FREE_MODE else "evaluating")
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute(
+    with manager.store.lock:
+        manager.store.persist_statement('agent_explore',
             """INSERT INTO agent_explore_sessions
                (session_id,root_agent_id,parent_generation_id,child_generation_id,
                 live_owner_agent_id,mode,targeted_sensor,status,requested_config_json,
@@ -362,8 +362,8 @@ def _force_challenger_state(service, agent, sensor, state=None):
     challengers = challengers[:limit]
     state["challenger_features"] = challengers
     state["last_evaluation"] = state.get("last_evaluation") or time.time()
-    with service.store.lock, service.store.conn() as c:
-        c.execute(
+    with service.store.lock:
+        service.store.persist_statement('agent_explore',
             """INSERT INTO context_tournament_state
                (agent_id,active_features_json,challenger_features_json,feature_scores_json,
                 last_evaluation,schema_revision,previous_schema_json,updated_ts)
@@ -390,7 +390,7 @@ def _queue_free_training(manager, session):
         return _merge_result(manager.store, session["session_id"], status="failed",
                              patch={"message": "Explore child disappeared before continuation training"})
     now = time.time()
-    with manager.store.lock, manager.store.conn() as c:
+    def write_agent_explore(c):
         c.execute(
             """UPDATE agent_candidates SET state='queued',reason=?,dirty=1,
                feedback_revision=feedback_revision+1,queued_ts=?,last_error=NULL,updated_ts=?
@@ -401,6 +401,8 @@ def _queue_free_training(manager, session):
             "UPDATE agent_candidate_generations SET lifecycle_state='queued',updated_ts=? WHERE generation_id=?",
             (now, str(child["generation_id"])),
         )
+
+    manager.store.persist('agent_explore', write_agent_explore)
     updated = _merge_result(
         manager.store, session["session_id"], status="training",
         patch={"message": "Free exploration evidence collected; child continuation training queued",
@@ -459,7 +461,7 @@ def _start_free_training(manager, row):
         candidate = _copy_parent_snapshot(manager, parent["id"], candidate["id"])
         now = time.time()
         build_revision = int(row.get("feedback_revision") or 0)
-        with manager.store.lock, manager.store.conn() as c:
+        def write_agent_explore(c):
             c.execute(
                 """UPDATE agent_candidates SET state='building',build_revision=?,dirty=0,
                    build_started_ts=?,build_finished_ts=NULL,comparison_started_ts=NULL,
@@ -471,6 +473,8 @@ def _start_free_training(manager, row):
                 "UPDATE agent_candidate_generations SET lifecycle_state='building',updated_ts=? WHERE agent_id=?",
                 (now, str(candidate["id"])),
             )
+
+        manager.store.persist('agent_explore', write_agent_explore)
         queued = queue.enqueue(candidate["id"], rebuild=False, reason="explore_free_continuation")
         manager.store.event(
             row["parent_agent_id"], "info", "agent_explore_free_training_started",
@@ -500,8 +504,8 @@ def _start_signal_training(manager, row):
     if queued is None:
         return False
     now = time.time()
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute("""UPDATE agent_candidates SET state='building',build_revision=feedback_revision,
+    with manager.store.lock:
+        manager.store.persist_statement('agent_explore',"""UPDATE agent_candidates SET state='building',build_revision=feedback_revision,
             dirty=0,build_started_ts=?,build_finished_ts=NULL,comparison_started_ts=NULL,
             comparison_json='{}',offline_gate_json='{}',last_error=NULL,updated_ts=?
             WHERE parent_agent_id=? AND candidate_id=?""", (now, now, parent["id"], candidate["id"]))

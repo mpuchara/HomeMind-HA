@@ -33,7 +33,7 @@ def install(manager):
             # Historical edge rows are no longer required once neither endpoint is the
             # active direct-parent comparison edge. Their comparison snapshot already
             # lives in the lineage ledger.
-            with owner.store.lock, owner.store.conn() as c:
+            def write_agent_candidate_lineage_retention(c):
                 c.execute(
                     "DELETE FROM agent_candidates WHERE candidate_id=? AND state='parent'",
                     (str(agent_id),),
@@ -42,6 +42,8 @@ def install(manager):
                     "DELETE FROM agent_candidates WHERE parent_agent_id=? AND state='parent'",
                     (str(agent_id),),
                 )
+
+            owner.store.persist('agent_candidate_lineage_retention', write_agent_candidate_lineage_retention)
             try:
                 owner.engine.models.pop(str(agent_id), None)
                 owner.engine.runtime.pop(str(agent_id), None)
@@ -49,8 +51,8 @@ def install(manager):
             except Exception:
                 continue
             now = time.time()
-            with owner.store.lock, owner.store.conn() as c:
-                c.execute(
+            with owner.store.lock:
+                owner.store.persist_statement('agent_candidate_lineage_retention',
                     """UPDATE agent_candidate_generations
                        SET agent_id=NULL,model_retained=0,lifecycle_state='pruned',retired_ts=?,updated_ts=?
                        WHERE generation_id=?""",

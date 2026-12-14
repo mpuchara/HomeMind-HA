@@ -150,8 +150,8 @@ def _ensure_root(store, root_agent_id, generation_number=None):
         generation_number = int(state[0]) if state else 0
     meta = model_metadata(store.get_model(root_agent_id))
     now = time.time()
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('agent_candidate_lineage',
             """INSERT OR IGNORE INTO agent_candidate_generations
                (generation_id,root_agent_id,agent_id,parent_generation_id,generation_number,
                 generation_type,parent_type,model_identity,config_fingerprint,schema_revision,
@@ -181,8 +181,8 @@ def _refresh_live_generation_snapshot(store, generation):
         return generation
     meta = model_metadata(store.get_model(str(generation["agent_id"])))
     now = time.time()
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('agent_candidate_lineage',
             """UPDATE agent_candidate_generations
                SET model_identity=?,config_fingerprint=?,schema_revision=?,model_revision=?,updated_ts=?
                WHERE generation_id=?""",
@@ -202,8 +202,8 @@ def _register_generation(store, root_id, parent_generation, candidate_id, number
     meta = model_metadata(store.get_model(candidate_id))
     now = time.time()
     generation_id = _candidate_generation_id(candidate_id)
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('agent_candidate_lineage',
             """INSERT OR REPLACE INTO agent_candidate_generations
                (generation_id,root_agent_id,agent_id,parent_generation_id,generation_number,
                 generation_type,parent_type,model_identity,config_fingerprint,schema_revision,
@@ -246,8 +246,8 @@ def migrate_existing_candidates(store):
             )
         generation = _row(store, agent_id=edge["candidate_id"])
         if generation:
-            with store.lock, store.conn() as c:
-                c.execute(
+            with store.lock:
+                store.persist_statement('agent_candidate_lineage',
                     """UPDATE agent_candidate_generations SET lifecycle_state=?,comparison_json=?,updated_ts=?
                        WHERE generation_id=?""",
                     (
@@ -293,8 +293,8 @@ def _refresh_generation_metadata(store, agent_id, lifecycle_state=None, comparis
         fields.append("comparison_json=?")
         values.append(str(comparison_json))
     values.append(generation["generation_id"])
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('agent_candidate_lineage',
             f"UPDATE agent_candidate_generations SET {','.join(fields)} WHERE generation_id=?",
             values,
         )
@@ -345,7 +345,7 @@ def _retention(manager, root_id):
         agent_id = generation.get("agent_id")
         if not agent_id:
             continue
-        with manager.store.lock, manager.store.conn() as c:
+        def write_agent_candidate_lineage(c):
             c.execute(
                 "DELETE FROM agent_candidates WHERE candidate_id=? AND state='parent'",
                 (str(agent_id),),
@@ -354,12 +354,14 @@ def _retention(manager, root_id):
                 "DELETE FROM agent_candidates WHERE parent_agent_id=? AND state='parent'",
                 (str(agent_id),),
             )
+
+        manager.store.persist('agent_candidate_lineage', write_agent_candidate_lineage)
         try:
             manager.store.delete_agent(str(agent_id))
         except Exception:
             continue
-        with manager.store.lock, manager.store.conn() as c:
-            c.execute(
+        with manager.store.lock:
+            manager.store.persist_statement('agent_candidate_lineage',
                 """UPDATE agent_candidate_generations
                    SET agent_id=NULL,model_retained=0,lifecycle_state='pruned',retired_ts=?,updated_ts=?
                    WHERE generation_id=?""",
@@ -712,8 +714,8 @@ def install(manager):
         if generation:
             # 2 means user-visible cycle discard. 1 remains the legacy/deferred single-edge
             # marker used by internal lifecycle cleanup.
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('agent_candidate_lineage',
                     "UPDATE agent_candidates SET discard_requested=2,updated_ts=? WHERE parent_agent_id=?",
                     (time.time(), str(parent_id)),
                 )
@@ -721,8 +723,8 @@ def install(manager):
         if generation and isinstance(result, dict) and result.get("state") == "discarding":
             # Base discard writes 1 for an active training job; restore the stronger
             # durable intent so deferred cleanup still retires the whole cycle.
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('agent_candidate_lineage',
                     "UPDATE agent_candidates SET discard_requested=2,updated_ts=? WHERE parent_agent_id=?",
                     (time.time(), str(parent_id)),
                 )
@@ -831,8 +833,8 @@ def install(manager):
             if root.get("mode") == "control":
                 manager.engine.executor.release_control(root, reason="candidate_promote")
             old_model = manager.store.get_model(root_id)
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('agent_candidate_lineage',
                     """INSERT INTO agent_generation_backups
                        (agent_id,generation,created_ts,expires_ts,model_json,agent_json,comparison_json)
                        VALUES(?,?,?,?,?,?,?)""",
@@ -844,8 +846,8 @@ def install(manager):
                     ),
                 )
             manager.store.save_model(root_id, model)
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute("UPDATE agents SET additional_signal=? WHERE id=?",
+            with manager.store.lock:
+                manager.store.persist_statement('agent_candidate_lineage',"UPDATE agents SET additional_signal=? WHERE id=?",
                           (json.dumps(candidate.get("additional_signal")), root_id))
             manager.store.touch_agent_index()
             manager.store.set_training_state(
@@ -857,7 +859,7 @@ def install(manager):
             manager.engine.runtime.pop(root_id, None)
             manager._set_generation(root_id, int(child_gen["generation_number"]))
             cstate = "promoted"
-            with manager.store.lock, manager.store.conn() as c:
+            def write_agent_candidate_lineage(c):
                 c.execute(
                     """UPDATE agent_candidate_generations SET lifecycle_state=?,comparison_json=?,
                        retired_ts=?,updated_ts=? WHERE generation_id=?""",
@@ -868,6 +870,8 @@ def install(manager):
                     (root_id,),
                 )
                 c.execute("DELETE FROM agent_candidates WHERE parent_agent_id=?", (root_id,))
+
+            manager.store.persist('agent_candidate_lineage', write_agent_candidate_lineage)
         manager.store.event(
             root_id, "info", "agent_candidate_lineage_promoted",
             "Candidate lineage tip promoted to Root Live; direct-parent evidence retained in lineage metadata",

@@ -879,8 +879,8 @@ def install(manager):
     # A pre-upgrade Candidate that was already comparing never passed this new gate.
     # Requeue it instead of silently grandfathering stale future evidence.
     now = time.time()
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute(
+    with manager.store.lock:
+        manager.store.persist_statement('agent_candidate_conservative_correct',
             """UPDATE agent_candidates SET state='queued',dirty=1,comparison_json='{}',
                queued_ts=?,updated_ts=?
                WHERE state IN ('comparing','ready')

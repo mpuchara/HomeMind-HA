@@ -78,8 +78,8 @@ def _retire_same_correct_point(manager, agent, sample_ts):
         # journal records rebuild_pending; the next Correct commit coalesces fresh truth.
         journal.undo(str(feedback_id), candidate_manager=None)
     else:
-        with manager.store.lock, manager.store.conn() as c:
-            c.execute(
+        with manager.store.lock:
+            manager.store.persist_statement('manual_feedback_workflow',
                 "UPDATE teaching_rl_labels SET undone_ts=? WHERE id=? AND undone_ts IS NULL",
                 (time.time(), label_id),
             )

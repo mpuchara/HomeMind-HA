@@ -128,8 +128,8 @@ class DeviceAgentService:
         logical_device_id = str(logical_device_id).strip()
         if not logical_device_id:
             raise ValueError("logical_device_id is required")
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('device_agents',
                 """INSERT INTO device_explicit_mappings
                    (entity_id,logical_device_id,property_name,autonomy_enabled,resource_group,zone_id,updated_ts)
                    VALUES(?,?,?,?,?,?,?)
@@ -244,8 +244,8 @@ class DeviceAgentService:
         prop = self.logical_property_for(agent, identity)
         if (agent.get("logical_device_id") != logical or agent.get("device_property") != prop
                 or int(agent.get("device_contract_version") or 0) != CONTRACT_VERSION):
-            with self.store.lock, self.store.conn() as c:
-                c.execute(
+            with self.store.lock:
+                self.store.persist_statement('device_agents',
                     """UPDATE agents SET logical_device_id=?,device_property=?,device_contract_version=? WHERE id=?""",
                     (logical, prop, CONTRACT_VERSION, str(agent["id"])),
                 )

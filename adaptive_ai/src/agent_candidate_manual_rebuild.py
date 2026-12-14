@@ -72,8 +72,8 @@ def install(manager):
             if queued is None:
                 return False
             now = time.time()
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('agent_candidate_manual_rebuild',
                     """UPDATE agent_candidates SET state='building',build_revision=feedback_revision,dirty=0,
                        build_started_ts=?,build_finished_ts=NULL,comparison_started_ts=NULL,comparison_json=?,
                        last_error=NULL,updated_ts=? WHERE parent_agent_id=?""",

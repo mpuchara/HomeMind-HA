@@ -416,8 +416,8 @@ def persist_result(store, result, agent_id=None):
     ensure_benchmark_tables(store)
     run_id = str(result.get("run_id") or uuid.uuid4())
     result["run_id"] = run_id
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('policy_backend_benchmark',
             """INSERT INTO policy_backend_benchmarks
                (run_id,benchmark_version,created_ts,agent_id,baseline_backend,candidate_backend,result_json)
                VALUES(?,?,?,?,?,?,?)""",

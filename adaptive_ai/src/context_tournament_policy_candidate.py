@@ -1139,8 +1139,8 @@ def install_policy_candidates(service):
                                 "candidate_training_samples": audit.get("candidate_training_samples"),
                                 "candidate_data_version": audit.get("candidate_data_version"),
                                 "stage09_gate": audit.get("stage09_gate")})
-                with service.store.lock, service.store.conn() as c:
-                    c.execute("UPDATE context_tournament_promotions SET details_json=?,updated_ts=? WHERE agent_id=?",
+                with service.store.lock:
+                    service.store.persist_statement('context_tournament_policy_candidate',"UPDATE context_tournament_promotions SET details_json=?,updated_ts=? WHERE agent_id=?",
                               (json.dumps(details, separators=(",", ":"), sort_keys=True, default=str), time.time(), aid))
                 service.store.event(aid, "info", "context_feature_policy_promoted",
                                     f"Promoted exact trained policy candidate using {audit.get('promoted')}",

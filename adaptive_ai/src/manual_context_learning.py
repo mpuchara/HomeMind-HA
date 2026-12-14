@@ -98,7 +98,7 @@ def _candidate_snapshot(agent, state_map, registry, now=None):
 def _insert_snapshot(store, agent_id, desired, rejected, source, user_id, snapshot, created_ts=None):
     created_ts = time.time() if created_ts is None else float(created_ts)
     limit = max(16, int(_option("manual_context_max_snapshots", 256)))
-    with store.lock, store.conn() as c:
+    def write_manual_context_learning(c):
         c.execute(
             """INSERT INTO manual_context_feedback
                (agent_id,created_ts,desired_value,rejected_value,source,user_id,snapshot_json)
@@ -115,6 +115,8 @@ def _insert_snapshot(store, agent_id, desired, rejected, source, user_id, snapsh
                )""",
             (str(agent_id), str(agent_id), limit),
         )
+
+    store.persist('manual_context_learning', write_manual_context_learning)
     _SCORE_CACHE.pop(str(agent_id), None)
     _OBSERVATION_CACHE.pop(str(agent_id), None)
 

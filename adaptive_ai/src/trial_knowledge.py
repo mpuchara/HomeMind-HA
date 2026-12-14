@@ -223,8 +223,8 @@ class TrialJournal:
             payload["intent_id"] = str(intent_id)
         if desired_value is not None:
             payload["desired_value"] = float(desired_value)
-        with self.store.lock, self.store.conn() as c:
-            c.execute("UPDATE experiment_trial_records SET dispatch_json=?,updated_ts=? WHERE trial_id=?",
+        with self.store.lock:
+            self.store.persist_statement('trial_knowledge',"UPDATE experiment_trial_records SET dispatch_json=?,updated_ts=? WHERE trial_id=?",
                       (_dumps(payload), time.time(), str(trial_id)))
         return self.get(trial_id)
 
@@ -236,8 +236,8 @@ class TrialJournal:
         payload.update({"status": "acknowledged", "at": float(at)})
         if value is not None:
             payload["value"] = float(value)
-        with self.store.lock, self.store.conn() as c:
-            c.execute("UPDATE experiment_trial_records SET ack_json=?,updated_ts=? WHERE trial_id=?",
+        with self.store.lock:
+            self.store.persist_statement('trial_knowledge',"UPDATE experiment_trial_records SET ack_json=?,updated_ts=? WHERE trial_id=?",
                       (_dumps(payload), time.time(), str(trial_id)))
         return self.get(trial_id)
 
@@ -268,8 +268,8 @@ class TrialJournal:
         }
         status = "labelled" if reward is not None else "unlabelled"
         learning_status = "eligible" if reward is not None else "no_outcome"
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('trial_knowledge',
                 """UPDATE experiment_trial_records SET reward=?,termination_reason=?,status=?,
                    episode_id=COALESCE(?,episode_id),episode_result_json=?,outcome_sources_json=?,
                    learning_status=?,updated_ts=? WHERE trial_id=?""",
@@ -910,8 +910,8 @@ def install(manager):
             session = explore_row(manager.store, session_id)
             requested = _json(session.get("requested_config_json"), {})
             requested["information_exploration"] = info
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute("UPDATE agent_explore_sessions SET requested_config_json=?,updated_ts=? WHERE session_id=?",
+            with manager.store.lock:
+                manager.store.persist_statement('trial_knowledge',"UPDATE agent_explore_sessions SET requested_config_json=?,updated_ts=? WHERE session_id=?",
                           (_dumps(requested), time.time(), str(session_id)))
             _merge_result(manager.store, session_id, patch={
                 "trial_record_version": TRIAL_RECORD_VERSION,

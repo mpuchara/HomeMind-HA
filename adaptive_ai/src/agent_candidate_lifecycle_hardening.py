@@ -128,8 +128,8 @@ def install(manager):
     # user's discard intent on upgrade and let the worker delete it immediately once no
     # in-memory/history job owns the surrogate.
     now = time.time()
-    with store.lock, store.conn() as c:
-        c.execute(
+    with store.lock:
+        store.persist_statement('agent_candidate_lifecycle_hardening',
             """UPDATE agent_candidates SET state='discarding',dirty=0,updated_ts=?
                WHERE discard_requested=1 AND state!='discarding'""",
             (now,),

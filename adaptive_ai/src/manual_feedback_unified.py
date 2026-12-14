@@ -103,8 +103,8 @@ class UnifiedManualFeedbackJournal(ManualFeedbackJournal):
         ]
         if context_ids:
             placeholders = ",".join("?" for _ in context_ids)
-            with self.store.lock, self.store.conn() as c:
-                c.execute(
+            with self.store.lock:
+                self.store.persist_statement('manual_feedback_unified',
                     f"DELETE FROM manual_context_feedback WHERE id IN ({placeholders})",
                     tuple(context_ids),
                 )

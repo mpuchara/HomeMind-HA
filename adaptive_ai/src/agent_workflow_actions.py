@@ -117,8 +117,8 @@ def _sync_live_generation_metadata(manager, generation):
     if not agent:
         return generation
     meta = model_metadata(manager.store.get_model(agent_id))
-    with manager.store.lock, manager.store.conn() as c:
-        c.execute(
+    with manager.store.lock:
+        manager.store.persist_statement('agent_workflow_actions',
             """UPDATE agent_candidate_generations
                SET generation_number=?,model_identity=?,model_revision=?,schema_revision=?,
                    config_fingerprint=?,lifecycle_state='live',updated_ts=?
@@ -264,8 +264,8 @@ def _create_or_coalesce_child(manager, parent_generation, reason, action, *, all
         status = manager.spawn_child(parent_generation["generation_id"], reason)
         child = lineage_row(manager.store, generation_id=status["generation_id"])
         if action in ("correct", "change_decision"):
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('agent_workflow_actions',
                     """UPDATE agent_candidates SET feedback_revision=feedback_revision+1,
                        queued_ts=?,updated_ts=? WHERE parent_agent_id=? AND candidate_id=?""",
                     (
@@ -920,8 +920,8 @@ def install(manager, *, legacy_get=True, legacy_post=True):
                 lineage_row(manager.store, generation_id=str(child_generation_id))
                 if child_generation_id else None
             )
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('agent_workflow_actions',
                     """UPDATE agent_correct_operations
                        SET child_generation_id=?,candidate_id=?,committed_ts=?,
                            status='committed',detail_json=?
@@ -947,8 +947,8 @@ def install(manager, *, legacy_get=True, legacy_post=True):
             manager.wake_event.set()
             return result
         except Exception as exc:
-            with manager.store.lock, manager.store.conn() as c:
-                c.execute(
+            with manager.store.lock:
+                manager.store.persist_statement('agent_workflow_actions',
                     """UPDATE agent_correct_operations
                        SET committed_ts=?,status='failed',detail_json=?
                        WHERE operation_id=?""",
@@ -1032,7 +1032,7 @@ def install(manager, *, legacy_get=True, legacy_post=True):
             candidate = _copy_parent_snapshot(manager, parent["id"], candidate["id"])
             build_revision = int(row.get("feedback_revision") or 0)
             now = time.time()
-            with manager.store.lock, manager.store.conn() as c:
+            def write_agent_workflow_actions(c):
                 c.execute(
                     """UPDATE agent_candidates SET state='building',build_revision=?,dirty=0,
                        build_started_ts=?,build_finished_ts=NULL,comparison_started_ts=NULL,
@@ -1050,6 +1050,8 @@ def install(manager, *, legacy_get=True, legacy_post=True):
                        ) AND action='autonomous' AND started_ts IS NULL""",
                     (now, str(candidate["id"])),
                 )
+
+            manager.store.persist('agent_workflow_actions', write_agent_workflow_actions)
             queued, queue_claim = manager._claim_candidate_training_job(
                 candidate["id"], rebuild=False, reason="autonomous_continuation"
             )

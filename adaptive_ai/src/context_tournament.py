@@ -343,8 +343,8 @@ class ContextTournament:
             "previous_schema": previous_schema,
         }
         now = time.time()
-        with self.store.lock, self.store.conn() as c:
-            c.execute(
+        with self.store.lock:
+            self.store.persist_statement('context_tournament',
                 """INSERT INTO context_tournament_state
                    (agent_id,active_features_json,challenger_features_json,feature_scores_json,
                     last_evaluation,schema_revision,previous_schema_json,updated_ts)
@@ -465,7 +465,7 @@ class ContextTournament:
             persist_trace = RUNTIME_DEBUG.begin('context_shadow_persist', models=len(packed)) if RUNTIME_DEBUG.enabled else None
             status = 'error'
             try:
-                with self.store.lock, self.store.conn() as c:
+                def write_context_tournament(c):
                     c.executemany(
                         """INSERT INTO context_tournament_shadow(agent_id,challenger_entity,model_json,updated_ts)
                            VALUES(?,?,?,?)
@@ -473,6 +473,8 @@ class ContextTournament:
                              model_json=excluded.model_json,updated_ts=excluded.updated_ts""",
                         packed,
                     )
+
+                self.store.persist('context_tournament', write_context_tournament)
                 status = 'ok'
             finally:
                 TELEMETRY.observe('context_shadow_persist', (time.perf_counter() - persisted) * 1000)
