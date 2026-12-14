@@ -22,13 +22,13 @@ class PersistenceCoordinator:
         self.worker = Thread(target=self._run, name='adaptive-ai-persistence', daemon=True)
         self.worker.start()
 
-    def submit(self, name, operation, *, durable=False, wait=True):
+    def submit(self, name, operation, *, durable=False, wait=True, correct_callbacks=None):
         if current_thread() is self.worker:
             raise RuntimeError('Nested persistence callback')
         local = self.store._connection_session
         receipt = Future()
         task = (name, operation, durable, getattr(local, 'busy_timeout_ms', None),
-                getattr(local, 'retryable_write', True), receipt)
+                getattr(local, 'retryable_write', True), receipt, correct_callbacks)
         with self.condition:
             if not wait and (self.normal or self.urgent or self.inflight):
                 raise sqlite3.OperationalError('database is locked')
@@ -64,7 +64,7 @@ class PersistenceCoordinator:
                         return
                     urgent = bool(self.urgent and (not self.normal or burst < 4))
                     burst = burst + 1 if urgent else 0
-                    name, operation, durable, timeout, retryable, receipt = (
+                    name, operation, durable, timeout, retryable, receipt, correct_callbacks = (
                         self.urgent if urgent else self.normal).popleft()
                     self.inflight = 1
                 started = monotonic()
@@ -77,7 +77,13 @@ class PersistenceCoordinator:
                         if timeout is not None and timeout <= 250:
                             scope.enter_context(self.store.background_sqlite(
                                 retryable=retryable, timeout_ms=timeout))
-                        connection = scope.enter_context(self.store.conn(durable=durable))
+                        if correct_callbacks is not None:
+                            # Only this transaction acquires its own bounded Store
+                            # barrier. The submitting thread must not hold that lock.
+                            connection = scope.enter_context(
+                                self.store.correct_label_transaction(after_commit=correct_callbacks))
+                        else:
+                            connection = scope.enter_context(self.store.conn(durable=durable))
                         result = operation(connection)
                 except BaseException as exc:
                     error = exc
@@ -93,4 +99,4 @@ class PersistenceCoordinator:
                     receipt.set_exception(error)
                 else:
                     receipt.set_result(result)
-                del operation, receipt, error, result
+                del operation, receipt, error, result, correct_callbacks

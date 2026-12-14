@@ -274,6 +274,16 @@ class AgentWorkflowActionTests(unittest.TestCase):
         self.assertEqual(self.manager._candidate_row(parent_id)["state"], "queued")
         self.assertEqual(len(self.rl.labels(parent_id)), 1)
 
+    def test_correct_journal_on_persistence_owner(self):
+        self.store.start_persistence()
+        try:
+            self.test_correct_label_journal_rolls_back_on_busy_and_replaces_one_point()
+            stats = self.store._persistence.snapshot()
+            self.assertEqual(stats["committed"]["correct_label"], 2)
+            self.assertEqual(stats["failures"], 2)
+        finally:
+            self.store.stop_persistence()
+
     def test_correct_label_journal_rolls_back_on_busy_and_replaces_one_point(self):
         import sqlite3
         from unittest.mock import patch

@@ -241,7 +241,8 @@ def install(manager):
             raise ValueError("Target state unavailable at the selected moment")
         normalized = _manual_value(agent, target_state, desired)
         signature = teaching_signature(policy, states, temporal, float(sample_ts))
-        with manager.store.correct_label_transaction():
+
+        def write_label():
             if request_id is not None:
                 receipt = _point_receipt(manager.store, request_id, request_json)
                 if receipt is not None:
@@ -272,7 +273,9 @@ def install(manager):
                         "INSERT INTO agent_correct_point_receipts VALUES(?,?,?)",
                         (request_id, request_json, json.dumps(result, separators=(",", ":"))),
                     )
-        return result
+            return result
+
+        return manager.store.commit_correct_label(write_label)
 
     def undo_correct_label(ref):
         generation, agent = _resolve_generation(manager, ref)

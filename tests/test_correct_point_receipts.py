@@ -106,3 +106,31 @@ class CorrectPointReceiptsTests(unittest.TestCase):
         self.record.assert_called_once()
         with self.store.conn() as connection:
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+
+class CoordinatedPointReceiptsTests(CorrectPointReceiptsTests):
+    def setUp(self):
+        super().setUp()
+        self.store.start_persistence()
+        self.addCleanup(self.store.stop_persistence)
+
+    def test_owner_transaction_and_caller_publication(self):
+        from threading import get_ident
+        caller = get_ident()
+        writes, publications = [], []
+
+        def publish():
+            with closing(sqlite3.connect(self.path)) as conn:
+                row = conn.execute("SELECT * FROM app_meta WHERE key='fixture-label'").fetchone()
+                publications.append((get_ident(), row[1]))
+
+        def write(*args, **kwargs):
+            writes.append(get_ident())
+            self.store.after_correct_label_commit(publish)
+            return self.record_label(*args, **kwargs)
+
+        self.record.side_effect = write
+        result = self.submit()
+        self.assertEqual(self.submit(), result)
+        self.assertEqual(writes, [self.store._persistence.worker.ident])
+        self.assertEqual(publications, [(caller, "1.0")])

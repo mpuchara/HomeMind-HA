@@ -395,8 +395,22 @@ class Store:
             else:
                 self._connection_session.busy_timeout_ms = previous
 
+    def commit_correct_label(self, operation):
+        """Keep label, journal and idempotency receipt together on the writer."""
+        if self._persistence is None:
+            with self.correct_label_transaction():
+                return operation()
+        callbacks = []
+        result = self._persistence.submit(
+            "correct_label", lambda connection: operation(), durable=True,
+            correct_callbacks=callbacks)
+        # Event publication and listener callbacks may themselves submit writes.
+        for callback in callbacks:
+            callback()
+        return result
+
     @contextmanager
-    def correct_label_transaction(self):
+    def correct_label_transaction(self, *, after_commit=None):
         """Publish a Correct point and all its journal effects as one write."""
         self.sqlite_health.require_writable()
         if not self.lock.acquire(timeout=0.25):
@@ -407,11 +421,14 @@ class Store:
                 callbacks = []
                 self._connection_session.correct_label = (connection, callbacks)
                 try:
-                    yield
+                    yield connection
                 finally:
                     del self._connection_session.correct_label
         finally:
             self.lock.release()
+        if after_commit is not None:
+            after_commit.extend(callbacks)
+            return
         for callback in callbacks:
             callback()
 
