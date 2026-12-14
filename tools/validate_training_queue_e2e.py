@@ -320,7 +320,7 @@ def main(folder, recorder, rich=False, scale=None):
         report = until(lambda: (row if (row := call(port, path))['overall'].get('completed') else None))
         profile = call(port, '/api/status')['history']['recent_training_profiles'][aid]
         sequence = profile['training_job_timings'].get('training_session_profile') or {}
-        report['sequence'] = {key: sequence[key] for key in ('chunks', 'chunk_elapsed_seconds', 'phase_seconds')
+        report['sequence'] = {key: sequence[key] for key in ('chunks', 'chunk_elapsed_seconds', 'phase_seconds', 'replay_rates', 'counters')
                               if key in sequence}
         successes.append(outcome)
         timings.append(report)

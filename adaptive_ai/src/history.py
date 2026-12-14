@@ -5947,6 +5947,11 @@ class HistoryManager(threading.Thread):
         continuation_capture_rows = 0
         continuation_capture_revision = 0
 
+        def tracker_query_count():
+            return sum(int(tracker.stats().get("sql_queries") or 0)
+                       for tracker in (timeline, persistence_timeline))
+
+        initial_tracker_queries = tracker_query_count()
         replay_wall_started = time.perf_counter()
         replay_started = now_ts()
         replay_last_report = replay_started
@@ -6051,6 +6056,9 @@ class HistoryManager(threading.Thread):
             time.perf_counter() - replay_wall_started, 4
         )
         self.training_phase_timings["replay_driver_rows_processed"] = int(replay_done)
+        self.training_phase_timings["replay_tracker_sql_queries"] = (
+            tracker_query_count() - initial_tracker_queries
+        )
         self.training_phase_timings["rewarded_dwells"] = int(new_count)
         self.training_phase_timings["continuation_cached_rows"] = int(
             continuation_capture_rows if persistent_cache else 0

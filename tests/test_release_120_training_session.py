@@ -76,6 +76,16 @@ class TrainingSequenceProfileTests(unittest.TestCase):
         self.assertIn("nested", profile["note"])
         self.assertEqual(profile["slowest_chunks"][0]["index"], 0)
 
+    def test_replay_rates_weight_by_actual_chunk_sizes(self):
+        profile = aggregate_training_sequence_profile([
+            {"training_phase_timings": {"replay_driver_rows_processed": rows,
+                                        "replay_tracker_sql_queries": queries,
+                                        "replay_seconds": seconds}}
+            for rows, queries, seconds in [(10, 4, 1), (90, 1, 4)]])
+        self.assertEqual(profile["replay_rates"], {
+            "driver_rows_per_second": 20., "tracker_sql_per_1000_driver_rows": 50.})
+        self.assertTrue(all(v is None for v in aggregate_training_sequence_profile([])["replay_rates"].values()))
+
     def test_empty_profile_is_bounded_and_well_formed(self):
         profile = aggregate_training_sequence_profile([])
         self.assertEqual(profile["chunks"], 0)

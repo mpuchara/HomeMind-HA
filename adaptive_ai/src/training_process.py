@@ -946,7 +946,7 @@ def aggregate_training_sequence_profile(chunk_reports):
             elif str(key).endswith((
                 "_rows", "_lookups", "_hits", "_misses", "_builds",
                 "_loads", "_ids", "_timestamps", "_dwells", "_processed",
-                "_planned",
+                "_planned", "_sql_queries",
             )):
                 counters[key] = float(counters.get(key, 0.0)) + float(value)
 
@@ -991,8 +991,18 @@ def aggregate_training_sequence_profile(chunk_reports):
             "neural_train_samples_buffered"
         )) or 0
     )
+    steps = counters.get("replay_driver_rows_processed", 0)
+    duration = seconds.get("replay_seconds", 0)
+    queries = counters.get("replay_tracker_sql_queries")
+    rates = {
+        "driver_rows_per_second": round(steps / duration, 4) if duration else None,
+        "tracker_sql_per_1000_driver_rows": (
+            round(1000 * queries / steps, 4) if steps and queries is not None else None
+        ),
+    }
     return {
         "contract": "persistent_training_session_profile_v1",
+        "replay_rates": rates,
         "chunks": len(reports),
         "chunk_elapsed_seconds": round(elapsed, 4),
         "phase_seconds": {
