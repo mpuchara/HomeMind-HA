@@ -247,10 +247,21 @@ class RoomBeliefModel:
     def _fuse_room(self, area, ts, *, include_evidence=True):
         rows, positive, calibrated, raw_activity, absence = [], [], [], [], []
         observability_terms, direct_active = [], []
+        cache = None if include_evidence else getattr(self, "replay_terms", None)
         for eid in sorted(self.area_sources.get(area, ())):
             source = self.sources.get(eid)
             if not source:
                 continue
+            if cache is not None:
+                # Replay replaces sources on new events. Equal-event confirmations
+                # mutate receipt and communication. Correct can change trust.
+                key = (ts, source.get("received_ts"), source.get("communication_reliability"),
+                       source.get("semantic_reliability", 1.0))
+                prior = cache.get(eid)
+                if prior and prior[0] is source and prior[1] == key:
+                    observability_terms.append(prior[2])
+                    raw_activity.append(prior[3])
+                    continue
             event_ts = self._event_time(source, ts)
             received_ts = self._received_time(source, event_ts)
             if event_ts > float(ts) or received_ts > float(ts):
@@ -293,6 +304,8 @@ class RoomBeliefModel:
                 elif role in {'radar_activity', 'auxiliary'}:
                     contribution = q * float(params['active']) * evidence_comm * fresh
                     raw_activity.append(contribution)
+                    if cache is not None:
+                        cache[eid] = (source, key, observability_terms[-1], contribution)
             if include_evidence:
                 state_since = self._source_timestamp(source, 'state_since_ts', event_ts)
                 rows.append({

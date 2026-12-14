@@ -210,9 +210,16 @@ class ContextEngine:
         if not area or home is None:
             return
         sources = getattr(home, 'sources', {})
+        replay = hasattr(home, "replay_adaptive_rows")
+        if replay:
+            with self.semantic_reliability.lock:
+                uncalibrated = not self.semantic_reliability.profiles.get(str(area))
         for eid in tuple(getattr(home, 'area_sources', {}).get(area, ())):
             source = sources.get(eid)
             if not isinstance(source, dict):
+                continue
+            if (replay and uncalibrated and source.get('semantic_reliability') == 1.0 and
+                    (source.get("semantic_reliability_detail") or {}).get("reason") == "no_correct_driven_profile"):
                 continue
             detail = self.semantic_reliability.evaluate(
                 area, eid, sources, ts,
@@ -327,10 +334,22 @@ class ContextEngine:
     def _adaptive_sources(self, home, area, ts):
         self.prepare_home_reliability(home, area, ts)
         rows = []
+        cache = getattr(home, "replay_adaptive_rows", None)
         for eid in sorted(getattr(home, 'area_sources', {}).get(area, ())):
-            source = dict(getattr(home, 'sources', {}).get(eid) or {})
+            source = getattr(home, 'sources', {}).get(eid)
             if not source:
                 continue
+            if cache is not None:
+                prior = cache.get(eid)
+                if (prior and prior[0] is source and prior[1] == ts
+                        and prior[2]["semantic_reliability"] == source.get("semantic_reliability")
+                        and prior[2]["communication_reliability"] == source.get("communication_reliability")
+                        and prior[2]["received_ts"] == source.get("received_ts")
+                        and prior[2]["semantic_reliability_detail"] is source.get("semantic_reliability_detail")):
+                    rows.append(prior[2])
+                    continue
+            else:
+                source = dict(source)
             try:
                 freshness = float(home._freshness(source, ts))
             except Exception:
@@ -357,6 +376,8 @@ class ContextEngine:
                 'received_ts': source.get('received_ts'),
                 'occupancy_authority': bool(metadata.get('occupancy_authority')),
             })
+            if cache is not None:
+                cache[eid] = (source, ts, rows[-1])
         return rows
 
     def calibrate_adaptive_from_home_event(self, home, model, eid, area, probability,

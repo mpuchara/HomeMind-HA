@@ -1093,6 +1093,9 @@ class HistoricalHomeView:
         self.adaptive_raw = dict(adaptive_raw or {})
         self.home = RoomBeliefModel(context.options.get('home_model_half_life_days', 45), raw)
         self.stats = self.home.graph, self.home.dwell, self.home.calibration
+        # Private replay only. One entry per source, discarded on reset.
+        self.home.replay_terms = {}
+        self.home.replay_adaptive_rows = {}
         self.adaptive = AdaptivePresenceModel(self.adaptive_raw)
         self.adaptive_cache = {}
 
@@ -1101,6 +1104,9 @@ class HistoricalHomeView:
         self.home.graph, self.home.dwell, self.home.calibration = self.stats
         # Virtual ON/hysteresis is runtime-only. Calibration is durable/versioned, so
         # reset to the causal checkpoint and rebuild only runtime state from events.
+        # Private replay only. One entry per source, discarded on reset.
+        self.home.replay_terms = {}
+        self.home.replay_adaptive_rows = {}
         self.adaptive = AdaptivePresenceModel(self.adaptive_raw)
         self.adaptive_cache = {}
 
