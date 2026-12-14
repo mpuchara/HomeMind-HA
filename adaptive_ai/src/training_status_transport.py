@@ -62,6 +62,19 @@ def worker_status_path():
     return None
 
 
+@contextmanager
+def _status_reader(path):
+    # Windows refuses os.replace while a reader holds the destination open.
+    # Skip a busy polling cycle instead of blocking the supervisor.
+    if os.name == 'nt':
+        from storage_files import _directory_lock
+        with _directory_lock(path.parent, blocking=False), path.open('rb') as stream:
+            yield stream
+    else:
+        with path.open('rb') as stream:
+            yield stream
+
+
 def latest_status(durable, volatile=None, *, previous=None):
     """Return (path/mtime token, payload), or no update. Read no unbounded files."""
     candidates = []
@@ -80,7 +93,7 @@ def latest_status(durable, volatile=None, *, previous=None):
             return previous, None
         try:
             limit = MAX_RAM_PAYLOAD if path == Path(volatile or durable) and volatile is not None else 16 * 1024 * 1024
-            with path.open("rb") as stream:
+            with _status_reader(path) as stream:
                 raw = stream.read(limit+1)
             if len(raw) > limit:
                 continue

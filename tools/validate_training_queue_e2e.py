@@ -221,7 +221,7 @@ def durable_shadow(store, aid):
     assert RADAR in features, f'Expected radar in learned features, got {features}'
     with store.conn() as conn:
         count, watermark = conn.execute(
-            'SELECT COUNT(*),MAX(id) FROM historical_experiences WHERE agent_id=?', (aid,)).fetchone()
+            'SELECT COUNT(*),MAX(id) FROM active_historical_experiences WHERE agent_id=?', (aid,)).fetchone()
         assert count > 0 and model['_history_watermark'] == watermark
         assert conn.execute('SELECT 1 FROM training_generation_backup WHERE agent_id=?', (aid,)).fetchone()
     assert agent['benchmark_samples'] >= 12, agent
@@ -295,7 +295,18 @@ def main(folder, recorder, rich=False):
     timings = []
 
     def completed(port, aid):
-        outcome = until(lambda: durable_shadow(store, aid), timeout=training_timeout)
+        def check_publication():
+            outcome = durable_shadow(store, aid)
+            if not outcome:
+                for result in (folder / 'training_jobs').glob('*.result.json'):
+                    job = result.with_name(result.name.replace('.result.json', '.job.json'))
+                    if job.exists() and json.loads(job.read_bytes())['agent_id'] == aid:
+                        payload = json.loads(result.read_bytes())
+                        if payload.get('ok') is False:
+                            raise AssertionError(payload.get('error'))
+            return outcome
+
+        outcome = until(check_publication, timeout=training_timeout)
         path = f'/api/agents/{aid}/training-diagnostics'
         report = until(lambda: (row if (row := call(port, path))['overall'].get('completed') else None))
         profile = call(port, '/api/status')['history']['recent_training_profiles'][aid]

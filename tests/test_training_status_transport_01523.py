@@ -32,6 +32,16 @@ class TrainingStatusTransportTests(unittest.TestCase):
         self.writer.publish(value, stage)
         return value
 
+    @unittest.skipUnless(os.name == "nt", "Windows replacement semantics")
+    def test_busy_writer_skips_poll_without_losing_new_status(self):
+        from storage_files import _directory_lock
+        self.disk.write_bytes(b'{"step":1}')
+        with _directory_lock(self.disk.parent):
+            self.ram.write_bytes(b'{"step":2}')
+            self.assertEqual(latest_status(self.disk, self.ram), (None, None))
+            os.replace(self.ram, self.disk)
+        self.assertEqual(latest_status(self.disk)[1], {"step": 2})
+
     def test_full_live_progress_and_bounded_durable_writes(self):
         for stamp in range(61):
             latest = self.publish(stamp, stamp/100)

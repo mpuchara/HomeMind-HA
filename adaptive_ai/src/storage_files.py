@@ -33,17 +33,16 @@ def worker_storage_environment():
 
 
 @contextmanager
-def _directory_lock(root):
+def _directory_lock(root, *, blocking=True):
     # Cross-process admission prevents parallel training workers oversubscribing
     # the same file budget. Only a fixed lock file inside the owned job directory.
     with (root / '.storage.lock').open('a+b') as lock:
         if os.name == 'nt':
             import msvcrt
-            lock.seek(0)
-            if lock.read(1) == b'':
+            if lock.seek(0, os.SEEK_END) == 0:
                 lock.write(b'0'); lock.flush()
             lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
             try:
                 yield
             finally:
@@ -51,7 +50,7 @@ def _directory_lock(root):
                 msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 yield
             finally:
