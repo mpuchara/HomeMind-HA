@@ -88,3 +88,20 @@ def test_uncommitted_receipt_and_background_timeout(store):
             release.set()
         assert future.result(timeout=5) == 27
     assert store.persist('normal', lambda c: c.execute('PRAGMA busy_timeout').fetchone()[0]) == 30000
+
+
+def test_nonblocking_status_and_committed_changes(store):
+    store.meta_set_many({"one": "a", "two": "b"})
+    owner = store._persistence
+    stats = owner.snapshot(blocking=False)
+    assert stats["committed_changes"] >= 2
+    assert stats["max_changes_per_operation"] >= 2
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with owner.condition:
+            assert pool.submit(owner.snapshot, blocking=False).result(timeout=1) == {"busy": True}
+    def abort(c):
+        c.execute("DELETE FROM app_meta")
+        raise ValueError("abort")
+    with pytest.raises(ValueError):
+        store.persist("abort", abort)
+    assert owner.snapshot()["committed_changes"] == stats["committed_changes"]

@@ -17,7 +17,8 @@ class PersistenceCoordinator:
         self.normal, self.urgent = deque(), deque()
         self.completed = Counter()
         self.failures = self.inflight = self.max_pending = 0
-        self.longest_seconds = 0.
+        self.longest_seconds = self.max_queue_seconds = 0.
+        self.committed_changes = self.max_changes = 0
         self.closed = False
         self.worker = Thread(target=self._run, name='adaptive-ai-persistence', daemon=True)
         self.worker.start()
@@ -28,7 +29,7 @@ class PersistenceCoordinator:
         local = self.store._connection_session
         receipt = Future()
         task = (name, operation, durable, getattr(local, 'busy_timeout_ms', None),
-                getattr(local, 'retryable_write', True), receipt, correct_callbacks)
+                getattr(local, 'retryable_write', True), receipt, correct_callbacks, monotonic())
         with self.condition:
             if not wait and (self.normal or self.urgent or self.inflight):
                 raise sqlite3.OperationalError('database is locked')
@@ -41,11 +42,18 @@ class PersistenceCoordinator:
             self.condition.notify_all()
         return receipt.result()
 
-    def snapshot(self):
-        with self.condition:
+    def snapshot(self, *, blocking=True):
+        if not self.condition.acquire(blocking=blocking):
+            return {"busy": True}
+        try:
             return dict(pending=len(self.normal) + len(self.urgent), inflight=self.inflight,
                         max_pending=self.max_pending, committed=dict(self.completed),
-                        failures=self.failures, longest_seconds=self.longest_seconds)
+                        failures=self.failures, longest_seconds=self.longest_seconds,
+                        max_queue_seconds=self.max_queue_seconds,
+                        committed_changes=self.committed_changes,
+                        max_changes_per_operation=self.max_changes)
+        finally:
+            self.condition.release()
 
     def close(self):
         with self.condition:
@@ -64,7 +72,7 @@ class PersistenceCoordinator:
                         return
                     urgent = bool(self.urgent and (not self.normal or burst < 4))
                     burst = burst + 1 if urgent else 0
-                    name, operation, durable, timeout, retryable, receipt, correct_callbacks = (
+                    name, operation, durable, timeout, retryable, receipt, correct_callbacks, submitted = (
                         self.urgent if urgent else self.normal).popleft()
                     self.inflight = 1
                 started = monotonic()
@@ -84,14 +92,19 @@ class PersistenceCoordinator:
                                 self.store.correct_label_transaction(after_commit=correct_callbacks))
                         else:
                             connection = scope.enter_context(self.store.conn(durable=durable))
+                        before = connection.total_changes
                         result = operation(connection)
+                        changes = connection.total_changes - before
                 except BaseException as exc:
                     error = exc
                 with self.condition:
                     self.inflight = 0
+                    self.max_queue_seconds = max(self.max_queue_seconds, started - submitted)
                     self.longest_seconds = max(self.longest_seconds, monotonic() - started)
                     if error is None:
                         self.completed[name] += 1
+                        self.committed_changes += changes
+                        self.max_changes = max(self.max_changes, changes)
                     else:
                         self.failures += 1
                     self.condition.notify_all()

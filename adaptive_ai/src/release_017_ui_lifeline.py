@@ -375,6 +375,9 @@ def install(runtime):
         tournament = getattr(core.ENGINE, "context_tournament", None)
         shadow_snapshot = getattr(tournament, "shadow_persistence_snapshot", None)
         fast_snapshot = getattr(tournament, "fast_light_persistence_snapshot", None)
+        coordinator = getattr(core.STORE, "_persistence", None)
+        if coordinator is not None:
+            payload["persistence_coordinator"] = coordinator.snapshot(blocking=False)
         payload["ram_persistence_buffers"] = {
             "archive_pending": archive_pending,
             "decision_history_pending": decision_history_pending,
