@@ -616,7 +616,7 @@ def shared_latest_page(connection, boundary, entities, at):
 
 
 @contextmanager
-def shared_causal_history_page(connection, boundary, entities, lo, hi, *, after=None, limit=256):
+def shared_causal_history_page(connection, boundary, entities, lo, hi, *, after=None, limit=256, receipt_index=False):
     """Read the generation's global (availability time, event time, ID) order."""
     floor = boundary["history_window"]["start_ts"]
     if not entities or not lo < hi <= boundary["end_ts"]:
@@ -634,12 +634,13 @@ def shared_causal_history_page(connection, boundary, entities, lo, hi, *, after=
         "SELECT h.id FROM entity_history h WHERE h.entity_id=scope.entity_id "
         "AND h.ts<:floor AND h.id<=:upper ORDER BY h.ts DESC,h.id DESC LIMIT 1"
     )
+    late = " INDEXED BY idx_entity_history_received_ts" if receipt_index else ""
     sql = (
         f"WITH history_delta AS (SELECT *,{causal} AS causal_at FROM entity_history "
         f"WHERE entity_id IN ({marks}) AND id<=:upper AND ts>=:floor AND ts>:lo "
         "AND ts<=:hi AND COALESCE(received_ts,ts)<=:hi "
         "UNION ALL "
-        f"SELECT *,{causal} AS causal_at FROM entity_history WHERE entity_id IN ({marks}) "
+        f"SELECT *,{causal} AS causal_at FROM entity_history{late} WHERE entity_id IN ({marks}) "
         "AND id<=:upper AND ts>=:floor AND ts<=:lo AND received_ts>:lo AND received_ts<=:hi "
         "UNION ALL "
         f"SELECT h.*,{causal} AS causal_at FROM {HISTORY_FENCES} scope "

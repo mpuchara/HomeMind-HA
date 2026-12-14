@@ -1335,10 +1335,15 @@ class SQLiteTemporalTracker:
             if self._shared_archive_reader is None:
                 self._shared_archive_reader = open_archive_reader(path)
             reader = self._shared_archive_reader
+            if not latest and not hasattr(self, "_shared_receipt_index"):
+                self._shared_receipt_index = bool(reader.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' "
+                    "AND name='idx_entity_history_received_ts' AND tbl_name='entity_history'").fetchone())
             for i in range(0, len(entities), 32):
                 group = entities[i:i+32]
                 page = (shared_latest_page(reader, boundary, group, hi) if latest else
-                        shared_causal_history_page(reader, boundary, group, lo, hi, limit=513))
+                        shared_causal_history_page(reader, boundary, group, lo, hi, limit=513,
+                                                   receipt_index=self._shared_receipt_index))
                 with page as cursor:
                     rows, extra = bounded_archive_batch(cursor, ARCHIVE_REPLAY_PAGE_BYTES, max_rows=512)
                 self._metrics['sql_queries'] += 1
