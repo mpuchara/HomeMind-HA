@@ -1317,8 +1317,57 @@ class SQLiteTemporalTracker:
             self.query_cache.put(sql, params, rows)
         return rows
 
+    def _shared_group(self, entities, lo, hi, *, latest):
+        from archive_reads import bounded_archive_batch
+        from sqlite_background import is_sqlite_corruption
+        from storage import ARCHIVE_REPLAY_PAGE_BYTES
+        from training_snapshot import shared_latest_page, shared_causal_history_page
+
+        if not self.shared_archive or len(entities) < 4:
+            return None
+        path, boundary, scope = self.shared_archive
+        if (not boundary.get('history_window') or hi > boundary['end_ts']
+                or len(set(entities)) != len(entities)
+                or any(e not in scope or e in self._shared_archive_unreadable for e in entities)):
+            return None
+        result = []
+        try:
+            if self._shared_archive_reader is None:
+                self._shared_archive_reader = open_archive_reader(path)
+            reader = self._shared_archive_reader
+            for i in range(0, len(entities), 32):
+                group = entities[i:i+32]
+                page = (shared_latest_page(reader, boundary, group, hi) if latest else
+                        shared_causal_history_page(reader, boundary, group, lo, hi, limit=513))
+                with page as cursor:
+                    rows, extra = bounded_archive_batch(cursor, ARCHIVE_REPLAY_PAGE_BYTES, max_rows=512)
+                self._metrics['sql_queries'] += 1
+                if extra:
+                    # Keep dense or oversized groups on the keyset path.
+                    return None
+                if not latest:
+                    self._metrics['shared_history_delta_pages'] += 1
+                    columns = ('id', 'entity_id', 'ts', 'received_ts', 'state', 'attributes_json',
+                               'context_user_id', 'source')
+                    rows = [{key: row[key] for key in columns} for row in rows]
+                result.extend(rows)
+                TRAINING_BUDGET.checkpoint('temporal_shared_group')
+        except sqlite3.DatabaseError as exc:
+            if not is_sqlite_corruption(exc):
+                raise
+            return None
+        self._metrics['shared_history_lookups'] += len(entities)
+        self._metrics['rows_loaded'] += len(result)
+        return result, []
+
     def _shared_history_asof_rows(self, entity_ids, ts, count, *, since=None):
         from training_snapshot import shared_history_before
+
+        if count == 1 and since is None:
+            entity_ids = list(entity_ids)
+            grouped = self._shared_group(entity_ids, ts, ts, latest=True)
+            if grouped is not None:
+                return grouped
 
         def read(connection, boundary, entity):
             return shared_history_before(connection, boundary, entity, ts, count, since=since)
@@ -1328,6 +1377,12 @@ class SQLiteTemporalTracker:
     def _shared_history_delta_rows(self, entity_ids, lo, hi):
         from storage import ARCHIVE_REPLAY_PAGE_BYTES
         from training_snapshot import shared_history_delta_page
+
+        if 0 < hi - lo <= 30.:
+            entity_ids = list(entity_ids)
+            grouped = self._shared_group(entity_ids, lo, hi, latest=False)
+            if grouped is not None:
+                return grouped
 
         def read(connection, boundary, entity):
             rows = []

@@ -281,6 +281,40 @@ class TrainingWALTests(unittest.TestCase):
                     self.assertEqual(shared.interval_rows([entity], lo, hi),
                                      reference.interval_rows([entity], lo, hi))
 
+    def test_grouped_sparse_queries_match_private_snapshot(self):
+        from context_engine import ContextEngine
+        from replay import SQLiteTemporalTracker
+        from settings import DEFAULT_OPTIONS
+        from storage import Store
+        from training_snapshot import TrainingInputChanged
+
+        entities = [f"sensor.group_{n}" for n in range(5)]
+        self.fixture.fixture.entities.extend(entities)
+        self.store.archive_batch([
+            (eid, ts, str(i), {}, None, "test", received)
+            for eid in entities for i, (ts, received) in enumerate(
+                [(840., 840.), (850., 1015.), (980., 1016.), (1010., 1010.), (1016., 1016.)])
+        ])
+        boundary = self.fixture.prepare()["snapshot_lifecycle"]["boundary"]
+        self.store.archive_batch([(entities[0], 1014., "new", {}, None, "live")])
+        private = Store(self.fixture.fixture.destination)
+        args = private, entities, ContextEngine(DEFAULT_OPTIONS), 900, 77000
+        with closing(SQLiteTemporalTracker(*args)) as ref, closing(SQLiteTemporalTracker(
+                *args, shared_archive=(self.store.path, boundary, set(entities)))) as shared:
+            for stamp in (1000., 1010., 1015., 1016.):
+                for method, params in (("_sqlite_base_bulk_before", (stamp, 1)),
+                                       ("_sqlite_base_interval_rows", (stamp-20., stamp))):
+                    before = shared.stats()["sql_queries"]
+                    actual = getattr(shared, method)(iter(entities), *params)
+                    expected = getattr(ref, method)(entities, *params)
+                    self.assertEqual(list(map(dict, actual)), list(map(dict, expected)))
+                    self.assertEqual(shared.stats()["sql_queries"], before + 1)
+            with self.store.conn() as c:
+                c.execute("UPDATE entity_history SET state='changed' WHERE entity_id=? AND ts=1010",
+                          (entities[0],))
+            with self.assertRaises(TrainingInputChanged):
+                shared._sqlite_base_bulk_before(entities, 1016., 1)
+
     def test_full_home_belief_window_matches_frozen_copy_across_pages(self):
         from context_engine import ContextEngine
         from replay import SQLiteTemporalTracker

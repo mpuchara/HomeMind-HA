@@ -589,6 +589,33 @@ def shared_history_group_page(connection, boundary, entities, lo, hi, *, after=N
 
 
 @contextmanager
+def shared_latest_page(connection, boundary, entities, at):
+    """One indexed seek per entity under one group fence and read snapshot."""
+    if not entities or at > boundary['end_ts']:
+        raise ValueError('Invalid frozen as-of timestamp')
+    values = {f'e{i}': entity for i, entity in enumerate(entities)}
+    marks = ','.join(':' + key for key in values)
+    window = boundary['history_window']
+    values.update(owner=window['owner'], upper=boundary['tables'][HISTORY_EVENTS]['upper'],
+                  floor=window['start_ts'], at=at)
+    # Restrict the search to the frozen window and at most its one seed.
+    # An unavailable seed cannot expose a second, older state.
+    sql = f"""SELECT h.id,h.entity_id,h.ts,h.received_ts,h.state,h.attributes_json,h.context_user_id,h.source
+              FROM {HISTORY_FENCES} scope CROSS JOIN entity_history h
+              WHERE scope.owner=:owner AND scope.entity_id IN ({marks})
+              AND h.id=COALESCE(
+                (SELECT id FROM entity_history WHERE entity_id=scope.entity_id AND id<=:upper
+                 AND ts BETWEEN :floor AND :at AND COALESCE(received_ts,ts)<=:at
+                 ORDER BY ts DESC,id DESC LIMIT 1),
+                (SELECT id FROM entity_history WHERE entity_id=scope.entity_id AND id<=:upper
+                 AND ts<:floor ORDER BY ts DESC,id DESC LIMIT 1))
+              AND h.ts<=:at AND COALESCE(h.received_ts,h.ts)<=:at"""
+    with shared_history_group_snapshot(connection, boundary, entities):
+        with closing(connection.execute(sql, values)) as cursor:
+            yield cursor
+
+
+@contextmanager
 def shared_causal_history_page(connection, boundary, entities, lo, hi, *, after=None, limit=256):
     """Read the generation's global (availability time, event time, ID) order."""
     floor = boundary["history_window"]["start_ts"]
