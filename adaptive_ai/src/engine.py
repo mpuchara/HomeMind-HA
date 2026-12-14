@@ -133,6 +133,7 @@ class HAEventStream(threading.Thread):
 
     def _report_gap(self, interval, *, lane="state"):
         reason = interval["reason"]
+        self._request_resync(reason)
         collector = getattr(self.engine, "universal_training_collector", None)
         if collector is not None:
             collector.notify("gap", reason)
@@ -140,7 +141,6 @@ class HAEventStream(threading.Thread):
                 collector.notify("connection", False)
         if lane == "state" and reason == "state_event_queue_overflow":
             self._observe_subscription(False, interval["first_received"])
-        self._request_resync(reason)
         STORE.event(None, "warning", "ha_event_transport_gap", "An HA event transport lost records",
                     {**interval, "lane": lane})
 

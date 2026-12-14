@@ -389,3 +389,42 @@ def test_manual_hold_release_cannot_be_undone_by_an_older_feedback(tmp_path):
         reopened = Store(store.path)
         assert reopened.meta_get(hold) == "0"
         assert reopened.meta_get(source) == ""
+
+
+def test_gap_callback_failure_keeps_receipt_bounds_and_consumer_alive():
+    from contextlib import nullcontext
+    from threading import Event
+    from state_event_transport import StateEventTransport
+
+    delivered, consumed = [], []
+    retry = Event()
+    release = Event()
+
+    def report(gap):
+        delivered.append(gap)
+        if len(delivered) == 1:
+            raise OSError('sink unavailable')
+        retry.set()
+        assert release.wait(5)
+
+    transport = StateEventTransport(lambda kind, data: consumed.append(data), report,
+                                    nullcontext, records=1, bytes_limit=4)
+    transport.worker.start()
+    try:
+        assert not transport.offer('state', 'large', 5, received_at=35.)
+        assert retry.wait(5)
+        assert not transport.wait_through(0, .05)
+        assert transport.snapshot()['failed']
+        release.set()
+        with transport.condition:
+            assert transport.condition.wait_for(lambda: not transport.failed, timeout=5)
+        assert delivered[0] == delivered[1]
+        assert delivered[1]['first_received'] == delivered[1]['last_received'] == 35.
+        assert transport.snapshot()['report_failures'] == 1
+        assert transport.checkpoint() == (0, 1)
+        assert transport.offer('state', 'next', 4)
+        assert transport.wait_through(1, 5)
+        assert consumed == ['next']
+    finally:
+        release.set()
+        transport.close()

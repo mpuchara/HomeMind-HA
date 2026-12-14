@@ -21,6 +21,7 @@ class StateEventTransport:
         self.gaps = 0
         self.unreported_gap = None
         self.reporting_gap = False
+        self.report_failures = 0
         self.last_gap = None
         self.last_gap_interval = None
         self.closed = False
@@ -81,6 +82,7 @@ class StateEventTransport:
             return {"records": len(self.pending) + self.inflight,
                     "bytes": self.bytes_pending, "admitted": self.admitted,
                     "completed": self.completed, "lost": self.gaps, "failed": self.failed,
+                    "report_failures": self.report_failures, "reporting_gap": self.reporting_gap,
                     "last_gap": self.last_gap,
                     "last_gap_interval": dict(self.last_gap_interval or {}),
                     "record_limit": self.records, "byte_limit": self.bytes_limit}
@@ -90,6 +92,30 @@ class StateEventTransport:
             self.closed = True
             self.condition.notify_all()
         self.worker.join(timeout=10)
+
+    def _deliver_gap(self, interval):
+        # A failed diagnostic sink must not kill the consumer, acknowledge a
+        # missing receipt or turn one lost record into a second session gap.
+        with self.condition:
+            self.reporting_gap = True
+            session_failed = self.failed
+        while True:
+            try:
+                self.report_gap(dict(interval))
+            except Exception:
+                with self.condition:
+                    self.report_failures += 1
+                    self.failed = True
+                    self.condition.notify_all()
+                    if self.condition.wait_for(lambda: self.closed, timeout=.25):
+                        self.reporting_gap = False
+                        return
+                continue
+            with self.condition:
+                self.failed = session_failed
+                self.reporting_gap = False
+                self.condition.notify_all()
+            return
 
     def _run(self):
         while True:
@@ -111,7 +137,7 @@ class StateEventTransport:
                     self.pending.clear()
                     self.bytes_pending = self.inflight = 0
                     self.condition.notify_all()
-                self.report_gap(interval)
+                self._deliver_gap(interval)
                 with self.condition:
                     if self.condition.wait_for(lambda: self.closed, timeout=2):
                         return
@@ -133,10 +159,7 @@ class StateEventTransport:
                 else:
                     return
             if gap is not None:
-                self.report_gap(gap)
-                with self.condition:
-                    self.reporting_gap = False
-                    self.condition.notify_all()
+                self._deliver_gap(gap)
                 continue
             try:
                 self.consume(kind, payload)
@@ -144,7 +167,7 @@ class StateEventTransport:
                 reason = f"{type(exc).__name__}: {exc}"
                 with self.condition:
                     interval = self._mark_gap(reason, receipt, receipt, 1)
-                self.report_gap(interval)
+                self._deliver_gap(interval)
             finally:
                 with self.condition:
                     self.completed += 1
