@@ -776,6 +776,17 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(result['history_recovery']['gaps'],[])
         self.assertGreater(result['benchmark_counts']['total'],0) if 'total' in (result['benchmark_counts'] or {}) else None
 
+    def test_worker_replays_healthy_segments_of_damaged_table_without_copying(self):
+        arguments = dict(samples=480, corruption_recovery=True, qualify=True, inherit_storage_budget=True,
+                         corrupt_table_page=True, linked_own_command=True)
+        copied = self.run_worker_fixture(**arguments, force_history_copy=True)
+        shared = self.run_worker_fixture(**arguments)
+        self.assertEqual(shared['history_recovery']['history_payload_mode'], 'shared_salvaged_segments')
+        self.assertEqual(shared['history_recovery']['recovered_records'], 0)
+        self.assertGreater(copied['history_recovery']['recovered_records'], 0)
+        for key in ('learning_hash', 'benchmark_counts', 'frozen_holdout_counts', 'agent_mode'):
+            self.assertEqual(shared[key], copied[key], key)
+
     def test_generation_worker_waits_for_real_sqlite_writer_then_finishes_shadow(self):
         result=self.run_worker_fixture(samples=480,corruption_recovery=True,
             qualify=True,inherit_storage_budget=True,hold_source_writer=True)

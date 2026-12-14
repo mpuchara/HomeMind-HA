@@ -45,10 +45,11 @@ class SelectivePreparationTests(unittest.TestCase):
         page = self.fixture.pages[len(self.fixture.pages) // 2][0]
         self.fixture.damage(page)
         report = self.prepare(prefer_shared_history=True)
-        self.assertEqual(report["history_payload_mode"], "copied_generation")
+        self.assertEqual(report["history_payload_mode"], "shared_salvaged_segments")
         self.assertIn("verify:history:", report["shared_validation_corruption"])
         self.assertEqual(report["archive_status"], "ARCHIVE_CORRUPTED")
-        self.assertGreater(report["recovered_records"], 0)
+        self.assertEqual(report["recovered_records"], 0)
+        self.assertTrue(report['gaps'])
 
     def test_normal_copy_does_not_consume_corruption_budget_or_fake_complete_progress(self):
         stages=[]
@@ -78,10 +79,14 @@ class SelectivePreparationTests(unittest.TestCase):
         self.store.save_model(self.agent['id'],dict(marker='approved'))
         before=self.store.get_model(self.agent['id'])
         self.fixture.damage(self.fixture.pages[3][0])
-        with self.assertRaisesRegex(RecoveryUnavailable,'attempt budget exhausted'):
-            self.prepare(options=dict(max_recovery_attempts=1))
-        self.assertEqual(self.store.get_model(self.agent['id']),before)
-        self.assertFalse(self.fixture.destination.exists())
+        root = self.fixture.destination.parent
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                self.fixture.destination = root / ('shared' if shared else 'copied') / 'generation.db'
+                with self.assertRaisesRegex(RecoveryUnavailable, 'attempt budget exhausted'):
+                    self.prepare(options=dict(max_recovery_attempts=1), prefer_shared_history=shared)
+                self.assertEqual(self.store.get_model(self.agent['id']), before)
+                self.assertFalse(self.fixture.destination.exists())
 
     def test_partial_generation_projects_views_without_copying_history_again(self):
         self.fixture.damage(self.fixture.pages[3][0])

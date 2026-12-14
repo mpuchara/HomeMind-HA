@@ -15,6 +15,7 @@ from pathlib import Path
 import sqlite3
 import time
 
+from archive_reads import HISTORY_COVERING_INDEX
 from history_recovery import (CORRECT_TABLES, RecoveryUnavailable, quote, correct_fingerprint,
                               correct_predicate, safe_segments)
 from model_generations import (INHERITED_EXPERIENCE, active_experience_generation,
@@ -536,17 +537,19 @@ class Preparation:
                 )
             self.copy('entity_history', query_key='seed:' + entity, history=True, key='ts,id',
                       fence_entity=entity, history_range=(self.start, self.end), causal_seed=True, verify=True)
+        seeds = {entity: self.state['queries']['verify:seed:' + entity]['last'] for entity in ordered_entities}
+        self.validate_shared_metadata(tables, seeds)
+
+    def validate_shared_metadata(self, tables, seeds):
         provenance_tables = [name for name in ('provenance_events', 'provenance_history_links') if name in tables]
         for entity in self.target_entities if provenance_tables else ():
-            seed = None
-            if entity in self.entities:
-                # The verified seed cursor already identifies the single captured pre-window row.
-                cursor = self.state['queries']['verify:seed:' + entity]['last']
-                seed = cursor[0] if cursor is not None else None
+            seed = seeds.get(entity)
             for name in provenance_tables:
                 self.copy_event_window(name, entity, self.start, self.end, verify=True)
                 if seed is not None:
-                    self.copy_event_window(name, entity, seed, seed, suffix=':seed', verify=True)
+                    # The normal path may have verified a different seed before
+                    # falling back to the physical diagnosis.
+                    self.copy_event_window(name, entity, seed[0], seed[0], suffix=f':seed:{seed[1]}', verify=True)
         if 'feature_observation_events' in tables:
             for entity in self.entities:
                 self.copy_event_window('feature_observation_events', entity, self.start, self.end, verify=True)
@@ -554,6 +557,101 @@ class Preparation:
             predicate, params, _ = self.table_plan(tables[name])
             self.copy(name, predicate, params, verify=True)
         self.save()
+
+    def check_history_witnesses(self, entity, keys, diagnosis, depth=0):
+        """Check payload by primary key without routing through the suspect index."""
+        marks = ','.join('?' for _ in keys)
+        try:
+            with closing(self.sql(self.src, 'execute',
+                         f'SELECT * FROM entity_history NOT INDEXED WHERE id IN ({marks}) ORDER BY id',
+                         [key[0] for key in keys])) as cursor:
+                rows, _, _ = self.read_page(cursor, len(keys))
+            expected = dict(keys)
+            if any(row['entity_id'] != entity or row['ts'] != expected.get(row['id']) for row in rows):
+                raise RecoveryUnavailable('History covering index disagrees with source payload')
+            self.validate_history(rows)
+            if len(rows) == len(keys):
+                return []
+            verified_ids = {row['id'] for row in rows}
+            damaged = [key for key in keys if key[0] not in verified_ids]
+        except sqlite3.DatabaseError as exc:
+            if not is_sqlite_corruption(exc):
+                raise
+            damaged = keys
+            diagnosis['attempts'] += 1
+            if diagnosis['attempts'] > self.limit:
+                raise RecoveryUnavailable('History diagnosis attempt budget exhausted; previous model retained') from exc
+            if depth >= self.depth:
+                return damaged
+        if len(keys) == 1:
+            return damaged
+        # A partial read can also mean the page reached its byte limit. Check
+        # its unread keys before concluding that a timestamp is unavailable.
+        middle = max(1, len(damaged) // 2)
+        parts = (damaged[:middle], damaged[middle:])
+        return [key for part in parts if part
+                for key in self.check_history_witnesses(entity, part, diagnosis, depth + 1)]
+
+    def diagnose_history_damage(self, ordered_entities):
+        """Persist only verified cursors, readable seeds and missing timestamps."""
+        diagnosis = self.state.setdefault('history_diagnosis', dict(entities={}, gaps=[], attempts=0))
+        upper = self.state['boundary']['tables'][HISTORY_EVENTS]['upper']
+        metric = self.state.setdefault('verified_tables', {}).setdefault(
+            HISTORY_EVENTS, dict(source_rows_scanned=0, rows_copied=0, bytes_copied=0))
+        self.in_recovery = True
+        self.recovery_started = time.process_time()
+        self.recovery_start_bytes = scratch_bytes(self.working)
+        try:
+            for entity in ordered_entities:
+                query_key = 'diagnose:history:' + entity
+                progress = self.state['queries'].setdefault(query_key, dict(done=False, last=None))
+                entry = diagnosis['entities'].setdefault(entity, dict(has_rows=False))
+                while not progress['done']:
+                    self.checkpoint()
+                    after = progress['last']
+                    sql_after = ' AND (ts,id)>(?,?)' if after else ''
+                    with archive_entity_snapshot(self.src, self.state['boundary'], HISTORY_EVENTS, entity):
+                        with closing(self.sql(self.src, 'execute', f'''SELECT id,ts FROM entity_history
+                            INDEXED BY {HISTORY_COVERING_INDEX} WHERE entity_id=? AND ts BETWEEN ? AND ? AND id<=?
+                            {sql_after} ORDER BY ts,id LIMIT 128''',
+                            (entity, self.start, self.end, upper, *tuple(after or ())))) as cursor:
+                            keys = [tuple(row) for row in self.sql(cursor, 'fetchall')]
+                        damaged = self.check_history_witnesses(entity, keys, diagnosis) if keys else []
+                    if keys:
+                        end = (keys[-1][1], keys[-1][0])
+                        advancing_cursor(after, end, table=HISTORY_EVENTS, strategy='shared_history_validation',
+                                         rows=len(keys), job_id=self.destination.stem, query_key=query_key)
+                        progress['last'] = end
+                        entry['has_rows'] |= len(damaged) < len(keys)
+                        if len(diagnosis['gaps']) + len(damaged) > self.limit:
+                            raise RecoveryUnavailable('History damage map exceeds recovery budget; previous model retained')
+                        diagnosis['gaps'].extend(dict(entity_id=entity, start_ts=stamp, end_ts=stamp,
+                            source='local_archive', failure_reason='HISTORY_GAP_SQLITE_CORRUPT',
+                            recovery_attempts=diagnosis['attempts']) for _, stamp in damaged)
+                        metric['source_rows_scanned'] += len(keys)
+                        metric['validation_pages'] = metric.get('validation_pages', 0) + 1
+                    else:
+                        progress['done'] = True
+                    metric.update(query_key=query_key, previous_cursor=after, current_cursor=progress['last'])
+                    self.pending_batches += 1
+                    self.save(force=False)
+                    self.emit(HISTORY_EVENTS, 'shared_history_validation')
+                if 'seed' not in entry:
+                    self.checkpoint()
+                    with archive_entity_snapshot(self.src, self.state['boundary'], HISTORY_EVENTS, entity):
+                        row = self.sql(self.src, 'execute', f'''SELECT id,ts FROM entity_history
+                            INDEXED BY {HISTORY_COVERING_INDEX} WHERE entity_id=? AND ts<? AND id<=?
+                            ORDER BY ts DESC,id DESC LIMIT 1''', (entity, self.start, upper)).fetchone()
+                        unreadable = self.check_history_witnesses(entity, [tuple(row)], diagnosis) if row else []
+                    entry['seed'] = (row[1], row[0]) if row and not unreadable else None
+                    if unreadable:
+                        self.state.setdefault('unreadable_causal_seeds', []).append(entity)
+                    self.save()
+            return diagnosis
+        finally:
+            self.recovery_cpu = self.active_recovery_cpu()
+            self.recovery_started = None
+            self.in_recovery = False
 
     def context_checkpoint_floor(self):
         days = max(1., min(7., float(self.options.get('agent_training_history_days', 7))),
@@ -946,12 +1044,12 @@ class Preparation:
             ordered_entities = sorted(self.entities, key=lambda entity: (entity not in targets, entity))
             prior_payload_copy = any(self.state['tables'].get(name, {}).get('rows_copied')
                                      for name in REPLAY_PAYLOAD_TABLES)
-            shared_history = bool(
+            can_share_history = bool(
                 prefer_shared_history and targets and not prior_payload_copy
                 and self.state['boundary'].get('history_window')
                 and 'context_checkpoint_floor' in self.state['boundary']
-                and not self.state.get('shared_validation_corruption')
             )
+            shared_history = can_share_history and not self.state.get('shared_validation_corruption')
             if shared_history:
                 try:
                     self.validate_shared_payload(tables, ordered_entities, targets)
@@ -961,10 +1059,31 @@ class Preparation:
                     shared_history = False
                     self.state['shared_validation_corruption'] = self.failure_stage
                     self.save()
+            diagnosis = None
+            damaged_stage = self.state.get('shared_validation_corruption', '')
+            if (can_share_history and damaged_stage.startswith(('copy:verify:history:', 'copy:verify:seed:'))
+                    and not self.state.get('history_diagnosis_rejected')):
+                try:
+                    candidate = self.diagnose_history_damage(ordered_entities)
+                    if candidate['gaps'] or known_gaps:
+                        self.validate_shared_metadata(tables, {entity: item['seed']
+                                                              for entity, item in candidate['entities'].items()})
+                        diagnosis = candidate
+                        shared_history = True
+                except sqlite3.DatabaseError as exc:
+                    if not is_sqlite_corruption(exc) and 'no such index' not in str(exc).lower():
+                        raise
+                if diagnosis is None:
+                    self.state['history_diagnosis_rejected'] = True
+                    self.save()
+            if prefer_shared_history and not shared_history:
+                raise RecoveryUnavailable(
+                    'No trustworthy shared history projection; archive copy disabled, previous model retained'
+                )
             # Normal metadata copying has no corruption time budget; all work still
             # uses cooperative CPU throttling, bounded batches, disk quota and cancel.
-            shared_recorder = shared_history and bool(known_gaps)
-            resume_ranges = self.state.get('resume_experience_ranges') if shared_history and not shared_recorder else None
+            shared_segments = shared_history and (bool(known_gaps) or diagnosis is not None)
+            resume_ranges = self.state.get('resume_experience_ranges') if shared_history and not shared_segments else None
             if self.state['tables'].get('historical_experiences', {}).get('rows_copied'):
                 resume_ranges = None
             for name,item in tables.items():
@@ -1014,6 +1133,10 @@ class Preparation:
             report['model_fingerprint'] = self.state['model_fingerprint']
             if self.agent_id:
                 report['neural_fingerprint'] = self.state.get('neural_fingerprint')
+            if diagnosis is not None:
+                self.attempts = diagnosis['attempts']
+                report.update(archive_status='ARCHIVE_CORRUPTED', recovery_strategy='shared_covering_keys',
+                              gaps=list(diagnosis['gaps']))
             if not shared_history:
                 failed = []
                 for entity in ordered_entities:
@@ -1101,7 +1224,13 @@ class Preparation:
                 generation_limit_bytes=self.disk, recovery_disk_limit_bytes=self.recovery_disk,
                 copy_tables=self.state['tables'],resumed=self.resumed,availability='PARTIAL' if report['gaps'] else 'HISTORY_OK')
             report['history_payload_mode'] = 'shared_verified' if shared_history else 'copied_generation'
-            if shared_recorder:
+            if diagnosis is not None:
+                report['history_payload_mode'] = 'shared_salvaged_segments'
+                report['shared_segment_entities'] = {
+                    entity: item['seed'] for entity, item in diagnosis['entities'].items()
+                    if item['has_rows'] or item['seed'] is not None
+                }
+            elif shared_segments:
                 verified = self.state['queries']
                 report['history_payload_mode'] = 'shared_recorder_segments'
                 report['shared_segment_entities'] = {

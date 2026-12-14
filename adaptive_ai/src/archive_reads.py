@@ -14,6 +14,7 @@ _TABLE = re.compile(
     re.IGNORECASE,
 )
 _fallback_reported = False
+HISTORY_COVERING_INDEX = 'idx_entity_history_entity_ts'
 
 
 class ArchiveReadCursor:
@@ -149,63 +150,93 @@ def install_replay_segment(connection, segment):
     )}
     if catalog.get("recovery_rows") != "table":
         raise RuntimeError("Replay segment requires a recovered archive")
+    # Bind the floats: SQLite can round a SQL literal for nextafter(gap_edge)
+    # back to the excluded endpoint when parsing it.
+    connection.execute('CREATE TEMP TABLE replay_bounds(lo REAL, hi REAL)')
+    connection.execute('INSERT INTO replay_bounds VALUES(?,?)', (lo, hi))
     connection.execute(
-        f"CREATE TEMP VIEW entity_history AS SELECT * FROM main.recovery_rows "
-        f"WHERE ts BETWEEN {lo!r} AND {hi!r} AND (received_ts IS NULL OR received_ts<={hi!r})"
+        'CREATE TEMP VIEW entity_history AS SELECT * FROM main.recovery_rows '
+        'WHERE ts BETWEEN (SELECT lo FROM replay_bounds) AND (SELECT hi FROM replay_bounds) '
+        'AND (received_ts IS NULL OR received_ts<=(SELECT hi FROM replay_bounds))'
     )
     if catalog.get("recovery_observation_rows") == "table":
         connection.execute(
-            f"CREATE TEMP VIEW feature_observation_events AS SELECT * FROM main.recovery_observation_rows "
-            f"WHERE event_time BETWEEN {lo!r} AND {hi!r} AND received_time<={hi!r}"
+            'CREATE TEMP VIEW feature_observation_events AS SELECT * FROM main.recovery_observation_rows '
+            'WHERE event_time BETWEEN (SELECT lo FROM replay_bounds) AND (SELECT hi FROM replay_bounds) '
+            'AND received_time<=(SELECT hi FROM replay_bounds)'
         )
     for table in ("home_checkpoints", "adaptive_presence_checkpoints"):
         if table in catalog:
             connection.execute(f"CREATE TEMP VIEW {table} AS SELECT * FROM main.{table} WHERE 0")
+    connection.commit()
 
 
-def install_recorder_segment(connection, segment, path, boundary, entities, targets, seeds):
-    """Project a verified Recorder-gap segment from the read-only source."""
+def install_shared_replay_segment(connection, segment, path, boundary, entities, targets, seeds, *, damaged=False):
+    """Project a verified segment from the read-only source."""
+    if damaged and segment is None:
+        raise ValueError('A damaged archive requires a verified replay segment')
     floor = float(boundary['history_window']['start_ts'])
     end = float(boundary['end_ts'])
     lo, hi = map(float, segment) if segment is not None else (floor, end)
     if not all(math.isfinite(value) for value in (floor, end, lo, hi)) or hi < lo:
         raise ValueError('Invalid Recorder replay bounds')
     connection.execute('PRAGMA temp_store=MEMORY')
-    connection.execute('ATTACH DATABASE ? AS recorder_source', (Path(path).resolve().as_uri() + '?mode=ro',))
+    connection.execute('ATTACH DATABASE ? AS replay_source', (Path(path).resolve().as_uri() + '?mode=ro',))
     cache = connection.execute('PRAGMA main.cache_size').fetchone()[0]
     cache_kib = (-cache if cache < 0 else cache * connection.execute('PRAGMA main.page_size').fetchone()[0] // 1024)
     source_kib = max(1, cache_kib // 4)
     connection.execute(f'PRAGMA main.cache_size=-{max(1, cache_kib - source_kib)}')
-    connection.execute(f'PRAGMA recorder_source.cache_size=-{source_kib}')
-    connection.execute('''CREATE TEMP TABLE recorder_scope(
+    connection.execute(f'PRAGMA replay_source.cache_size=-{source_kib}')
+    connection.execute('''CREATE TEMP TABLE replay_scope(
         entity_id TEXT PRIMARY KEY, is_target INTEGER, seed_ts REAL, seed_id INTEGER) WITHOUT ROWID''')
-    connection.executemany('INSERT INTO recorder_scope VALUES(?,?,?,?)',
+    connection.executemany('INSERT INTO replay_scope VALUES(?,?,?,?)',
                            [(entity, entity in targets, *(seeds.get(entity) or (None, None))) for entity in entities])
+    connection.execute('''CREATE TEMP TABLE replay_bounds(
+        lo REAL, hi REAL, history_lo REAL, history_hi REAL, provenance_lo REAL, provenance_hi REAL)''')
+    connection.execute('INSERT INTO replay_bounds VALUES(?,?,?,?,?,?)',
+                       (lo, hi, max(floor, lo), min(end, hi), floor, end))
     upper = int(boundary['tables']['entity_history']['upper'])
-    receipt_bound = '' if segment is None else f'AND (h.received_ts IS NULL OR h.received_ts<={hi!r})'
-    seed_bound = '' if segment is None else f'AND h.ts BETWEEN {lo!r} AND {hi!r} {receipt_bound}'
+    receipt_bound = '' if segment is None else 'AND (h.received_ts IS NULL OR h.received_ts<=(SELECT hi FROM replay_bounds))'
+    seed_bound = ('' if segment is None else
+                  f'AND s.seed_ts BETWEEN (SELECT lo FROM replay_bounds) AND (SELECT hi FROM replay_bounds) {receipt_bound}')
+    history_from = 'replay_source.entity_history h'
+    key = 'h'
+    match_payload = ''
+    if damaged:
+        # A covering probe can advance beyond a timestamp fence without opening
+        # a damaged table page. Seek the payload only after that probe has matched.
+        history_from = (f'replay_source.entity_history k INDEXED BY {HISTORY_COVERING_INDEX} '
+                        'CROSS JOIN replay_source.entity_history h NOT INDEXED')
+        key = 'k'
+        match_payload = 'AND h.id=k.id AND h.ts=k.ts AND h.entity_id=k.entity_id'
+    seed_projection = f'''UNION ALL SELECT h.* FROM temp.replay_scope s CROSS JOIN replay_source.entity_history h
+        WHERE h.id=s.seed_id AND h.entity_id=s.entity_id AND h.id<={upper} {seed_bound}'''
+    if damaged and lo >= floor:
+        seed_projection = ''
     connection.execute(f'''CREATE TEMP VIEW recovery_rows AS
-        SELECT h.* FROM temp.recorder_scope s CROSS JOIN recorder_source.entity_history h
-        WHERE h.entity_id=s.entity_id AND h.id<={upper}
-          AND h.ts BETWEEN {max(floor, lo)!r} AND {min(end, hi)!r} {receipt_bound}
-        UNION ALL SELECT h.* FROM temp.recorder_scope s CROSS JOIN recorder_source.entity_history h
-        WHERE h.id=s.seed_id AND h.entity_id=s.entity_id AND h.id<={upper} {seed_bound}''')
+        SELECT h.* FROM temp.replay_scope s CROSS JOIN {history_from}
+        WHERE {key}.entity_id=s.entity_id AND {key}.id<={upper}
+          AND {key}.ts BETWEEN (SELECT history_lo FROM replay_bounds) AND (SELECT history_hi FROM replay_bounds)
+          {match_payload} {receipt_bound}
+        {seed_projection}''')
     if segment is not None:
         connection.execute('CREATE TEMP VIEW entity_history AS SELECT * FROM temp.recovery_rows')
         feature_fence = boundary['tables'].get('feature_observation_events')
         if feature_fence is not None:
             feature_upper = int(feature_fence['upper'])
             connection.execute(f'''CREATE TEMP VIEW feature_observation_events AS
-                SELECT f.* FROM temp.recorder_scope s CROSS JOIN recorder_source.feature_observation_events f
+                SELECT f.* FROM temp.replay_scope s CROSS JOIN replay_source.feature_observation_events f
                 WHERE f.entity_id=s.entity_id AND f.rowid<={feature_upper}
-                  AND f.event_time BETWEEN {max(floor, lo)!r} AND {min(end, hi)!r} AND f.received_time<={hi!r}''')
+                      AND f.event_time BETWEEN (SELECT history_lo FROM replay_bounds) AND (SELECT history_hi FROM replay_bounds)
+                      AND f.received_time<=(SELECT hi FROM replay_bounds)''')
         for table in ('provenance_events', 'provenance_history_links'):
             if table in boundary['tables']:
                 provenance_upper = int(boundary['tables'][table]['upper'])
                 connection.execute(f'''CREATE TEMP VIEW {table} AS
-                    SELECT p.* FROM temp.recorder_scope s CROSS JOIN recorder_source.{table} p
+                    SELECT p.* FROM temp.replay_scope s CROSS JOIN replay_source.{table} p
                     WHERE s.is_target=1 AND p.entity_id=s.entity_id AND p.rowid<={provenance_upper}
-                      AND (p.event_time BETWEEN {floor!r} AND {end!r} OR p.event_time=s.seed_ts)''')
+                      AND (p.event_time BETWEEN (SELECT provenance_lo FROM replay_bounds)
+                                            AND (SELECT provenance_hi FROM replay_bounds) OR p.event_time=s.seed_ts)''')
         connection.execute('CREATE TEMP VIEW home_checkpoints(ts,model) AS SELECT NULL,NULL WHERE 0')
         connection.execute('CREATE TEMP VIEW adaptive_presence_checkpoints(ts,model_json) AS SELECT NULL,NULL WHERE 0')
     connection.commit()  # The scope insert only opened a TEMP transaction.

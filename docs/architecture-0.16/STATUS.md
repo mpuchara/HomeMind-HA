@@ -68,7 +68,9 @@ Nowe nadzorowane treningi na Linuksie tworzą bazę przygotowania, replayu i wyn
 
 Przy znanej luce Recorder i czytelnym SQLite worker odczytuje synchronizowane segmenty ze wspólnego źródła w trybie `mode=ro`. Widoki połączenia ograniczają historię i obserwacje do okna segmentu oraz czasu odbioru. Provenance ma zakres zamrożony podczas przygotowania. Po luce worker czeka na pierwszą dostępną obserwację każdej encji wymaganej do synchronizacji, a kontekst startuje bez checkpointu sprzed luki. Zmiana zamrożonego prefiksu wstrzymuje publikację.
 
-Wykryte podczas walidacji fizyczne uszkodzenie nadal uruchamia izolowaną kopię z własnym kursorem w `tmpfs`. Bezpośrednie testy Windows korzystają z lokalnego systemu plików. Fizyczne zapisy związane ze swapem systemowym i limity na Raspberry Pi wymagają pomiaru na urządzeniu.
+Jeżeli strona tabeli historii jest uszkodzona, a indeks encja–czas jest czytelny, worker diagnozuje brakujący ładunek partiami kluczy i zapisuje znaczniki luk oraz kursory. Dla każdego zaufanego segmentu szuka kluczy w tym indeksie przed odczytem wierszy z tabeli. Granice segmentów są przekazywane jako wartości SQLite, żeby zaokrąglenie literału nie przywracało wykluczonej obserwacji. Awaria indeksu używanego do mapowania lub brak możliwości weryfikacji metadanych nadal uruchamia izolowane odzyskiwanie.
+
+Bezpośrednie testy Windows korzystają z lokalnego systemu plików. Fizyczne zapisy związane ze swapem systemowym i limity na Raspberry Pi wymagają pomiaru na urządzeniu.
 
 Proces nadrzędny zapisuje nową generację doświadczeń porcjami do trwałego rejestru. W trakcie zapisu widoczne pozostają model i doświadczenia poprzedniej generacji. Aktywacja przełącza w jednej transakcji wskaźnik doświadczeń, model, wynik walidacji, stan Shadow i powiązany model neuronowy. Correct, odczyty Candidate, deduplikacja oraz wznowienie korzystają z aktywnego zakresu.
 

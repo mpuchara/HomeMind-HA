@@ -473,7 +473,7 @@ class Store:
                 except sqlite3.DatabaseError:
                     pass
                 guard = self.training_shared_payload_guard
-                if self.replay_segment is not None and not (guard and guard.recorder_source):
+                if self.replay_segment is not None and not (guard and guard.segment_source):
                     install_replay_segment(c, self.replay_segment)
                 if guard is not None:
                     guard.install(c, segment=self.replay_segment)
@@ -1583,7 +1583,7 @@ class Store:
 
     def open_archive_reader(self):
         guard = self.training_shared_payload_guard
-        private_segment = None if guard and guard.recorder_source else self.replay_segment
+        private_segment = None if guard and guard.segment_source else self.replay_segment
         reader = open_archive_reader(self.path, segment=private_segment)
         try:
             if guard is not None:

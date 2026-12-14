@@ -39,16 +39,17 @@ class TrainingInputChanged(RuntimeError):
 class SharedTrainingPayloadGuard:
     """Require the verified worker projections for shared training inputs."""
 
-    def __init__(self, experience_source=None, *, recorder_source=None):
+    def __init__(self, experience_source=None, *, segment_source=None, damaged_archive=False):
         self.denied_table = None
         self.experience_source = experience_source
-        self.recorder_source = recorder_source
+        self.segment_source = segment_source
+        self.damaged_archive = damaged_archive
 
     def install(self, connection, *, segment=None, include_experiences=True):
-        if self.recorder_source is not None:
-            from archive_reads import install_recorder_segment
+        if self.segment_source is not None and (segment is not None or not self.damaged_archive):
+            from archive_reads import install_shared_replay_segment
 
-            install_recorder_segment(connection, segment, *self.recorder_source)
+            install_shared_replay_segment(connection, segment, *self.segment_source, damaged=self.damaged_archive)
         if include_experiences and self.experience_source is not None:
             from model_generations import install_shared_resume_experiences
 
@@ -56,17 +57,17 @@ class SharedTrainingPayloadGuard:
         connection.set_authorizer(self.authorize)
 
     def authorize(self, action, table, column, database, source):
-        if self.recorder_source is None:
+        if self.segment_source is None:
             unavailable_payload = action == sqlite3.SQLITE_READ and table in REPLAY_PAYLOAD_TABLES
         else:
             unavailable_payload = action == sqlite3.SQLITE_READ and database == 'main' and (
                 table in REPLAY_PAYLOAD_TABLES or table in ('recovery_rows', 'recovery_observation_rows'))
-        attachment = bool(self.experience_source or self.recorder_source)
+        attachment = bool(self.experience_source or self.segment_source)
         unsafe_source_access = attachment and action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH)
         if database == 'resume_source':
             unsafe_source_access = (action != sqlite3.SQLITE_READ or table != 'historical_experiences'
                                     or source != 'active_historical_experiences')
-        if database == 'recorder_source':
+        if database == 'replay_source':
             unsafe_source_access = action != sqlite3.SQLITE_READ or (table, source) not in (
                 (HISTORY_EVENTS, 'recovery_rows'), (FEATURE_EVENTS, FEATURE_EVENTS),
                 ('provenance_events', 'provenance_events'), ('provenance_history_links', 'provenance_history_links'))

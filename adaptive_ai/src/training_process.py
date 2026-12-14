@@ -2355,11 +2355,14 @@ def _worker_main(job, transport):
             ranges = generation_report.get("shared_resume_experiences")
             source = (STORE.path, str(job['agent_id']), ranges) if ranges is not None else None
             shared_payload_guard = SharedTrainingPayloadGuard(source)
-        elif generation_report.get('history_payload_mode') == 'shared_recorder_segments':
+        elif generation_report.get('history_payload_mode') in ('shared_recorder_segments', 'shared_salvaged_segments'):
             source = (STORE.path, generation_report['snapshot_lifecycle']['boundary'],
                       tuple(entities), generation_report['training_window']['target_provenance_entities'],
                       generation_report['shared_segment_entities'])
-            shared_payload_guard = SharedTrainingPayloadGuard(recorder_source=source)
+            shared_payload_guard = SharedTrainingPayloadGuard(
+                segment_source=source,
+                damaged_archive=generation_report['history_payload_mode'] == 'shared_salvaged_segments',
+            )
         STORE.path = generation_path
         STORE.recovery_generation = True
         generation_limit=int(generation_report['generation_limit_bytes'])
@@ -2475,15 +2478,19 @@ def _worker_main(job, transport):
             hi = float(job.get('sequence_target_end_ts', job['end_ts']))
             segments = safe_segments(generation_report, lo, hi)
             synchronized_segments = []
-            with STORE.conn() as conn:
-                if 'shared_segment_entities' in generation_report:
-                    entities = generation_report['shared_segment_entities']
-                else:
+            shared_entities = generation_report.get('shared_segment_entities')
+            if shared_entities is None:
+                with STORE.conn() as conn:
                     entities = [row[0] for row in conn.execute('SELECT DISTINCT entity_id FROM recovery_rows')]
-                for left, right in segments:
+            else:
+                entities = shared_entities
+            for left, right in segments:
+                if shared_entities is not None:
+                    STORE.set_replay_segment(left, right)
+                with STORE.conn() as conn:
                     first = trusted_segment_start(conn, entities, left, right, cancelled=history.stop_event.is_set)
-                    if first is not None and first < right:
-                        synchronized_segments.append((left, right, first))
+                if first is not None and first < right:
+                    synchronized_segments.append((left, right, first))
             segments = synchronized_segments
             generation_report["segment_projection"] = "worker_connection_local"
             if not segments:
@@ -2623,7 +2630,7 @@ def _worker_main(job, transport):
             from history_recovery import RecoveryUnavailable
 
             if ('shared_resume_experiences' in generation_report
-                    or generation_report.get('history_payload_mode') == 'shared_recorder_segments'):
+                    or 'shared_segment_entities' in generation_report):
                 from contextlib import closing
                 from archive_reads import archive_read_snapshot, open_archive_reader
                 from training_snapshot import validate
