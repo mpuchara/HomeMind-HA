@@ -10,6 +10,7 @@ TrainingQueue and therefore keeps the single-heavy-job safety boundary.
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import json
 import threading
 import time
@@ -29,7 +30,7 @@ STATE_FAILED = "failed"
 
 
 def ensure_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS agent_workflow_requests (
@@ -49,6 +50,8 @@ def ensure_tables(store):
                 ON agent_workflow_requests(state,created_ts);
             """
         )
+
+    persist_schema(store, 'workflow_request_queue', create_schema)
 
 
 def _json(raw, default=None):

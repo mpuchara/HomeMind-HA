@@ -6,6 +6,7 @@ separate: an unchosen action never receives an invented reward.
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import json
 import math
 import sys
@@ -394,7 +395,7 @@ def _small_correction_curve(backend_factory, training, validation, points=(1, 2,
 
 
 def ensure_benchmark_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS policy_backend_benchmarks (
@@ -410,6 +411,8 @@ def ensure_benchmark_tables(store):
                 ON policy_backend_benchmarks(agent_id,created_ts);
             """
         )
+
+    persist_schema(store, 'policy_backend_benchmark', create_schema)
 
 
 def persist_result(store, result, agent_id=None):

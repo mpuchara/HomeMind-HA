@@ -15,6 +15,7 @@ services.  A successful promotion only migrates the in-memory policy feature sch
 preserves matching learned weights, persists the model, and lets the normal runtime use
 that schema on subsequent inference passes.
 """
+from persistence_coordinator import persist_schema
 import json
 import math
 import threading
@@ -252,7 +253,7 @@ def _selection_limit(agent):
 
 
 def _ensure_promotion_table(service):
-    with service.store.lock, service.store.conn() as c:
+    def create_schema(c):
         c.execute(
             """CREATE TABLE IF NOT EXISTS context_tournament_promotions (
                    agent_id TEXT PRIMARY KEY,
@@ -264,6 +265,8 @@ def _ensure_promotion_table(service):
                    updated_ts REAL NOT NULL
                )"""
         )
+
+    persist_schema(service.store, 'context_tournament_promotion', create_schema)
 
 
 def _promotion_state(service, agent_id):

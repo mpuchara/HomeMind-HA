@@ -17,6 +17,7 @@ Weight-only Shadow timing updates intentionally keep ``model_revision`` unchange
 revision is structural identity for Tournament epochs; changing it for every online
 weight update would continuously reset future-only challenger evidence.
 """
+from persistence_coordinator import persist_schema
 from sqlite_background import background_sqlite, admit_background_write
 from storage_budget import StorageRetry
 import json
@@ -374,7 +375,7 @@ def install(service):
     dirty_models = {}
     persistence_stats = {"queued": 0, "flushed_metrics": 0, "flushed_models": 0, "flushes": 0, "errors": 0}
 
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.execute(
             """CREATE TABLE IF NOT EXISTS fast_light_timing_metrics (
                    agent_id TEXT PRIMARY KEY,
@@ -382,6 +383,8 @@ def install(service):
                    updated_ts REAL NOT NULL
                )"""
         )
+
+    persist_schema(store, 'fast_light_objective', create_schema)
 
     def load_benchmark(agent_id):
         aid = str(agent_id)

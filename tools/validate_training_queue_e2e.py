@@ -183,6 +183,7 @@ def runtime(folder, env, label):
                 except (OSError, ValueError):
                     return None
                 return None
+            (folder / "runtime.pid").write_text(str(parent.pid), encoding="ascii")
             yield until(ready, timeout=60)
         except Exception:
             print(log.read_text(encoding='utf-8', errors='replace')[-16000:], file=sys.stderr)
@@ -384,7 +385,23 @@ def main(folder, recorder, rich=False, scale=None, timeout=None, dense=False, co
             raise
         path = f'/api/agents/{aid}/training-diagnostics'
         report = until(lambda: (row if (row := call(port, path))['overall'].get('completed') else None))
-        profile = call(port, '/api/status')['history']['recent_training_profiles'][aid]
+        status = call(port, '/api/status')
+        profile = status['history']['recent_training_profiles'][aid]
+        process = profile.get('training_process') or {}
+        # Last supervisor sample is a lower bound. Keep unsupported I/O as null.
+        resources = {key: process.get(key) for key in
+                     ('peak_rss_mb', 'cpu_seconds', 'read_bytes', 'write_bytes')}
+        try:
+            pid = int((folder / "runtime.pid").read_text(encoding="ascii"))
+            fields = Path(f"/proc/{pid}/status").read_text(encoding="ascii").splitlines()
+            resources['runtime_peak_rss_kib'] = next(
+                (int(line.split()[1]) for line in fields if line.startswith("VmHWM:")), None)
+        except (OSError, ValueError):
+            resources['runtime_peak_rss_kib'] = None
+        writer = status.get("persistence_coordinator") or {}
+        resources['writer_cumulative'] = {key: writer.get(key) for key in
+            ('committed_changes', 'max_changes_per_operation', 'max_queue_seconds', 'failures', 'failure_kinds', 'external_write_attempts')}
+        report['resources'] = resources
         sequence = profile['training_job_timings'].get('training_session_profile') or {}
         report['sequence'] = {key: sequence[key] for key in ('chunks', 'chunk_elapsed_seconds', 'phase_seconds', 'replay_rates', 'counters')
                               if key in sequence}

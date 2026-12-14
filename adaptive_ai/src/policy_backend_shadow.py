@@ -7,6 +7,7 @@ benchmarking; they are not counterfactual labels for unchosen actions.
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import json
 import math
 import os
@@ -27,7 +28,7 @@ def _json(raw, default=None):
 
 
 def ensure_shadow_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS policy_backend_shadow_models (
@@ -57,6 +58,8 @@ def ensure_shadow_tables(store):
             );
             """
         )
+
+    persist_schema(store, 'policy_backend_shadow', create_schema)
 
 
 class PolicyBackendShadowService:

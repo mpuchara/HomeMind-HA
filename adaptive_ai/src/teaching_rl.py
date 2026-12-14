@@ -9,6 +9,7 @@ RL rebuild before supervised fine-tuning.
 The label log is the source of truth. Undo removes one label; the next rebuild starts from
 raw entity_history again, so no inverse-matrix bookkeeping is required.
 """
+from persistence_coordinator import persist_schema
 from bisect import bisect_right
 import hashlib
 import json
@@ -171,7 +172,7 @@ class RLTeaching:
     def __init__(self, store, engine):
         self.store = store
         self.engine = engine
-        with store.lock, store.conn() as c:
+        def create_schema(c):
             c.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS teaching_rl_labels (
@@ -197,6 +198,8 @@ class RLTeaching:
                 );
                 """
             )
+
+        persist_schema(store, 'teaching_rl', create_schema)
         self._recover_interrupted_jobs()
 
     def _set_inputs_direct(self, agent_id, inputs):

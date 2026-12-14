@@ -19,6 +19,7 @@ incumbent.  This prevents a flaky sensor from displacing an equally relevant sta
 The extension never creates ActionIntent, never calls Executor and never invokes Home
 Assistant services.
 """
+from persistence_coordinator import persist_schema
 import json
 import math
 import threading
@@ -174,7 +175,7 @@ def install_sensor_quality(service):
     if getattr(service, "_sensor_quality_installed", False):
         return service
 
-    with service.store.lock, service.store.conn() as c:
+    def create_schema(c):
         c.execute(
             """CREATE TABLE IF NOT EXISTS context_tournament_sensor_quality (
                    agent_id TEXT NOT NULL,
@@ -192,6 +193,8 @@ def install_sensor_quality(service):
                    PRIMARY KEY(agent_id, entity_id)
                )"""
         )
+
+    persist_schema(service.store, 'context_tournament_quality', create_schema)
 
     lock = threading.RLock()
     cache = {}

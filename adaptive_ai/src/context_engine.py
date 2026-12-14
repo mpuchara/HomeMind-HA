@@ -1,4 +1,5 @@
 """Registry-based room mapping and shared versioned room belief state."""
+from persistence_coordinator import persist_schema
 import json
 import math
 import threading
@@ -70,11 +71,13 @@ class ContextEngine:
                 if isinstance(value, dict):
                     adaptive_raw = value
                     break
-            with store.lock, store.conn() as c:
+            def create_schema(c):
                 c.execute(
                     "CREATE TABLE IF NOT EXISTS adaptive_presence_checkpoints ("
                     "ts REAL PRIMARY KEY, model_json TEXT NOT NULL)"
                 )
+
+            persist_schema(store, 'context_engine', create_schema)
         self.adaptive_presence = AdaptivePresenceModel(adaptive_raw)
         if isinstance(adaptive_raw, dict):
             self._last_saved_adaptive_model_raw = json.dumps(

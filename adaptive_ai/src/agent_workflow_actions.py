@@ -10,6 +10,7 @@ No action mutates the parent policy in place. Correct/Change-decision bursts may
 only when they target the same direct parent generation. Autonomous always requires a
 fresh child. Candidate actions are policy-only and never call Home Assistant services.
 """
+from persistence_coordinator import persist_schema
 import json
 import math
 import threading
@@ -48,7 +49,7 @@ AUTONOMOUS_REASON = "autonomous"
 
 
 def ensure_workflow_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS agent_generation_actions (
@@ -100,6 +101,8 @@ def ensure_workflow_tables(store):
             );
             """
         )
+
+    persist_schema(store, 'agent_workflow_actions', create_schema)
 
 
 def _json(raw, default=None):

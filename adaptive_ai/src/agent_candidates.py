@@ -10,6 +10,7 @@ most one candidate exists per live agent; repeated feedback is coalesced.  If ne
 arrives during a long build, that build may finish but is never promotable: the same
 candidate is queued for another rebuild from the newer revision.
 """
+from persistence_coordinator import persist_schema
 from sqlite_background import background_sqlite
 from contextlib import contextmanager
 import inspect
@@ -73,7 +74,7 @@ def is_candidate(store, agent_id):
 
 
 def ensure_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS agent_candidates (
@@ -115,6 +116,8 @@ def ensure_tables(store):
                 ON agent_generation_backups(expires_ts);
             """
         )
+
+    persist_schema(store, 'agent_candidates', create_schema)
 
 
 def install_store_overlay(store):

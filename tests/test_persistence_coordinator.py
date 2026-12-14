@@ -105,3 +105,28 @@ def test_nonblocking_status_and_committed_changes(store):
     with pytest.raises(ValueError):
         store.persist("abort", abort)
     assert owner.snapshot()["committed_changes"] == stats["committed_changes"]
+
+
+def test_direct_write_audit_distinguishes_writer_without_recording_values(store):
+    store.persist_statement("owned", "INSERT INTO app_meta VALUES(?,?)", ("k", "fixture-private"))
+    assert not store._persistence.snapshot()["external_write_attempts"]
+    with store.conn() as connection:
+        connection.execute("UPDATE app_meta SET value=? WHERE key='k'", ("fixture-private",))
+    sites = store._persistence.snapshot()["external_write_attempts"]
+    assert sum(sites.values()) == 1
+    assert "test_direct_write_audit" in next(iter(sites))
+    assert "fixture-private" not in repr(sites)
+
+
+def test_retention_uses_writer_and_releases_maintenance_scope(store):
+    from storage_retention import StorageRetention
+    def scope(c):
+        return (getattr(store.storage_budget.local, "maintenance", False),
+                getattr(store.storage_budget.local, "update_tables", frozenset()))
+    with store.storage_budget.maintenance(update_tables={"agents"}):
+        assert store.persist("scope", scope) == (True, {"agents"})
+    assert store.persist("scope", scope) == (False, set())
+    StorageRetention(store).run_once()
+    metrics = store._persistence.snapshot()
+    assert metrics["committed"]["retention.first_batch"] > 0
+    assert not metrics["external_write_attempts"]

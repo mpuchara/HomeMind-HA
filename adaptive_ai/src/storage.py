@@ -631,6 +631,9 @@ class Store:
                     self._training_admission_pending.clear()
 
     def admit_background_write(self):
+        owner = self._persistence
+        if owner is not None and threading.current_thread() is not owner.worker:
+            owner.record_external_write(sys._getframe(1))
         # TRUNCATE owns SQLite's writer lock even with busy_timeout=0. Retryable
         # batches already keep their data in RAM: don't spend 250 ms under
         # Store.lock or encode large models just to collide with our own worker.

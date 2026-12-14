@@ -122,7 +122,8 @@ class StorageRetention:
                       and tick-self._last_normal_vacuum < self.VACUUM_NORMAL_INTERVAL_SECONDS):
                     reason = 'normal_cooldown'
                 else:
-                    with self.store.conn() as c:
+                    def vacuum(c):
+                        nonlocal reason, free_pages, reserve_pages, calls, reclaimed
                         if int(c.execute('PRAGMA auto_vacuum').fetchone()[0]) != 2:
                             reason = 'not_incremental'
                         else:
@@ -145,6 +146,7 @@ class StorageRetention:
                                     calls += 1
                                 after = int(c.execute('PRAGMA page_count').fetchone()[0])
                                 reclaimed = max(0, before-after)
+                    self.store.persist("retention.vacuum", vacuum)
                     if calls and not disk_pressure:
                         self._last_normal_vacuum = tick
         with self.lock:
@@ -173,10 +175,10 @@ class StorageRetention:
                     break
                 if table not in tables:
                     continue
-                with self.store.lock, self.store.conn() as c:
+                def first_batch(c):
                     columns = {r[1]: str(r[2]).upper() for r in c.execute(f'PRAGMA table_info({table})').fetchall()}
                     if column not in columns:
-                        continue
+                        return None
                     text_time = 'TEXT' in columns[column]
                     expression = f'julianday({column})' if text_time else column
                     if table not in self._known_tables:
@@ -232,15 +234,22 @@ class StorageRetention:
                             AND pending.status IN ('staging','ready'))"""
                     predicate = f'{expression} < '+('julianday(?)' if text_time else '?')+extra
                     removed = self._delete_batch(c, table, predicate, parameters, expression, tables)
-                    deleted += removed
+                    return removed, predicate, parameters, expression
+
+                batch = self.store.persist("retention.first_batch", first_batch)
+                if batch is None:
+                    continue
+                removed, predicate, parameters, expression = batch
+                deleted += removed
                 self._known_tables.add(table)
                 # More than one short commit is needed to keep up with radar events.
                 for _ in range(self.MAX_BATCHES - 1):
                     if removed < self.BATCH_ROWS or self.stop_event.is_set():
                         break
-                    with self.store.lock, self.store.conn() as c:
-                        removed = self._delete_batch(c, table, predicate, parameters, expression, tables)
-                        deleted += removed
+                    removed = self.store.persist(
+                        "retention.continue_batch",
+                        lambda c: self._delete_batch(c, table, predicate, parameters, expression, tables))
+                    deleted += removed
             self._vacuum_once()
             with self.lock:
                 self.stats['runs'] += 1

@@ -11,6 +11,7 @@ This extension overlays that recorded stream onto the Teach chart and point insp
 Current continues to come from HA entity history.  Missing/stale Desired is shown as a gap
 rather than silently inventing a replayed decision.
 """
+from persistence_coordinator import persist_schema
 from bisect import bisect_right
 import time
 
@@ -25,7 +26,7 @@ def _ensure_table(store):
     # Teaching normally creates this table before RLTeaching is installed.  Repeating the
     # additive declaration here makes the read contract explicit and keeps tests/recovery
     # robust if extension order changes.
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS decision_history (
@@ -34,6 +35,8 @@ def _ensure_table(store):
             CREATE INDEX IF NOT EXISTS idx_decision_ts ON decision_history(ts);
             """
         )
+
+    persist_schema(store, 'teach_observed_history', create_schema)
 
 
 def _buffer_snapshot(engine, agent_id, end):

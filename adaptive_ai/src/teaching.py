@@ -8,6 +8,7 @@ fact durable in ManualFeedbackJournal. Context signatures now include the seven 
 home-trajectory features and explicit policy/schema versions. Missing historical home
 trajectory is represented as unknown and never fabricated from current live state.
 """
+from persistence_coordinator import persist_schema
 from collections import deque
 from contextlib import nullcontext
 import hashlib
@@ -181,7 +182,7 @@ class Teaching:
         self.history_slots = threading.BoundedSemaphore(1)
         self.feedback_journal = None
         self.candidate_feedback_listener = None
-        with store.lock, store.conn() as c:
+        def create_schema(c):
             c.executescript("""
                 CREATE TABLE IF NOT EXISTS teaching_labels (
                   id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL,
@@ -194,6 +195,8 @@ class Teaching:
                   PRIMARY KEY(agent_id,ts));
                 CREATE INDEX IF NOT EXISTS idx_decision_ts ON decision_history(ts);
             """)
+
+        persist_schema(store, 'teaching', create_schema)
 
     def labels(self, aid):
         with self.lock:

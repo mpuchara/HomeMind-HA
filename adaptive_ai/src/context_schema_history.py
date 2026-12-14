@@ -10,6 +10,7 @@ move through the small lifecycle required by rollback/probation work:
 This module is bookkeeping only.  It never changes policy schema, emits ActionIntent,
 calls Executor, or invokes Home Assistant services.
 """
+from persistence_coordinator import persist_schema
 import json
 import math
 from tournament_observation_clock import time
@@ -70,7 +71,7 @@ def install_schema_history(service):
     if getattr(service, "_schema_history_installed", False):
         return service
 
-    with service.store.lock, service.store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS context_schema_history (
@@ -91,6 +92,8 @@ def install_schema_history(service):
                 ON context_schema_history(agent_id, created_ts DESC, id DESC);
             """
         )
+
+    persist_schema(service.store, 'context_schema_history', create_schema)
 
     history_tls = threading.local()
     history_lock = threading.RLock()

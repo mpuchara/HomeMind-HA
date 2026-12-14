@@ -12,6 +12,7 @@ can be appended to an order-sensitive half-life statistic.
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import hashlib
 import json
 import time
@@ -24,7 +25,7 @@ GUARD_VERSION = 1
 
 
 def ensure_table(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.execute(
             """CREATE TABLE IF NOT EXISTS candidate_fast_order_guard (
                    parent_generation_id TEXT NOT NULL,
@@ -39,6 +40,8 @@ def ensure_table(store):
                    PRIMARY KEY(parent_generation_id,child_generation_id)
                )"""
         )
+
+    persist_schema(store, 'performance_f22_order_guard', create_schema)
 
 
 def _row(store, parent_gid, child_gid):

@@ -11,6 +11,7 @@ prediction and a bounded sensor-value bucket. It learns only from later observed
 transitions. This makes shadow comparison cheap enough to run alongside normal inference
 while leaving the production control path untouched.
 """
+from persistence_coordinator import persist_schema
 from sqlite_background import background_sqlite, admit_background_write, run_connection_worker, is_sqlite_busy
 import json
 import pickle
@@ -80,7 +81,7 @@ class ContextTournament:
         self._storage_admission = dict(skipped=0, recoveries=0, reason=None)
         self._foreground_threads = set()
         self._foreground_lock = threading.Lock()
-        with self.store.lock, self.store.conn() as c:
+        def create_schema(c):
             c.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS context_tournament_state (
@@ -102,6 +103,8 @@ class ContextTournament:
                 );
                 """
             )
+
+        persist_schema(self.store, 'context_tournament', create_schema)
         self._shadow_writer_thread = threading.Thread(
             target=self._shadow_writer,
             name="adaptive-ai-context-shadow-writer",

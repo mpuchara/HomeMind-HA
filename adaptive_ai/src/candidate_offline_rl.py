@@ -16,6 +16,7 @@ promotes a neural Candidate to Live/Control.
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import json
 import math
 import time
@@ -56,7 +57,7 @@ def _json(value, default=None):
 
 
 def _ensure_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS candidate_offline_rl_runs (
@@ -87,6 +88,8 @@ def _ensure_tables(store):
                 ON candidate_offline_rl_runs(candidate_id,created_ts DESC);
             """
         )
+
+    persist_schema(store, 'candidate_offline_rl', create_schema)
 
 
 def _candidate_edge_by_child(manager, candidate_id):

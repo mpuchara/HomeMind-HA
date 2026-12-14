@@ -12,6 +12,7 @@ in this module.
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import copy
 import json
 import math
@@ -378,7 +379,7 @@ def install_policy_candidates(service):
     if getattr(service, "_policy_candidate_installed", False):
         return service
 
-    with service.store.lock, service.store.conn() as c:
+    def create_schema(c):
         c.executescript("""
         CREATE TABLE IF NOT EXISTS context_tournament_observed_pool (
             agent_id TEXT NOT NULL, entity_id TEXT NOT NULL,
@@ -396,6 +397,8 @@ def install_policy_candidates(service):
         CREATE INDEX IF NOT EXISTS idx_context_observed_pool_agent_updated
             ON context_tournament_observed_pool(agent_id,updated_ts DESC);
         """)
+
+    persist_schema(service.store, 'context_tournament_policy_candidate', create_schema)
 
     lock = threading.RLock()
     pool_cache, pool_members = {}, {}

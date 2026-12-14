@@ -18,6 +18,7 @@ Rollback restores the exact previous serialized policy, leaves the affected agen
 Shadow, marks the schema-history row ``rolled_back`` and emits
 ``context_schema_rolled_back``.  This module never sends an ActionIntent or HA service.
 """
+from persistence_coordinator import persist_schema
 import json
 import math
 import threading
@@ -139,7 +140,7 @@ def install_schema_probation(service):
         raise RuntimeError("Schema history must be installed before schema probation")
     capture_context = threading.local()
 
-    with service.store.lock, service.store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS context_schema_probation (
@@ -160,6 +161,8 @@ def install_schema_probation(service):
                 ON context_schema_probation(agent_id,status,created_ts DESC);
             """
         )
+
+    persist_schema(service.store, 'context_schema_probation', create_schema)
 
     def row_dict(row):
         if not row:

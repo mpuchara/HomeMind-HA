@@ -9,6 +9,7 @@ A child Candidate always snapshots its direct parent generation.  Once a Candida
 a child it is frozen as that child's parent/champion; comparison is direct-parent only.
 Full model retention is bounded while lineage metadata remains durable.
 """
+from persistence_coordinator import persist_schema
 import hashlib
 import json
 import time
@@ -65,7 +66,7 @@ def model_metadata(model):
 
 
 def ensure_lineage_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS agent_candidate_generations (
@@ -97,6 +98,8 @@ def ensure_lineage_tables(store):
                 ON agent_candidate_generations(parent_generation_id);
             """
         )
+
+    persist_schema(store, 'agent_candidate_lineage', create_schema)
 
 
 def _root_generation_id(root_agent_id):

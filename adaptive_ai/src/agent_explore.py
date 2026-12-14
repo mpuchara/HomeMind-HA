@@ -16,6 +16,7 @@ Candidate Shadow never creates an ActionIntent and never calls Executor/HA servi
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import json
 import sqlite3
 import time
@@ -66,7 +67,7 @@ def _table_exists(store, name):
 
 
 def ensure_explore_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS agent_explore_sessions (
@@ -94,6 +95,8 @@ def ensure_explore_tables(store):
                 ON agent_explore_sessions(live_owner_agent_id,status);
             """
         )
+
+    persist_schema(store, 'agent_explore', create_schema)
 
 
 def _row(store, session_id):

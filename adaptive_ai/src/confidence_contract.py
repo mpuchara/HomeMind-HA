@@ -11,6 +11,7 @@ locked so regular UI polling cannot enlarge the declared evidence set via option
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import json
 import math
 import time
@@ -987,7 +988,7 @@ def _probability_calibration_from_store(store, metric_id, model_key, scope_id,
 
 
 def ensure_tables(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS confidence_probability_episodes (
@@ -1072,6 +1073,8 @@ def ensure_tables(store):
             );
             """
         )
+
+    persist_schema(store, 'confidence_contract', create_schema)
     _ensure_pair_revision_tracking(store)
 
 

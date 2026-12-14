@@ -7,6 +7,7 @@ selection, policy inference, ActionIntent, Executor, qualification, or HA servic
 All Context Tournament decision events use deterministic event names/messages and
 structured numeric evidence.  There is deliberately no generated explanatory text.
 """
+from persistence_coordinator import persist_schema
 import math
 import threading
 from tournament_observation_clock import time
@@ -104,7 +105,7 @@ def install_context_events(service):
     if getattr(service, "_context_events_installed", False):
         return service
 
-    with service.store.lock, service.store.conn() as c:
+    def create_schema(c):
         c.execute(
             """CREATE TABLE IF NOT EXISTS context_tournament_event_state (
                    agent_id TEXT NOT NULL,
@@ -117,6 +118,8 @@ def install_context_events(service):
                    PRIMARY KEY(agent_id, entity_id)
                )"""
         )
+
+    persist_schema(service.store, 'context_tournament_events', create_schema)
 
     raw_event = service.store.event
     original_sync = service.sync_agent

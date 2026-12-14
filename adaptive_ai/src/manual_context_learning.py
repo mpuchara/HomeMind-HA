@@ -12,6 +12,7 @@ changes the live feature schema. Manual context evidence is retained for a later
 explicit schema-refresh/qualification step. Existing feature weights can still be migrated
 safely when that separate step is invoked; historical/raw archives are untouched.
 """
+from persistence_coordinator import persist_schema
 from collections import defaultdict
 import json
 import math
@@ -35,7 +36,7 @@ def _option(name, default):
 
 
 def _ensure_table(store):
-    with store.lock, store.conn() as c:
+    def create_schema(c):
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS manual_context_feedback (
@@ -52,6 +53,8 @@ def _ensure_table(store):
                 ON manual_context_feedback(agent_id, id DESC);
             """
         )
+
+    persist_schema(store, 'manual_context_learning', create_schema)
 
 
 def _candidate_snapshot(agent, state_map, registry, now=None):

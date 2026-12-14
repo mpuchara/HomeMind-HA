@@ -12,6 +12,7 @@ retire the complete label and request a clean Candidate rebuild from persisted h
 """
 from __future__ import annotations
 
+from persistence_coordinator import persist_schema
 import hashlib
 import json
 import math
@@ -93,7 +94,7 @@ class ManualFeedbackJournal:
                 pass
 
     def _migrate(self):
-        with self.store.lock, self.store.conn() as c:
+        def create_schema(c):
             c.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS manual_feedback_journal (
@@ -150,6 +151,8 @@ class ManualFeedbackJournal:
                     ON manual_feedback_effects(ref_type,ref_id);
                 """
             )
+
+        persist_schema(self.store, 'manual_feedback_contract', create_schema)
 
     def _decision_link(self, agent_id, selected_ts, decision_id=None, episode_id=None):
         """Resolve exact/nearby provenance without inventing historical attribution."""
