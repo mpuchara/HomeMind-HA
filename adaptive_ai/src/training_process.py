@@ -375,7 +375,9 @@ def _process_start_token(pid):
         pid = int(pid)
         if os.name == 'nt':
             return _windows_process_start_token(pid)
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        # QEMU user mode synthesizes /proc/<self>/stat with a different
+        # starttime. Read the actual thread-group leader from both processes.
+        stat = Path(f"/proc/{pid}/task/{pid}/stat").read_text(encoding="utf-8")
         return stat.rpartition(')')[2].split()[19]
     except (OSError, ValueError, IndexError):
         return None

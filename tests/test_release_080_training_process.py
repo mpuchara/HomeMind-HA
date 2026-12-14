@@ -196,6 +196,17 @@ class TrainingProcessContractTests(unittest.TestCase):
             self.assertFalse(_same_process_alive(os.getpid(), str(int(token) + 1)))
         self.assertFalse(_same_process_alive(99999999, None))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs")
+    def test_parent_token_matches_child_view(self):
+        token = _process_start_token(os.getpid())
+        self.assertIsNotNone(token)
+        result = subprocess.check_output([
+            sys.executable, "-c",
+            "import os; from training_process import _process_start_token; "
+            "print(_process_start_token(os.getppid()))",
+        ], cwd=Path(__file__).resolve().parents[1] / "adaptive_ai" / "src", text=True)
+        self.assertEqual(result.strip(), token)
+
     def test_descriptor_checksum_covers_versioned_job_payload(self):
         job = {
             "format": JOB_FORMAT, "version": JOB_VERSION,
