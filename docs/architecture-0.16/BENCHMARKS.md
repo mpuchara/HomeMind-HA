@@ -52,14 +52,14 @@ W kontenerze AMD64 uszkodzono stronÄ™ tabeli historii w bazie o rozmiarze 53 764
 
 ## 14 grudnia 2026, Windows, syntetyczny worker z cProfile
 
-480 kroków z automatyczn¹ selekcj¹ i kontekstem. Przed i po wprowadzeniu okna liczba stron pobranych przez CausalHomeStatistics wynios³a 1443 i 14, liczba przetworzonych wierszy zapytañ w obu próbach 2409, hash uczenia w obu próbach 2f2d77e8ba2c5b0be4405a1a0f79749b76310193471618dbda9cb33db0f09e23. Connection.execute 18230 i 16801, czas w³asny 0,649 i 0,317 s. statistics_at 2,894 i 1,601 s ³¹cznie z podwywo³aniami. Sleep 4,322 i 2,967 s. Inne obci¹¿enie hosta, pojedyncze przebiegi. Liczniki execute obejmuj¹ ca³y proces, pomijaj¹ inne API SQL i pobieranie wierszy.
+480 krokÃ³w z automatycznÄ… selekcjÄ… i kontekstem. Przed i po wprowadzeniu okna liczba stron pobranych przez CausalHomeStatistics wyniosÅ‚a 1443 i 14, liczba przetworzonych wierszy zapytaÅ„ w obu prÃ³bach 2409, hash uczenia w obu prÃ³bach 2f2d77e8ba2c5b0be4405a1a0f79749b76310193471618dbda9cb33db0f09e23. Connection.execute 18230 i 16801, czas wÅ‚asny 0,649 i 0,317 s. statistics_at 2,894 i 1,601 s Å‚Ä…cznie z podwywoÅ‚aniami. Sleep 4,322 i 2,967 s. Inne obciÄ…Å¼enie hosta, pojedyncze przebiegi. Liczniki execute obejmujÄ… caÅ‚y proces, pomijajÄ… inne API SQL i pobieranie wierszy.
 
-Oddzielny test tools/profile_shared_replay.py, trzy modele opublikowane i wczytane. Ka¿dy worker wykona³ 480 kroków i 1430 razy ponownie u¿y³ w³asnego okna. Pomiar przed optymalizacj¹ sortowania.
+Oddzielny test tools/profile_shared_replay.py, trzy modele opublikowane i wczytane. KaÅ¼dy worker wykonaÅ‚ 480 krokÃ³w i 1430 razy ponownie uÅ¼yÅ‚ wÅ‚asnego okna. Pomiar przed optymalizacjÄ… sortowania.
 
-| Agent | s | kroki/s z ca³ym procesem | execute / 1000 kroków | RSS szczyt B | odczyt/zapis B |
+| Agent | s | kroki/s z caÅ‚ym procesem | execute / 1000 krokÃ³w | RSS szczyt B | odczyt/zapis B |
 |---|---:|---:|---:|---:|---:|
 | 1 | 9,46 | 50,75 | 33694 | 56930304 | 10450069 / 1882001 |
 | 2 | 9,56 | 50,19 | 33677 | 57364480 | 10511010 / 1373067 |
 | 3 | 11,67 | 41,12 | 33677 | 57593856 | 10292661 / 1878977 |
 
-Próbkowanie psutil co oko³o 50 ms. I/O procesu nie mierzy fizycznych zapisów na kartê. Brak dowodu przyspieszenia 2× ani ponownego u¿ycia pamiêci miêdzy agentami.
+PrÃ³bkowanie psutil co okoÅ‚o 50 ms. I/O procesu nie mierzy fizycznych zapisÃ³w na kartÄ™. Brak dowodu przyspieszenia 2Ã— ani ponownego uÅ¼ycia pamiÄ™ci miÄ™dzy agentami.

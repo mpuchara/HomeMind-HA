@@ -80,4 +80,4 @@ Zdrowy worker Resume czyta doÅ›wiadczenia poprzedniego modelu z bazy gÅ‚Ã³wnej o
 
 ## 14 grudnia 2026
 
-Wznowiono od e0ae3683. e3283ed1 zawiera przerwan¹ zmianê oraz odmowê kopiowania przy niewiarygodnej projekcji. W G09 jedno okno CausalHomeStatistics obs³uguje dwa kursory w procesie. Ponowne u¿ycie zachowuje kontrolê granicy Ÿród³a. Indeks RAM pomija sortowanie i rekonstrukcjê kolumn ju¿ uporz¹dkowanych. Brak potwierdzenia wspó³dzielenia indeksu miêdzy procesami.
+Wznowiono od e0ae3683. e3283ed1 zawiera przerwanÄ… zmianÄ™ oraz odmowÄ™ kopiowania przy niewiarygodnej projekcji. W G09 jedno okno CausalHomeStatistics obsÅ‚uguje dwa kursory w procesie. Ponowne uÅ¼ycie zachowuje kontrolÄ™ granicy ÅºrÃ³dÅ‚a. Indeks RAM pomija sortowanie i rekonstrukcjÄ™ kolumn juÅ¼ uporzÄ…dkowanych. Brak potwierdzenia wspÃ³Å‚dzielenia indeksu miÄ™dzy procesami.

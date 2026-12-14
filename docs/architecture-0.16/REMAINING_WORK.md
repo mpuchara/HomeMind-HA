@@ -7,4 +7,4 @@
 5. Zdjąć zastąpione ścieżki runtime. Zamknąć macierz funkcjonalną, diagnostykę, fault injection i scenariusze 24/50/100 agentów.
 6. Zbudować ARM64/AMD64, zweryfikować czystą instalację i opublikować instalator TEST/RC. STABLE wymaga dodatkowo co najmniej 72 godzin na urządzeniu.
 
-Do pomiaru G09 u�y� python tools/profile_shared_replay.py (wymaga psutil). Por�wna� liczb� wywo�a� execute i wynik uczenia przy --agents 1 oraz osobno przebieg trzech proces�w. Wsp�dzielenie mi�dzy procesami wymaga potwierdzenia to�samo�ci zawarto�ci i zakresu mimo r�nych token�w sesji. Nie u�ywa� samego numeru ostatniego wiersza jako klucza.
+Do pomiaru G09 użyć python tools/profile_shared_replay.py (wymaga psutil). Porównać liczbę wywołań execute i wynik uczenia przy --agents 1 oraz osobno przebieg trzech procesów. Współdzielenie między procesami wymaga potwierdzenia tożsamości zawartości i zakresu mimo różnych tokenów sesji. Nie używać samego numeru ostatniego wiersza jako klucza.
