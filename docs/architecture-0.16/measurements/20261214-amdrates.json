@@ -1,0 +1,220 @@
+{
+  "fixture": {
+    "agents": 3,
+    "entities": 4,
+    "seeded_observations": 1920,
+    "archive_window_hours": 4.0
+  },
+  "recorder_requests": 7,
+  "control_requests": 0,
+  "cap_probe": {
+    "older_history_updated": true,
+    "evicted": 1,
+    "frozen_row_retained": true,
+    "disposable_row_evicted": true
+  },
+  "http_ms": [
+    12.81528600003412,
+    5.201752999994369,
+    4.817396999953871,
+    6.021952000025976,
+    5.424642999969365,
+    6.1564459999772225,
+    5.133311999998114,
+    7.333399999993162,
+    4.660985999976219,
+    5.2316729999688505,
+    5.276858000001994,
+    5.456487000003563
+  ],
+  "http_percentiles_ms": {
+    "p50": 5.276858000001994,
+    "p95": 12.81528600003412,
+    "p99": 12.81528600003412
+  },
+  "runs": [
+    {
+      "experiences": 479,
+      "benchmark_samples": 94,
+      "wall_seconds": 8.609,
+      "sequence": {
+        "chunks": 1,
+        "chunk_elapsed_seconds": 6.4732,
+        "phase_seconds": {
+          "benchmark_persist_seconds": 0.01993,
+          "causal_home_statistics_build_seconds": 0.006992,
+          "causal_home_statistics_validation_seconds": 2e-06,
+          "context_assessment_seconds": 0.0,
+          "experience_dedup_load_seconds": 0.004933,
+          "feature_snapshot_build_seconds": 1.210737,
+          "finalization_seconds": 0.5532,
+          "heldout_fold_seconds": 7e-06,
+          "policy_serialize_persist_seconds": 0.056819,
+          "provenance_load_seconds": 0.012379,
+          "qualification_seconds": 0.015304,
+          "ram_index_construction_seconds": 0.044,
+          "ram_replay_lookup_seconds": 0.066275,
+          "replay_seconds": 5.624,
+          "screening_seconds": 0.0,
+          "sqlite_fallback_seconds": 0.0,
+          "tiny_mlp_finalization_seconds": 0.395779,
+          "total_seconds": 6.4517,
+          "tracker_init_seconds": 0.047366,
+          "transition_edge_index_construction_seconds": 0.0143
+        },
+        "replay_rates": {
+          "driver_rows_per_second": 85.3485,
+          "tracker_sql_per_1000_driver_rows": 2997.9167
+        },
+        "counters": {
+          "continuation_cached_rows": 358,
+          "experience_dedup_cache_hits": 0,
+          "experience_dedup_cached_ids": 0,
+          "experience_dedup_db_loads": 1,
+          "feature_snapshot_builds": 1199,
+          "feature_snapshot_cache_hits": 0,
+          "feature_snapshot_cache_misses": 1199,
+          "feature_snapshot_duplicate_hits": 0,
+          "feature_snapshot_unique_timestamps": 1199,
+          "provenance_cache_hits": 0,
+          "provenance_cached_rows": 0,
+          "provenance_db_loads": 1,
+          "provenance_loaded_rows": 0,
+          "ram_replay_lookups": 1439,
+          "ram_replay_rows": 960,
+          "replay_driver_rows_planned": 480,
+          "replay_driver_rows_processed": 480,
+          "replay_tracker_sql_queries": 1439,
+          "rewarded_dwells": 479,
+          "screening_rows": 0,
+          "sqlite_fallback_lookups": 0,
+          "transition_edge_index_hits": 959,
+          "transition_edge_index_lookups": 959,
+          "transition_edge_source_rows": 482
+        }
+      }
+    },
+    {
+      "experiences": 480,
+      "benchmark_samples": 94,
+      "wall_seconds": 8.073,
+      "sequence": {
+        "chunks": 1,
+        "chunk_elapsed_seconds": 5.8255,
+        "phase_seconds": {
+          "benchmark_persist_seconds": 0.007685,
+          "causal_home_statistics_build_seconds": 0.003572,
+          "causal_home_statistics_validation_seconds": 1e-06,
+          "context_assessment_seconds": 0.0,
+          "experience_dedup_load_seconds": 0.003627,
+          "feature_snapshot_build_seconds": 1.151355,
+          "finalization_seconds": 0.4861,
+          "heldout_fold_seconds": 7e-06,
+          "policy_serialize_persist_seconds": 0.039403,
+          "provenance_load_seconds": 0.010327,
+          "qualification_seconds": 0.00836,
+          "ram_index_construction_seconds": 0.0481,
+          "ram_replay_lookup_seconds": 0.062101,
+          "replay_seconds": 5.0187,
+          "screening_seconds": 0.0,
+          "sqlite_fallback_seconds": 0.0,
+          "tiny_mlp_finalization_seconds": 0.351702,
+          "total_seconds": 5.7963,
+          "tracker_init_seconds": 0.038136,
+          "transition_edge_index_construction_seconds": 0.0232
+        },
+        "replay_rates": {
+          "driver_rows_per_second": 95.8416,
+          "tracker_sql_per_1000_driver_rows": 2997.921
+        },
+        "counters": {
+          "continuation_cached_rows": 359,
+          "experience_dedup_cache_hits": 0,
+          "experience_dedup_cached_ids": 0,
+          "experience_dedup_db_loads": 1,
+          "feature_snapshot_builds": 1201,
+          "feature_snapshot_cache_hits": 1,
+          "feature_snapshot_cache_misses": 1201,
+          "feature_snapshot_duplicate_hits": 1,
+          "feature_snapshot_unique_timestamps": 1201,
+          "provenance_cache_hits": 0,
+          "provenance_cached_rows": 1,
+          "provenance_db_loads": 1,
+          "provenance_loaded_rows": 1,
+          "ram_replay_lookups": 1442,
+          "ram_replay_rows": 962,
+          "replay_driver_rows_planned": 481,
+          "replay_driver_rows_processed": 481,
+          "replay_tracker_sql_queries": 1442,
+          "rewarded_dwells": 480,
+          "screening_rows": 0,
+          "sqlite_fallback_lookups": 0,
+          "transition_edge_index_hits": 961,
+          "transition_edge_index_lookups": 961,
+          "transition_edge_source_rows": 483
+        }
+      }
+    },
+    {
+      "experiences": 480,
+      "benchmark_samples": 94,
+      "wall_seconds": 8.264,
+      "sequence": {
+        "chunks": 1,
+        "chunk_elapsed_seconds": 6.1072,
+        "phase_seconds": {
+          "benchmark_persist_seconds": 0.008526,
+          "causal_home_statistics_build_seconds": 0.005955,
+          "causal_home_statistics_validation_seconds": 2e-06,
+          "context_assessment_seconds": 0.0,
+          "experience_dedup_load_seconds": 0.002564,
+          "feature_snapshot_build_seconds": 1.239701,
+          "finalization_seconds": 0.4852,
+          "heldout_fold_seconds": 7e-06,
+          "policy_serialize_persist_seconds": 0.034441,
+          "provenance_load_seconds": 0.006894,
+          "qualification_seconds": 0.008159,
+          "ram_index_construction_seconds": 0.0468,
+          "ram_replay_lookup_seconds": 0.068519,
+          "replay_seconds": 5.3306,
+          "screening_seconds": 0.0,
+          "sqlite_fallback_seconds": 0.0,
+          "tiny_mlp_finalization_seconds": 0.372623,
+          "total_seconds": 6.0782,
+          "tracker_init_seconds": 0.047684,
+          "transition_edge_index_construction_seconds": 0.0355
+        },
+        "replay_rates": {
+          "driver_rows_per_second": 90.2337,
+          "tracker_sql_per_1000_driver_rows": 2997.921
+        },
+        "counters": {
+          "continuation_cached_rows": 359,
+          "experience_dedup_cache_hits": 0,
+          "experience_dedup_cached_ids": 0,
+          "experience_dedup_db_loads": 1,
+          "feature_snapshot_builds": 1201,
+          "feature_snapshot_cache_hits": 1,
+          "feature_snapshot_cache_misses": 1201,
+          "feature_snapshot_duplicate_hits": 1,
+          "feature_snapshot_unique_timestamps": 1201,
+          "provenance_cache_hits": 0,
+          "provenance_cached_rows": 1,
+          "provenance_db_loads": 1,
+          "provenance_loaded_rows": 1,
+          "ram_replay_lookups": 1442,
+          "ram_replay_rows": 963,
+          "replay_driver_rows_planned": 481,
+          "replay_driver_rows_processed": 481,
+          "replay_tracker_sql_queries": 1442,
+          "rewarded_dwells": 480,
+          "screening_rows": 0,
+          "sqlite_fallback_lookups": 0,
+          "transition_edge_index_hits": 961,
+          "transition_edge_index_lookups": 961,
+          "transition_edge_source_rows": 488
+        }
+      }
+    }
+  ]
+}

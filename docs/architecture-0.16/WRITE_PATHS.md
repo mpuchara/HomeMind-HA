@@ -32,3 +32,9 @@ Przy Resume proces nadrzędny zapisuje zakresy odziedziczonych doświadczeń i n
 Przy samej luce Recorder prywatna generacja przechowuje metadane, kursory walidacji i wynik. Odczyt historii, obserwacji i provenance wykorzystuje widoki `TEMP` nad źródłem `mode=ro`. Synchronizacja pobiera porcje po 512 identyfikatorów i znaczników czasu. Uszkodzona strona tabeli historii z czytelnym indeksem encja–czas korzysta z tej projekcji. Worker zapisuje wtedy mapę luk i kursory diagnozy, a wiersze pobiera po kluczu głównym dopiero po dopasowaniu znacznika czasu w indeksie. Bez wiarygodnej mapy worker przerywa trening przed kopiowaniem archiwum.
 
 Okno odczytu obecności jest lokalne dla obiektu CausalHomeStatistics. Nie zapisuje danych na dysk. Zajmuje najwyżej 1/4 dostępnego po checkpointach budżetu i pomniejsza budżet kursorów. Przy zbyt gęstej grupie odczyt przechodzi przez ten sam strumień. Testowe porównanie kopii pozostaje dostępne poza nadzorowanym workerem.
+
+## Koordynator w runtime 14.12.2026
+
+main uruchamia PersistenceCoordinator. Store.persist przekazuje funkcję transakcji do wątku właściciela i odbiera wynik po zakończeniu transakcji. Dostępne są dwie ograniczone kolejki. Przy wyłączonym koordynatorze działa lokalna ścieżka narzędzi i testów. Zakres e114adcf i 9dabb153 obejmuje m.in. porcje archiwum, zapisy modelu, przygotowanie i aktywację generacji, operacje kolejki workflow, provenance, kontrakt obserwacji i podsumowania Candidate, w tym zablokowany Shadow.
+
+Granice transakcji przekazanej przez wywołującego pozostają wiążące. Bezpośrednie operacje przez conn, w szczególności złożony Correct i zagnieżdżone operacje, nadal wymagają przeniesienia. Nie wolno ponownie pobierać blokady wątku zlecającego wewnątrz callbacku. Zmierzyć oczekiwanie pod blokadą Store oraz opóźnienie priorytetowych operacji podczas nasycenia. Brak globalnej blokady zapisu poza właścicielem.

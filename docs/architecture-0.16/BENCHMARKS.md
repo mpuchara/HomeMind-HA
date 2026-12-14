@@ -63,3 +63,21 @@ Oddzielny test tools/profile_shared_replay.py, trzy modele opublikowane i wczyta
 | 3 | 11,67 | 41,12 | 33677 | 57593856 | 10292661 / 1878977 |
 
 Próbkowanie psutil co około 50 ms. I/O procesu nie mierzy fizycznych zapisów na kartę. Brak dowodu przyspieszenia 2× ani ponownego użycia pamięci między agentami.
+
+## 14.12.2026 — pomiary syntetyczne
+
+Pliki w measurements/20261214-*.json zawierają wybrane liczniki i czasy. Testy korzystają z lokalnego stubu Recorder. Metryka HTTP obejmuje 12 odczytów /api/agents podczas trzeciego treningu. Nie jest to pomiar podstawowego statusu ani Event → Intent. Test zawiera restart po dwóch modelach, odczyt Shadow, aktualizację starszego wiersza, ochronę zamrożonej obserwacji i kontrolę usuwania nadmiarowych danych. Nie obejmuje sterowania fizycznym urządzeniem.
+
+| Próba | Konfiguracja | Worker 1 / 2 / 3 [s] | p95 HTTP [ms] |
+| --- | --- | --- | --- |
+| rich2, Windows | 25 agentów, 240 encji, 2 152 480 wpisów | 1386,734 / 1034,109 / 1035,656 | 25,35 |
+| latest, AMD64, kod z etapu 6f5a2760 | 3 agentów, 4 encje, 1920 wpisów | 4,285 / 3,893 / 3,970 | 7,16 |
+| amdrates, AMD64, kod z etapu 70d146a9 | 3 agentów, 4 encje, 1920 wpisów | 8,609 / 8,073 / 8,264 | 12,82 |
+
+Próba rich2 wystartowała z etapu 740e45ba. Kolejne procesy mogły wczytać zmieniający się kod. Czas replayu wyniósł 1288,525 / 943,982 / 945,740 s. Z tego SQL poza indeksem RAM pochłonął 654,197 / 456,351 / 452,587 s. Ukończono po 28 porcji, 479/478/478 doświadczeń i 115/113/113 próbek benchmarku. Próby nie stanowią porównania wersji na identycznych danych. W tle działały inne procesy testowe.
+
+W osobnej próbie trzech procesów z 844a0a5c liczba trafień współdzielonej kolumny wynosiła 0/1/1, liczba wierszy wczytanych do indeksu 960/480/480. Pierwszy worker budował wspólną kolumnę, następne pobierały ją z pamięci rodzica. Kolumny celu, walidacja granicy, replay, model i benchmark pozostają indywidualne. Limit wynosi 12 MiB, 16 miejsc po 768 KiB. Zakres obejmuje binary_sensor i device_tracker. Restart rodzica zwalnia pamięć. Brak dowodu dwukrotnego przyspieszenia pełnego treningu.
+
+tools/profile_sparse_replay.py mierzy 100 krótkich okien 32 encji na jednej migawce z 192 000 zdarzeń plus dane bazowe testu. Każda metoda zwróciła te same 9600 wierszy, łącznie z opóźnionymi. Wariant pojedynczy trwał 11,360 s, grupowy 7,380 s, grupowy z indeksem received_ts 2,594 s. Liczniki zapytań trackera wyniosły 6402/102/102 wraz z inicjalizacją. Kolejność była stała, więc wynik może zależeć od rozgrzania cache. Pomiar dotyczy tylko odczytów.
+
+W amdrates uzyskano 85,35 / 95,84 / 90,23 wierszy sterownika replayu na sekundę i około 2998 zapytań dwóch trackerów na 1000 wierszy. To liczniki zapytań danych trackera. Wykluczają walidację granic i pozostałe zapytania runtime. Nie są miarą SQL w Live. Zestawy Windows obejmują 420 zaliczonych testów Candidate/Correct/workflow, 101 zapisów i obserwacji, 145 zaliczonych i 2 pominięte w regresjach WAL/treningu oraz 22 zaliczone testy sesji. Zestawy dotyczą kolejnych etapów i mogą się pokrywać.

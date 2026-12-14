@@ -1,6 +1,18 @@
 # Stan implementacji 0.16
 
-Gałąź lokalna `codex/storage-baseline-0.16.0` została wznowiona z `12f151c8`, dwa commity po `33f7e113`. Origin nie udostępnia ref tej gałęzi.
+## Aktualizacja 14.12.2026
+
+Wznowiono z e0ae3683 i zachowano wcześniejsze zmiany. Origin zawiera kolejne etapy na codex/storage-baseline-0.16.0. Nie wydano TEST/RC ani STABLE. Testy są syntetyczne. Produkcja HA i jej Recorder pozostają poza zakresem.
+
+- e3283ed1 obsługuje uszkodzone strony bez pełnej kopii historii. 8fced50e poprawia wymianę statusu Windows.
+- 9a93c705, c0173006 i e266d4a7 ograniczają koszt kontekstu, walidacji oraz odczytu indeksu. 844a0a5c dodaje współdzielone kolumny RAM.
+- 740e45ba sprawdza integralność przygotowanej generacji. 0a8201ae obsługuje ponowienia raportowania luk.
+- e114adcf i 9dabb153 podłączają koordynator do runtime. Pozostają bezpośrednie transakcje.
+- 6f5a2760 i 33a69c40 grupują odczyty do 32 encji i korzystają z indeksu czasu odbioru. 784ed558 naprawia identyfikację rodzica w QEMU.
+
+## Wcześniejsze etapy
+
+Gałąź lokalna `codex/storage-baseline-0.16.0` została wznowiona z `12f151c8`, dwa commity po `33f7e113`. To historyczny punkt startu. Gałąź jest już opublikowana w origin.
 
 Aktywna pętla HA przekazuje ramki stanu i komunikaty połączenia do konsumenta FIFO. Domyślne limity wynoszą 2048 rekordów i 16 MiB przechowywanych ramek, łącznie z wykonywanym rekordem. Licznik rekordów ogranicza dodatkowy narzut kopert. Konsument posiada sesję SQLite. REST zachowuje czas odbioru odpowiedzi i czeka na przyjęte ramki przed uzgodnieniem rewizji, z ograniczonym czasem oczekiwania.
 

@@ -1,0 +1,136 @@
+{
+  "fixture": {
+    "agents": 25,
+    "entities": 240,
+    "seeded_observations": 2152480,
+    "archive_window_hours": 167.91666666666666
+  },
+  "recorder_requests": 178,
+  "control_requests": 0,
+  "cap_probe": {
+    "older_history_updated": true,
+    "evicted": 1,
+    "frozen_row_retained": true,
+    "disposable_row_evicted": true
+  },
+  "http_ms": [
+    16.80579999992915,
+    4.414600000018254,
+    25.35169999828213,
+    3.3950000015465776,
+    19.792400000369526,
+    4.28009999995993,
+    4.035800000565359,
+    13.907599999583908,
+    3.3414000008633593,
+    19.006100001206505,
+    3.4623999999894295,
+    3.254900000683847
+  ],
+  "http_percentiles_ms": {
+    "p50": 4.28009999995993,
+    "p95": 25.35169999828213,
+    "p99": 25.35169999828213
+  },
+  "runs": [
+    {
+      "experiences": 479,
+      "benchmark_samples": 115,
+      "wall_seconds": 1386.734,
+      "sequence": {
+        "chunks": 28,
+        "chunk_elapsed_seconds": 1359.078,
+        "phase_seconds": {
+          "benchmark_persist_seconds": 0.496309,
+          "causal_home_statistics_build_seconds": 26.178052,
+          "causal_home_statistics_validation_seconds": 0.097185,
+          "context_assessment_seconds": 0.0001,
+          "continuation_seed_load_seconds": 0.09105,
+          "experience_dedup_load_seconds": 0.002075,
+          "feature_snapshot_build_seconds": 5.514265,
+          "finalization_seconds": 7.8993,
+          "heldout_fold_seconds": 9.4e-05,
+          "policy_serialize_persist_seconds": 1.743953,
+          "provenance_load_seconds": 0.214518,
+          "provenance_seed_refresh_seconds": 1.309913,
+          "qualification_seconds": 0.018086,
+          "ram_index_construction_seconds": 13.0028,
+          "ram_replay_lookup_seconds": 2.707806,
+          "replay_seconds": 1288.5254,
+          "screening_seconds": 0.0,
+          "sqlite_fallback_seconds": 654.196819,
+          "tiny_mlp_finalization_seconds": 0.17032,
+          "total_seconds": 1358.5089,
+          "tracker_init_seconds": 26.795449,
+          "transition_edge_index_construction_seconds": 0.0095
+        }
+      }
+    },
+    {
+      "experiences": 478,
+      "benchmark_samples": 113,
+      "wall_seconds": 1034.109,
+      "sequence": {
+        "chunks": 28,
+        "chunk_elapsed_seconds": 1006.0,
+        "phase_seconds": {
+          "benchmark_persist_seconds": 0.434476,
+          "causal_home_statistics_build_seconds": 22.378512,
+          "causal_home_statistics_validation_seconds": 0.067678,
+          "context_assessment_seconds": 0.0001,
+          "continuation_seed_load_seconds": 0.075306,
+          "experience_dedup_load_seconds": 0.001613,
+          "feature_snapshot_build_seconds": 4.196767,
+          "finalization_seconds": 8.6926,
+          "heldout_fold_seconds": 7.2e-05,
+          "policy_serialize_persist_seconds": 1.763169,
+          "provenance_load_seconds": 0.138513,
+          "provenance_seed_refresh_seconds": 1.5197,
+          "qualification_seconds": 0.021109,
+          "ram_index_construction_seconds": 12.0518,
+          "ram_replay_lookup_seconds": 2.259269,
+          "replay_seconds": 943.9821,
+          "screening_seconds": 0.0,
+          "sqlite_fallback_seconds": 456.351495,
+          "tiny_mlp_finalization_seconds": 0.214272,
+          "total_seconds": 1005.5083,
+          "tracker_init_seconds": 22.831285,
+          "transition_edge_index_construction_seconds": 0.0074
+        }
+      }
+    },
+    {
+      "experiences": 478,
+      "benchmark_samples": 113,
+      "wall_seconds": 1035.656,
+      "sequence": {
+        "chunks": 28,
+        "chunk_elapsed_seconds": 1000.578,
+        "phase_seconds": {
+          "benchmark_persist_seconds": 0.650971,
+          "causal_home_statistics_build_seconds": 22.327195,
+          "causal_home_statistics_validation_seconds": 0.064311,
+          "context_assessment_seconds": 0.0001,
+          "continuation_seed_load_seconds": 0.07905,
+          "experience_dedup_load_seconds": 0.001736,
+          "feature_snapshot_build_seconds": 4.160901,
+          "finalization_seconds": 4.3694,
+          "heldout_fold_seconds": 6e-05,
+          "policy_serialize_persist_seconds": 1.064074,
+          "provenance_load_seconds": 0.12469,
+          "provenance_seed_refresh_seconds": 1.532099,
+          "qualification_seconds": 0.019036,
+          "ram_index_construction_seconds": 9.9131,
+          "ram_replay_lookup_seconds": 2.284231,
+          "replay_seconds": 945.7395,
+          "screening_seconds": 0.0,
+          "sqlite_fallback_seconds": 452.586644,
+          "tiny_mlp_finalization_seconds": 0.187812,
+          "total_seconds": 1000.0777,
+          "tracker_init_seconds": 22.806274,
+          "transition_edge_index_construction_seconds": 0.0253
+        }
+      }
+    }
+  ]
+}

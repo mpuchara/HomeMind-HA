@@ -1,0 +1,17 @@
+{
+  "individual": {
+    "seconds": 11.359883700002683,
+    "rows": 9600,
+    "queries": 6402
+  },
+  "group": {
+    "seconds": 7.379973999995855,
+    "rows": 9600,
+    "queries": 102
+  },
+  "group_receipt_index": {
+    "seconds": 2.593852000005427,
+    "rows": 9600,
+    "queries": 102
+  }
+}
