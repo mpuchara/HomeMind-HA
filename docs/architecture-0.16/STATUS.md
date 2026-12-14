@@ -68,7 +68,7 @@ Nowe nadzorowane treningi na Linuksie tworzą bazę przygotowania, replayu i wyn
 
 Przy znanej luce Recorder i czytelnym SQLite worker odczytuje synchronizowane segmenty ze wspólnego źródła w trybie `mode=ro`. Widoki połączenia ograniczają historię i obserwacje do okna segmentu oraz czasu odbioru. Provenance ma zakres zamrożony podczas przygotowania. Po luce worker czeka na pierwszą dostępną obserwację każdej encji wymaganej do synchronizacji, a kontekst startuje bez checkpointu sprzed luki. Zmiana zamrożonego prefiksu wstrzymuje publikację.
 
-Jeżeli strona tabeli historii jest uszkodzona, a indeks encja–czas jest czytelny, worker diagnozuje brakujący ładunek partiami kluczy i zapisuje znaczniki luk oraz kursory. Dla każdego zaufanego segmentu szuka kluczy w tym indeksie przed odczytem wierszy z tabeli. Granice segmentów są przekazywane jako wartości SQLite, żeby zaokrąglenie literału nie przywracało wykluczonej obserwacji. Awaria indeksu używanego do mapowania lub brak możliwości weryfikacji metadanych nadal uruchamia izolowane odzyskiwanie.
+Jeżeli strona tabeli historii jest uszkodzona, a indeks encja–czas jest czytelny, worker diagnozuje brakujący ładunek partiami kluczy i zapisuje znaczniki luk oraz kursory. Dla każdego zaufanego segmentu szuka kluczy w tym indeksie przed odczytem wierszy z tabeli. Granice segmentów są przekazywane jako wartości SQLite, żeby zaokrąglenie literału nie przywracało wykluczonej obserwacji. Awaria indeksu używanego do mapowania lub brak możliwości weryfikacji metadanych przerywa przygotowanie nadzorowanego workera przed kopiowaniem historii (e3283ed1).
 
 Bezpośrednie testy Windows korzystają z lokalnego systemu plików. Fizyczne zapisy związane ze swapem systemowym i limity na Raspberry Pi wymagają pomiaru na urządzeniu.
 
@@ -77,3 +77,7 @@ Proces nadrzędny zapisuje nową generację doświadczeń porcjami do trwałego 
 Po przerwaniu zapisu proces nadrzędny wznawia po ostatnim zatwierdzonym ID workera. Po zakończonym zapisie może aktywować generację z rejestru także bez pliku bazy workera, jeśli zachował się sprawdzony deskryptor i wynik. Przed aktywacją ponownie sprawdza konfigurację, topologię, granicę wejścia, Correct i poprzednie modele.
 
 Zdrowy worker Resume czyta doświadczenia poprzedniego modelu z bazy głównej otwartej w `mode=ro`. Widok obejmuje zamrożone zakresy źródłowe do ID zapisanego w modelu oraz nowe rekordy z bazy workera. Przed aktywacją proces nadrzędny ponownie sprawdza granicę wejścia i poprzedni model, liczy źródłowe ID porcjami i dopisuje tylko nowe doświadczenia. Zapisane wcześniej ID pozostają widoczne po restarcie. Odzyskiwanie z kopią nadal porównuje jej odziedziczone doświadczenia z bazą główną. Rebuild publikuje niezależny zestaw.
+
+## 14 grudnia 2026
+
+Wznowiono od e0ae3683. e3283ed1 zawiera przerwan� zmian� oraz odmow� kopiowania przy niewiarygodnej projekcji. W G09 jedno okno CausalHomeStatistics obs�uguje dwa kursory w procesie. Ponowne u�ycie zachowuje kontrol� granicy �r�d�a. Indeks RAM pomija sortowanie i rekonstrukcj� kolumn ju� uporz�dkowanych. Brak potwierdzenia wsp�dzielenia indeksu mi�dzy procesami.

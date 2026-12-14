@@ -398,6 +398,10 @@ class TrainingWALTests(unittest.TestCase):
             self.assertEqual(list(shared._rows(825., 5000.)), expected_rows)
             for stamp in (884., 885., 1020., 1021., 1200., 1199., 4424., 4425., 4800.):
                 self.assertEqual(shared.statistics_at(stamp), legacy.statistics_at(stamp))
+            self.assertGreater(shared.window_hits, 0)
+            status = shared.status()
+            self.assertLessEqual(status['window_bytes'] + status['compressed_bytes'] + status['cursor_bytes'],
+                                 status['max_bytes'])
             self.assertTrue(shared.reusable_for(private, context, 825., 5000., shared_archive=source))
             read = stats.shared_causal_history_page
 
@@ -408,12 +412,17 @@ class TrainingWALTests(unittest.TestCase):
 
             with patch.object(stats, "shared_causal_history_page", side_effect=fail_second_page):
                 self.assertEqual(list(shared._rows(825., 5000.)), expected_rows)
+            shared.begin_chunk()
+            self.assertEqual(list(shared._query_rows(825., 885.)),
+                             [r for r in expected_rows if r['causal_at'] <= 885.])
             with closing(shared._rows(825., 5000.)) as rows:
                 next(rows)
                 with self.store.conn() as writer:
                     writer.execute("UPDATE entity_history SET state='changed' WHERE entity_id=? AND ts=940", (room,))
                 with self.assertRaises(TrainingInputChanged):
                     list(rows)
+            with self.assertRaises(TrainingInputChanged):
+                list(shared._query_rows(825., 885.))
 
     def test_training_count_matches_copy_across_count_slices(self):
         from storage import Store

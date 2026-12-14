@@ -20,7 +20,7 @@ from home_state import RoomBeliefModel
 from sqlite_background import is_sqlite_corruption
 from training_budget import TRAINING_BUDGET
 from training_snapshot import (
-    context_checkpoint_before, shared_causal_history_page, shared_history_before,
+    context_checkpoint_before, shared_causal_history_page, shared_history_before, shared_history_group_snapshot,
 )
 
 
@@ -46,6 +46,8 @@ class CausalHomeStatistics:
         self.bytes = self.rows = 0
         self._cursors = OrderedDict()
         self._cursor_revision = None
+        self._window = None
+        self.window_bytes = self.window_hits = 0
         self.query_calls = self.query_rows = self.cursor_hits = self.cursor_restores = 0
         self._build_scope = self._scope(context)
         source_digest = hashlib.sha256()
@@ -113,6 +115,8 @@ class CausalHomeStatistics:
         # keeping query counters local to the chunk and the existing 8 MiB budget.
         self._cursors.clear()
         self._cursor_revision = None
+        self._window = None
+        self.window_bytes = self.window_hits = 0
         self.query_calls = self.query_rows = self.cursor_hits = self.cursor_restores = 0
 
     @staticmethod
@@ -276,6 +280,62 @@ class CausalHomeStatistics:
         view.expire(timestamp)
         return view.graph, copy.deepcopy(model.dwell), copy.deepcopy(model.calibration)
 
+    def _query_rows(self, lo, hi):
+        # A single immutable lookahead shared by the forward and dwell cursors.
+        # Never retain a partial receipt group, even on a byte/row boundary.
+        if hi <= lo:
+            return
+        if self.shared_archive is None:
+            yield from self._rows(lo, hi)
+            return
+        if self._window and self._window[0] <= lo and hi <= self._window[1]:
+            path, boundary, _ = self.shared_archive
+            with self._reader(path) as reader:
+                with shared_history_group_snapshot(reader, boundary, self.entities):
+                    pass
+            self.window_hits += 1
+        else:
+            self._window = None
+            self.window_bytes = 0
+            limit = min((self.max_bytes - self.bytes) // 4,
+                        self.max_bytes - self.bytes - sum(c[3] for c in self._cursors.values()))
+            if limit < 512 or hi - lo >= 3600.:
+                yield from self._rows(lo, hi)
+                return
+            end = min(self.end, lo + 3600.)
+            rows = []
+            used = 256
+            with closing(self._rows(lo, end)) as stream:
+                for row in stream:
+                    size = sys.getsizeof(row) + sum(sys.getsizeof(k) + sys.getsizeof(v)
+                                                    for k, v in row.items())
+                    if len(rows) >= self.PAGE_ROWS or used + size + sys.getsizeof(rows) + 512 > limit:
+                        if row['causal_at'] <= hi:
+                            # Stream a dense prefix once without a second SQL scan.
+                            yield from rows
+                            yield row
+                            for tail in stream:
+                                if tail['causal_at'] > hi:
+                                    break
+                                yield tail
+                            return
+                        end = max(hi, rows[-1]['causal_at']) if rows else hi
+                        if end == row['causal_at']:
+                            while rows and rows[-1]['causal_at'] == end:
+                                rows.pop()
+                            end = max(hi, rows[-1]['causal_at']) if rows else hi
+                        break
+                    rows.append(row)
+                    used += size
+            self.window_bytes = used + sys.getsizeof(rows)
+            self._window = (lo, end, rows)
+        rows = self._window[2]
+        first = bisect.bisect_right(rows, lo, key=lambda row: row['causal_at'])
+        for i in range(first, len(rows)):
+            if rows[i]['causal_at'] > hi:
+                break
+            yield rows[i]
+
     def statistics_at(self, timestamp, *, cursor='default'):
         timestamp = float(timestamp)
         self.query_calls += 1
@@ -296,6 +356,8 @@ class CausalHomeStatistics:
         if revision != self._cursor_revision:
             self._cursors.clear()
             self._cursor_revision = revision
+            self._window = None
+            self.window_bytes = 0
         previous = self._cursors.pop(cursor, None)
         if previous is not None and previous[0] == index and previous[1] <= timestamp:
             _, lo, model, model_bytes = previous
@@ -310,13 +372,13 @@ class CausalHomeStatistics:
             lo = self.times[index]
             model_bytes = None
             self.cursor_restores += 1
-        for row in self._rows(lo, timestamp):
+        for row in self._query_rows(lo, timestamp):
             self._observe(model, row)
             self.query_rows += 1
             model_bytes = None
         if model_bytes is None:
             model_bytes = self._model_bytes(model)
-        remaining = max(0, self.max_bytes - self.bytes)
+        remaining = max(0, self.max_bytes - self.bytes - self.window_bytes)
         if model_bytes <= remaining:
             self._cursors[cursor] = (index, timestamp, model, model_bytes)
             while len(self._cursors) > 2 or sum(item[3] for item in self._cursors.values()) > remaining:
@@ -332,6 +394,7 @@ class CausalHomeStatistics:
                 'compressed_bytes': self.bytes,
                 'query_calls': self.query_calls, 'query_rows': self.query_rows,
                 'cursor_hits': self.cursor_hits, 'cursor_restores': self.cursor_restores,
+                'window_bytes': self.window_bytes, 'window_hits': self.window_hits,
                 'cursor_entries': len(self._cursors),
                 'cursor_bytes': sum(item[3] for item in self._cursors.values()),
                 'max_bytes': self.max_bytes}

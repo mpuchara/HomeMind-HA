@@ -49,3 +49,17 @@ Rozszerzona prÃ³ba z siedmioma dniami i ponad 2,14 mln obserwacji zakoÅ„czyÅ‚a p
 Przy luce Recorder przygotowanie i synchronizacja w kontenerze AMD64 sprawdziÅ‚y 40 988 rekordÃ³w i wyznaczyÅ‚y dwa segmenty. Baza ÅºrÃ³dÅ‚owa miaÅ‚a 53 764 096 bajtÃ³w. Prywatna baza zajÄ™Å‚a 172 032 bajty przy limicie 29 360 128 bajtÃ³w i nie zawieraÅ‚a skopiowanych wierszy historii. Wymuszona kopia tego samego zestawu zakoÅ„czyÅ‚a siÄ™ bÅ‚Ä™dem `sqlite_full`. Osobna, mniejsza prÃ³ba treningowa potwierdziÅ‚a zgodnoÅ›Ä‡ polityki i benchmarku ze Å›cieÅ¼kÄ… kopiujÄ…cÄ….
 
 W kontenerze AMD64 uszkodzono stronÄ™ tabeli historii w bazie o rozmiarze 53 764 096 bajtÃ³w. Odczyt zweryfikowanych segmentÃ³w zwrÃ³ciÅ‚ 40 933 wiersze. Diagnoza wskazaÅ‚a 55 niedostÄ™pnych rekordÃ³w, a przygotowanie zajÄ™Å‚o 188 416 bajtÃ³w `tmpfs` przy limicie 29 360 128 bajtÃ³w. Kopia tego samego archiwum zakoÅ„czyÅ‚a siÄ™ `sqlite_full`. W odrÄ™bnym, mniejszym teÅ›cie rzeczywisty worker opublikowaÅ‚ tÄ™ samÄ… politykÄ™ i benchmark co Å›cieÅ¼ka kopiujÄ…ca.
+
+## 14 grudnia 2026, Windows, syntetyczny worker z cProfile
+
+480 kroków z automatyczn¹ selekcj¹ i kontekstem. Przed i po wprowadzeniu okna liczba stron pobranych przez CausalHomeStatistics wynios³a 1443 i 14, liczba przetworzonych wierszy zapytañ w obu próbach 2409, hash uczenia w obu próbach 2f2d77e8ba2c5b0be4405a1a0f79749b76310193471618dbda9cb33db0f09e23. Connection.execute 18230 i 16801, czas w³asny 0,649 i 0,317 s. statistics_at 2,894 i 1,601 s ³¹cznie z podwywo³aniami. Sleep 4,322 i 2,967 s. Inne obci¹¿enie hosta, pojedyncze przebiegi. Liczniki execute obejmuj¹ ca³y proces, pomijaj¹ inne API SQL i pobieranie wierszy.
+
+Oddzielny test tools/profile_shared_replay.py, trzy modele opublikowane i wczytane. Ka¿dy worker wykona³ 480 kroków i 1430 razy ponownie u¿y³ w³asnego okna. Pomiar przed optymalizacj¹ sortowania.
+
+| Agent | s | kroki/s z ca³ym procesem | execute / 1000 kroków | RSS szczyt B | odczyt/zapis B |
+|---|---:|---:|---:|---:|---:|
+| 1 | 9,46 | 50,75 | 33694 | 56930304 | 10450069 / 1882001 |
+| 2 | 9,56 | 50,19 | 33677 | 57364480 | 10511010 / 1373067 |
+| 3 | 11,67 | 41,12 | 33677 | 57593856 | 10292661 / 1878977 |
+
+Próbkowanie psutil co oko³o 50 ms. I/O procesu nie mierzy fizycznych zapisów na kartê. Brak dowodu przyspieszenia 2× ani ponownego u¿ycia pamiêci miêdzy agentami.

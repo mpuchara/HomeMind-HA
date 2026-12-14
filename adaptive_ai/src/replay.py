@@ -202,7 +202,11 @@ class _RAMEntityTimeline:
 
     def finalize(self):
         count = len(self.ids)
-        if count > 1:
+        # Archive pages normally arrive in event order. Late receipts or
+        # descending seeds can break it, including ties on the timestamp.
+        if any(self.ts[i] < self.ts[i - 1] or
+               (self.ts[i] == self.ts[i - 1] and self.ids[i] < self.ids[i - 1])
+               for i in range(1, count)):
             order = sorted(range(count), key=lambda i: (self.ts[i], self.ids[i]))
             self.ids = self._reordered(self.ids, order)
             self.ts = self._reordered(self.ts, order)
@@ -212,6 +216,10 @@ class _RAMEntityTimeline:
             self.attributes_codes = self._reordered(self.attributes_codes, order)
             self.user_codes = self._reordered(self.user_codes, order)
             self.source_codes = self._reordered(self.source_codes, order)
+        if all(self.available[i] >= self.available[i - 1] for i in range(1, count)):
+            self.received_order = array("I", range(count))
+            self.received_sorted = self.available[:]
+            return
         receive_order = sorted(
             range(count),
             key=lambda i: (self.available[i], self.ts[i], self.ids[i]),
