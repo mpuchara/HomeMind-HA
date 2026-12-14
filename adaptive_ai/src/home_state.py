@@ -220,7 +220,11 @@ class RoomBeliefModel:
                 or event_ts > float(ts)
                 or received_ts > float(ts)):
             return 0.0
-        params = self._params(source.get('role'))
+        return self._visible_freshness(source, ts, event_ts, self._params(source.get('role')))
+
+    def _visible_freshness(self, source, ts, event_ts, params):
+        if source.get('value') is None:
+            return 1.0
         state_since = self._source_timestamp(source, 'state_since_ts', event_ts)
         # A new report from a stateful presence source confirms the continued
         # state. Re-receiving the same HA event advances only received_ts, so a
@@ -259,7 +263,7 @@ class RoomBeliefModel:
                 0.0, min(1.0, float(source.get('semantic_reliability', 1.0) or 0.0))
             )
             evidence_comm = comm * semantic_reliability
-            fresh = self._freshness(source, ts)
+            fresh = self._visible_freshness(source, ts, event_ts, params) if available else 0.0
             try:
                 q = max(0.0, min(1.0, float(source.get('value')))) if source.get('value') is not None else None
             except (TypeError, ValueError):
@@ -788,10 +792,10 @@ class RoomBeliefModel:
         factor = self._factor(float(ts) - float(dwell['ts']))
         return soon * factor / (alive * factor + 2.0)
 
-    def forecast(self, area, ts):
+    def forecast(self, area, ts, *, include_evidence=True):
         with self.lock:
             ts = float(ts)
-            belief = self._fuse_room(area, ts) if area else {
+            belief = self._fuse_room(area, ts, include_evidence=include_evidence) if area else {
                 'occupancy': .5, 'uncertainty': 1.0, 'observability': 0.0,
                 'known': False, 'evidence_sources': [], 'direct_active': [],
             }

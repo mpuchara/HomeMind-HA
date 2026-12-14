@@ -1071,7 +1071,9 @@ class HistoricalHomeView:
         if not area:
             return
         self.context.prepare_home_reliability(self.home, area, ts)
-        base = self.home.forecast(area, ts)
+        # Adaptive hysteresis consumes the forecast and raw sources, never
+        # the diagnostic deep copies returned to external forecast callers.
+        base = self.home.forecast(area, ts, include_evidence=False)
         self.context.augment_home_forecast(
             self.home, area, base, ts,
             presence_model=self.adaptive,
