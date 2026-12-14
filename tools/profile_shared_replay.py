@@ -15,6 +15,7 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'adaptive_ai/src'), str(ROOT / 'tests')]
 from test_release_080_training_process import ActualWorkerSmoke
+from replay_columns import parent_environment
 
 
 def main():
@@ -31,6 +32,7 @@ def main():
         def __init__(self, command, *pos, **kw):
             self.trace_worker = isinstance(command, list) and '--worker' in command
             if self.trace_worker:
+                kw["env"].update(parent_environment())
                 command = command.copy()
                 self.profile = str(Path(directory) / f'{len(reports)}.prof')
                 setup = (f'import cProfile,atexit;p=cProfile.Profile();'
@@ -74,7 +76,9 @@ def main():
             if not self.trace_worker or self.returncode:
                 return
             wall = time.perf_counter() - self.started
-            phases = json.loads(self.result.read_text())['training_phase_timings']
+            result = json.loads(self.result.read_text(encoding='utf-8'))
+            phases = result['training_phase_timings']
+            phases['ram_index'] = result.get('training_ram_replay_index')
             steps = phases['replay_driver_rows_processed']
             stats = pstats.Stats(self.profile).strip_dirs().stats
             sql = [v for k, v in stats.items() if 'sqlite3.' in k[2] and "'execute'" in k[2]]

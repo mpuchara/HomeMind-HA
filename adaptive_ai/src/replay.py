@@ -358,6 +358,7 @@ class RAMReplayIndex:
         self.sql_queries = 0
         self.rows_loaded = 0
         self.shared_index_entities = 0
+        self.column_hits = self.column_stores = 0
         self.shared_timelines = set()
         self.archive_source = None
         self.lookup_calls = 0
@@ -441,6 +442,18 @@ class RAMReplayIndex:
     def _load_shared_entity(self, reader, boundary, eid, remaining_bytes):
         from training_snapshot import shared_history_asof_page, shared_history_page
 
+        import replay_columns
+        from training_snapshot import archive_entity_snapshot, HISTORY_EVENTS
+
+        key = replay_columns.key_for(boundary, eid, self)
+        if key is not None:
+            mapping = replay_columns.worker_mapping()
+            cached = _RAMEntityTimeline(eid)
+            if mapping is not None and replay_columns.load(mapping, key, cached, remaining_bytes):
+                with archive_entity_snapshot(reader, boundary, HISTORY_EVENTS, eid):
+                    self.column_hits += 1
+                    return cached
+            del cached
         timeline = _RAMEntityTimeline(eid)
         floor = boundary["history_window"]["start_ts"]
 
@@ -494,6 +507,8 @@ class RAMReplayIndex:
         if not load_window(floor, self.cover_start, late=True):
             return None
         timeline.finalize()
+        if key is not None and mapping is not None and replay_columns.save(mapping, key, timeline):
+            self.column_stores += 1
         return timeline
 
     @classmethod
@@ -648,6 +663,7 @@ class RAMReplayIndex:
             "sql_queries": int(self.sql_queries),
             "rows_loaded": int(self.rows_loaded),
             "shared_index_entities": int(self.shared_index_entities),
+            "column_hits": self.column_hits, "column_stores": self.column_stores,
             "lookup_calls": int(self.lookup_calls),
             "lookup_rows": int(self.lookup_rows),
             "fallback_lookups": int(self.fallback_lookups),

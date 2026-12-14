@@ -420,6 +420,11 @@ class Preparation:
         tables = self.state.setdefault('verified_tables', {}) if verify else self.state['tables']
         metric = tables.setdefault(table,dict(source_rows_scanned=0,rows_copied=0,bytes_copied=0,copy_strategy=strategy))
         last = saved.get('last')
+        digest = None
+        if verify and history and last is None and fence_entity and fence_entity.startswith(('binary_sensor.', 'device_tracker.')):
+            import replay_columns
+            if replay_columns.worker_mapping() is not None:
+                digest = hashlib.sha256()
         metric.update(query_key=query_key,previous_cursor=last,current_cursor=last)
         self.emit(table,strategy,True)
         # Larger archive pages amortize source seeks, guards and durable cursor writes.
@@ -458,6 +463,8 @@ class Preparation:
                     with closing(self.sql(self.src,'execute',sql,values)) as cursor:
                         batch, size, fetched = self.read_page(cursor,page_limit)
             if not batch:
+                if digest is not None:
+                    replay_columns.register(self.state['boundary'], fence_entity, causal_seed, digest.digest())
                 if checkpoint:
                     self.state['queries'][query_key] = dict(done=True,last=last)
                     if strategy in ('entity_time_keyset', 'shared_history_validation'):
@@ -486,6 +493,8 @@ class Preparation:
                     if not math.isfinite(float(row['ts'])):
                         raise RecoveryUnavailable('Non-finite history timestamp')
                     json.loads(row['attributes_json'])
+                    if digest is not None:
+                        digest.update(repr(tuple(row)).encode())
             if verify:
                 # Save only the validation cursor. Recovery starts with its own
                 # copy cursor and never treats these as copied records.

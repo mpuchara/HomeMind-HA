@@ -51,6 +51,43 @@ class RAMReplayIndexParityTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_columns_are_scoped_checked_and_detached_from_replaced_slots(self):
+        import replay_columns as cache
+        from replay import _RAMEntityTimeline
+        from unittest.mock import patch
+
+        index = self.build_index()
+        entity = 'sensor.a'
+        timeline = index.timelines[entity]
+        memory = bytearray(cache.SIZE)
+        boundary = dict(token='db', history_window=dict(token='agent1', start_ts=4.), end_ts=50.)
+        with patch.object(cache, '_verified', {}):
+            cache.register(boundary, entity, False, b'history')
+            self.assertIsNone(cache.key_for(boundary, entity, index))
+            cache.register(boundary, entity, True, b'seed')
+            key = cache.key_for(boundary, entity, index)
+            self.assertTrue(cache.save(memory, key, timeline))
+            boundary['history_window']['token'] = 'agent2'
+            self.assertIsNone(cache.key_for(boundary, entity, index))
+            cache.register(boundary, entity, False, b'history')
+            cache.register(boundary, entity, True, b'seed')
+            self.assertEqual(cache.key_for(boundary, entity, index), key)
+            loaded = _RAMEntityTimeline(entity)
+            self.assertTrue(cache.load(memory, key, loaded, index.max_bytes))
+            self.assertFalse(cache.load(memory, key, _RAMEntityTimeline(entity), 10))
+            memory[(key[0] % cache.COUNT) * cache.SLOT + cache.HEADER.size + 10] ^= 1
+            self.assertFalse(cache.load(memory, key, _RAMEntityTimeline(entity), index.max_bytes))
+            self.assertEqual(loaded.interval_rows(20., 35.), timeline.interval_rows(20., 35.))
+            self.assertEqual(loaded.bulk_before(34., 64), timeline.bulk_before(34., 64))
+            for field in ('cover_start', 'cover_end', 'seed_rows'):
+                with patch.object(index, field, getattr(index, field) + 1):
+                    self.assertNotEqual(cache.key_for(boundary, entity, index), key)
+            cache.register(boundary, entity, True, b'new seed')
+            self.assertNotEqual(cache.key_for(boundary, entity, index), key)
+            cache.register(boundary, entity, True, b'seed')
+            cache.register(boundary, entity, False, b'corrected')
+            self.assertNotEqual(cache.key_for(boundary, entity, index), key)
+
     def test_bulk_and_interval_queries_match_sqlite_with_late_receipt(self):
         index = self.build_index()
         base = SQLiteTemporalTracker(

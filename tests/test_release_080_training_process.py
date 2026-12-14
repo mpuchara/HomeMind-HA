@@ -803,8 +803,13 @@ class ActualWorkerSmoke(unittest.TestCase):
         self.assertEqual(result["agent_mode"], "shadow")
 
     def test_three_sequential_agents_publish_shared_history_models_and_reload(self):
-        result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
-                                         inherit_storage_budget=True, prior_agent_count=2)
+        from replay_columns import parent_environment
+        cache = parent_environment()
+        with patch.dict(os.environ, cache):
+            result = self.run_worker_fixture(samples=480, corruption_recovery=True, qualify=True,
+                                             inherit_storage_budget=True, prior_agent_count=2)
+        if cache:
+            self.assertEqual(result["column_hits"], [0, 1, 1])
         self.assertEqual(result["shared_models_reloaded"], 3)
         self.assertEqual(result["history_recovery"]["history_payload_mode"], "shared_verified")
 
@@ -874,6 +879,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                              context_payload=False, split_sequence=False, fail_shared_replay=False,
                              prior_agent_count=0, resume_worker=False):
         with tempfile.TemporaryDirectory(prefix="hm-worker-smoke-") as root:
+            column_hits = []
             db = Path(root) / "adaptive_ai.db"
             store = Store(db)
             # Production creates the Observation Contract journal schema in the realtime
@@ -1121,6 +1127,7 @@ class ActualWorkerSmoke(unittest.TestCase):
                     first_result = json.loads(Path(first_job['result_path']).read_text())
                     self.assertEqual(proc.returncode, 0, first_result)
                     self.assertTrue(first_result['ok'],first_result)
+                    column_hits.append(first_result['training_ram_replay_index']['column_hits'])
                     self.assertEqual(first_result["history_recovery"]["history_payload_mode"], "shared_verified")
                     from history_recovery import publish_generation
                     publish_generation(store, first_result['generation_path'], healthy['id'], first_job['agent_fingerprint'], agent_config_fingerprint)
@@ -1542,6 +1549,7 @@ runpy.run_path(args[0],run_name='__main__')
             return {
                 "fixture_agents": len(store.list_agents()),
                 "shared_models_reloaded": shared_models_reloaded,
+                "column_hits": column_hits + [(result.get('training_ram_replay_index') or {}).get('column_hits', 0)],
                 "resume": resume_stats,
                 "fixture_state_entities": len(state_map),
                 "sequence_chunks_completed": result.get('sequence_chunks_completed'),

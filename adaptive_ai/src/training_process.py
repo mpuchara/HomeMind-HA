@@ -1699,6 +1699,8 @@ def _run_isolated_training_attempt_with_status(history,start_ts,end_ts,job,job_p
     env["ADAPTIVE_AI_TRAINING_WORKER"] = "1"
     env.pop("ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY", None)
     if job.get("training_generation"):
+        from replay_columns import parent_environment
+        env.update(parent_environment())
         env["ADAPTIVE_AI_TRAINING_SOURCE_READ_ONLY"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     env.pop(STATUS_ENV, None)
