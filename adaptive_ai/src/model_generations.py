@@ -235,7 +235,7 @@ def stage_experiences(store, trained, agent_id, generation_id, job_id, base_gene
     identity = (agent_id, job_id, base_generation, model_json, lifecycle_json, neural_json, publication_json)
     if cancelled():
         raise InterruptedError("Training generation staging cancelled")
-    with store.lock, store.conn() as connection:
+    def register(connection):
         connection.execute("BEGIN IMMEDIATE")
         inserted = connection.execute(
             """INSERT OR IGNORE INTO training_model_generations(
@@ -256,10 +256,10 @@ def stage_experiences(store, trained, agent_id, generation_id, job_id, base_gene
         ).fetchone()
         if tuple(stored)[:-2] != identity:
             raise RecoveryUnavailable("Training generation identity changed")
-        source_cursor = stored["source_cursor"]
-        if stored["status"] == "ready":
-            return
-    while True:
+        return None if stored["status"] == "ready" else stored["source_cursor"]
+
+    source_cursor = store.persist("generation_register", register)
+    while source_cursor is not None:
         if cancelled():
             raise InterruptedError("Training generation staging cancelled")
         with closing(trained.execute(
@@ -267,7 +267,7 @@ def stage_experiences(store, trained, agent_id, generation_id, job_id, base_gene
             "WHERE agent_id=? AND id>? ORDER BY id LIMIT 129", (agent_id, source_cursor),
         )) as cursor:
             rows, has_more = bounded_archive_batch(cursor, ARCHIVE_REPLAY_PAGE_BYTES, max_rows=128)
-        with store.lock, store.conn() as connection:
+        def append_page(connection):
             connection.execute("BEGIN IMMEDIATE")
             state = connection.execute(
                 "SELECT status,source_cursor FROM training_model_generations WHERE generation_id=?", (generation_id,),
@@ -279,8 +279,7 @@ def stage_experiences(store, trained, agent_id, generation_id, job_id, base_gene
             if state["status"] != "staging":
                 raise RecoveryUnavailable("Training generation is no longer available for staging")
             if source_cursor != state["source_cursor"]:
-                source_cursor = state["source_cursor"]
-                continue
+                return state["source_cursor"]
             if rows:
                 connection.executemany(
                     f"INSERT INTO historical_experiences({EXPERIENCE_NAMES},generation_id) "
@@ -293,9 +292,11 @@ def stage_experiences(store, trained, agent_id, generation_id, job_id, base_gene
                             experience_count=experience_count+? WHERE generation_id=?""",
                     (rows[-1]["id"], watermark, len(rows), generation_id),
                 )
-                source_cursor = rows[-1]["id"]
             if not has_more:
                 connection.execute(
                     "UPDATE training_model_generations SET status='ready' WHERE generation_id=?", (generation_id,),
                 )
                 return
+            return rows[-1]["id"]
+
+        source_cursor = store.persist("generation_page", append_page)

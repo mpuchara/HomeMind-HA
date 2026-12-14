@@ -135,6 +135,7 @@ def initialize_runtime():
         from storage import STORE as runtime_store
         STORE = runtime_store
         STORE.start_wal_keeper()
+        STORE.start_persistence()
         STORE.start_runtime_cache()
         STORE.start_wal_checkpoint()
         prepare_runtime_extensions()
@@ -881,6 +882,9 @@ def shutdown_runtime():
                 stop_checkpoint()
             except Exception:
                 traceback.print_exc()
+        stop_writer = getattr(STORE, "stop_persistence", None)
+        if callable(stop_writer):
+            stop_writer()
         stop_keeper = getattr(STORE, "stop_wal_keeper", None)
         if callable(stop_keeper):
             try:

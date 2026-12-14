@@ -44,6 +44,7 @@ class Store:
         self._confidence_cache_stats = dict(written=0, lock_skips=0, busy_skips=0,
                                             pressure_skips=0, transaction_skips=0)
         self._connection_session = threading.local()
+        self._persistence = None
         self._runtime_sqlite_cache = None
         self._wal_keeper_lock = threading.RLock()
         self._wal_keeper = None
@@ -241,6 +242,28 @@ class Store:
     def stop_storage_retention(self):
         if self._retention_worker is not None:
             self._retention_worker.stop()
+
+    def start_persistence(self):
+        from persistence_coordinator import PersistenceCoordinator
+        with self.lock:
+            if self.training_worker_process or self._persistence is not None:
+                return False
+            self._persistence = PersistenceCoordinator(self)
+            return True
+
+    def stop_persistence(self):
+        if self._persistence is not None:
+            self._persistence.close()
+
+    def persist(self, name, operation, *, durable=False):
+        # Hold the existing caller-side ordering barrier until unmigrated
+        # transactions no longer rely on it. The writer never takes this lock.
+        with self.lock:
+            nested = getattr(self._connection_session, 'correct_label', None)
+            if self._persistence is None or nested is not None:
+                with self.conn(durable=durable) as connection:
+                    return operation(connection)
+            return self._persistence.submit(name, operation, durable=durable)
 
     def start_runtime_cache(self):
         if self.training_worker_process or self._runtime_sqlite_cache is not None:
@@ -1096,7 +1119,7 @@ class Store:
             return 0
         ids = list(latest)
         placeholders = ",".join("?" for _ in ids)
-        with self.lock, self.conn() as c:
+        def write(c):
             guard = getattr(self, "training_publish_guard", None)
             if callable(guard):
                 # Validate immediately before the atomic model upsert. A clean worker
@@ -1136,14 +1159,16 @@ class Store:
                    ON CONFLICT(agent_id) DO UPDATE SET model_json=excluded.model_json, updated_at=excluded.updated_at""",
                 packed,
             )
-        return len(packed)
+            return len(packed)
+
+        return self.persist("save_models_batch", write)
 
     def save_model(self, agent_id, model):
         self.save_models_batch([(agent_id, model)])
 
     def restore_model_snapshot(self, agent_id, model):
         """Restore an exact pre-job model without recalculating its history watermark."""
-        with self.lock, self.conn() as c:
+        def write(c):
             if model is None:
                 c.execute("DELETE FROM rl_models WHERE agent_id=?", (str(agent_id),))
             else:
@@ -1157,12 +1182,14 @@ class Store:
                         iso_now(),
                     ),
                 )
+
+        self.persist("restore_model_snapshot", write)
         self.touch_agent_index()
 
     def restore_training_chunk_snapshot(self, agent_id, agent, model):
         """Rollback a rejected/aborted isolated chunk to its exact pre-chunk lifecycle."""
         agent = dict(agent or {})
-        with self.lock, self.conn() as c:
+        def write(c):
             if model is None:
                 c.execute("DELETE FROM rl_models WHERE agent_id=?", (str(agent_id),))
             else:
@@ -1201,19 +1228,23 @@ class Store:
                     str(agent_id),
                 ),
             )
+
+        self.persist("restore_training_chunk_snapshot", write)
         self.touch_agent_index()
 
     def discard_uncommitted_experiences(self, agent_id):
-        with self.lock, self.conn() as c:
+        def write(c):
             c.execute("BEGIN IMMEDIATE")
             model = c.execute("SELECT model_json FROM rl_models WHERE agent_id=?", (agent_id,)).fetchone()
             watermark = int(json.loads(model[0]).get('_history_watermark', 0)) if model else 0
             c.execute(f'DELETE FROM historical_experiences WHERE agent_id=? AND id>? AND generation_id={ACTIVE_EXPERIENCE}',
                       (agent_id, watermark))
 
+        self.persist("discard_uncommitted_experiences", write)
+
     def clear_learning(self, agent_id):
         """Full rebuild reset. Raw entity_history is intentionally retained."""
-        with self.lock, self.conn() as c:
+        def write(c):
             # User feedback is an audit/preference record, retained across rebuilds.
             c.execute("DELETE FROM historical_experiences WHERE agent_id=?", (agent_id,))
             c.execute("DELETE FROM rl_models WHERE agent_id=?", (agent_id,))
@@ -1223,6 +1254,8 @@ class Store:
                        benchmark_source=NULL, benchmark_detail_json='{}', benchmark_updated_at=NULL,
                        training_cursor_ts=NULL, training_window_start_ts=NULL, training_window_end_ts=NULL,
                        training_progress=0, training_updated_at=? WHERE id=?""", (iso_now(), agent_id))
+
+        self.persist("clear_learning", write)
         self.touch_agent_index()
         self.event(agent_id, "warning", "learning_reset",
                    "Full rebuild reset: policy/benchmark/cursor cleared; local raw history retained", None)
@@ -1237,22 +1270,26 @@ class Store:
         # intentionally separate. A completed pass with a persisted model may remain in
         # Shadow even when it did not clear the Control benchmark; interrupted/error
         # PAUSED states stay fully paused unless the caller explicitly marks completion.
-        with self.lock, self.conn() as c:
+        def write(c):
             has_model = c.execute("SELECT 1 FROM rl_models WHERE agent_id=? LIMIT 1", (agent_id,)).fetchone() is not None
             completed_shadow = bool(shadow_after_completion and has_model and state in ("qualified", "paused"))
             mode = "shadow" if state == "qualified" or completed_shadow else "paused"
             c.execute("""UPDATE agents SET training_state=?, benchmark_score=?, benchmark_samples=?, benchmark_source=?,
                        benchmark_detail_json=?, benchmark_updated_at=?, mode=?, training_updated_at=? WHERE id=?""",
                       (state, score, int(samples), source, raw, iso_now(), mode, iso_now(), agent_id))
+
+        self.persist("set_training_state", write)
         self.touch_agent_index()
 
     def set_training_progress(self, agent_id, start_ts, cursor_ts, end_ts):
         start_ts = float(start_ts); cursor_ts = float(cursor_ts); end_ts = float(end_ts)
         progress = 1.0 if end_ts <= start_ts else clamp((cursor_ts - start_ts) / (end_ts - start_ts), 0.0, 1.0)
-        with self.lock, self.conn() as c:
+        def write(c):
             c.execute("""UPDATE agents SET training_window_start_ts=?, training_cursor_ts=?, training_window_end_ts=?,
                        training_progress=?, training_updated_at=? WHERE id=?""",
                       (start_ts, cursor_ts, end_ts, progress, iso_now(), agent_id))
+
+        self.persist("set_training_progress", write)
 
     def set_partial_benchmark(self, agent_id, stat):
         # Finalization only needs the agent row. Avoid COUNT/AVG subqueries over the
@@ -1272,10 +1309,12 @@ class Store:
         }
         detail["origin_counts"] = dict(detail["counts"]["origin_counts"])
         raw = json.dumps(detail, separators=(",", ":"), ensure_ascii=False)
-        with self.lock, self.conn() as c:
+        def write(c):
             c.execute("""UPDATE agents SET benchmark_score=?, benchmark_samples=?, benchmark_source='recorded-behaviour',
                        benchmark_detail_json=?, benchmark_updated_at=?, training_updated_at=? WHERE id=?""",
                       (score, int(stat.get("samples") or 0), raw, iso_now(), iso_now(), agent_id))
+
+        self.persist("set_partial_benchmark", write)
 
     def training_agent_ids(self, unstarted_only=False):
         with self.conn() as c:
@@ -1384,7 +1423,7 @@ class Store:
                  row["message"], json.dumps(row.get("data")) if row.get("data") is not None else None)
                 for row in batch
             ]
-            with self.conn() as c:
+            def write(c):
                 c.executemany(
                     "INSERT INTO events(created_at,agent_id,level,kind,message,data_json) VALUES(?,?,?,?,?,?)",
                     packed,
@@ -1395,6 +1434,8 @@ class Store:
                         "DELETE FROM events WHERE id < COALESCE((SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET 4999),-1)"
                     )
                     self._event_prune_batches = 0
+
+            self.persist("flush_events", write)
             with self._event_lock:
                 for row in batch:
                     cached = dict(row)
@@ -1469,7 +1510,7 @@ class Store:
 
     def archive_upsert(self, entity_id, ts, state, attributes=None, user_id=None, source="live"):
         attrs = json.dumps(attributes or {}, separators=(",", ":"), ensure_ascii=False)
-        with self.lock, self.conn() as c:
+        def write(c):
             revision = self._next_entity_history_revision(c)
             c.execute(
                 """INSERT INTO entity_history(
@@ -1492,6 +1533,8 @@ class Store:
                     attrs, user_id, source, revision,
                 ),
             )
+
+        self.persist("archive_upsert", write)
 
     @staticmethod
     def pack_archive_row(row):
@@ -1517,8 +1560,11 @@ class Store:
             return 0
         from recorder_metrics import add
         admission_started=time.perf_counter()
-        with self.lock, self.conn() as c, c.storage_batch():
-            add('sqlite_admission_seconds',time.perf_counter()-admission_started)
+        def write(c):
+            with c.storage_batch():
+                return insert(c)
+
+        def insert(c):
             insert_started=time.perf_counter()
             revision = self._next_entity_history_revision(c)
             versioned = [(*item, revision) for item in packed]
@@ -1550,8 +1596,10 @@ class Store:
                            CASE WHEN excluded.source='live' THEN excluded.received_ts
                                 ELSE COALESCE(entity_history.received_ts, excluded.received_ts) END)""",
             )
-            add('sqlite_insert_and_dedup_seconds',time.perf_counter()-insert_started)
-            commit_started=time.perf_counter()
+            return insert_started, time.perf_counter()
+        insert_started, commit_started = self.persist('archive_packed_batch', write)
+        add('sqlite_admission_seconds',insert_started-admission_started)
+        add('sqlite_insert_and_dedup_seconds',commit_started-insert_started)
         add('sqlite_commit_and_release_seconds',time.perf_counter()-commit_started)
         add('archive_payload_rows',len(packed))
         add('archive_commits',1)
@@ -1758,7 +1806,7 @@ class Store:
             )
             for row in rows
         ]
-        with self.lock, self.conn() as c:
+        def write(c):
             before = int(c.total_changes)
             c.executemany(
                 INSERT_ACTIVE_EXPERIENCE,
@@ -1766,17 +1814,21 @@ class Store:
             )
             return max(0, int(c.total_changes) - before)
 
+        return self.persist("add_historical_experiences_batch", write)
+
     def add_historical_experience(self, agent_id, target_history_id, action_index, action_value, reward, dwell_seconds, features, user_id=None):
         packed = self._pack_historical_experience(
             agent_id, target_history_id, action_index, action_value,
             reward, dwell_seconds, features, user_id,
         )
-        with self.lock, self.conn() as c:
+        def write(c):
             cur = c.execute(
                 INSERT_ACTIVE_EXPERIENCE,
                 (*packed, packed[0], packed[0], packed[1]),
             )
             return cur.rowcount > 0
+
+        return self.persist("add_historical_experience", write)
 
     def list_historical_experiences(self, agent_id, limit=1000):
         with self.conn() as c:
@@ -1829,12 +1881,14 @@ class Store:
                            {key: value for key, value in values.items() if self._meta_cache.get(key) != value})
             if not changed:
                 return False
-            with self.conn() as c:
+            def write(c):
                 c.executemany(
                     "INSERT INTO app_meta(key,value) VALUES(?,?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     changed.items(),
                 )
+
+            self.persist("meta_set_many", write)
             if nested:
                 # The outer Correct transaction owns commit. Read the committed values
                 # under the Store lock in case an intervening writer changed a key.
@@ -1862,7 +1916,7 @@ class Store:
         """
         key, model_json = str(key), str(model_json)
         with self.lock:
-            with self.conn() as c:
+            def write(c):
                 c.execute(
                     "INSERT INTO app_meta(key,value) VALUES(?,?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
@@ -1876,6 +1930,8 @@ class Store:
                     (float(ts), model_json),
                 )
                 c.execute("DELETE FROM adaptive_presence_checkpoints WHERE ts<?", (float(cutoff),))
+
+            self.persist("save_adaptive_presence_checkpoint", write)
             with self._meta_lock:
                 self._meta_cache[key] = model_json
 

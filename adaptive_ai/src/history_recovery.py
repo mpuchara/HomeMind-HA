@@ -202,11 +202,12 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
     if generation_already_published(store, agent_id, job_id):
         return
     ensure_tables(store)
-    with store.lock, store.conn() as conn:
+    def ensure_publication_tables(conn):
         conn.execute('CREATE TABLE IF NOT EXISTS training_generation_backup(agent_id TEXT PRIMARY KEY,agent_json TEXT,model_json TEXT,neural_json TEXT)')
         if job_id:
             conn.execute('CREATE TABLE IF NOT EXISTS __training_published_jobs ('
                          'agent_id TEXT PRIMARY KEY, job_id TEXT NOT NULL)')
+    store.persist("publication_schema", ensure_publication_tables)
     if not Path(path).is_file() and job_id and publication_token:
         if before_activation is not None:
             before_activation()
@@ -314,7 +315,7 @@ def publish_generation(store, path, agent_id, expected_fingerprint, fingerprint,
 def _activate_generation(store, agent_id, expected_fingerprint, fingerprint, generation_id, job_id, cancelled):
     from training_snapshot import release_training_windows
 
-    with store.lock, store.conn() as conn:
+    def activate(conn):
         conn.execute("BEGIN IMMEDIATE")
         if _publication_receipt(conn, agent_id, job_id):
             return
@@ -372,4 +373,5 @@ def _activate_generation(store, agent_id, expected_fingerprint, fingerprint, gen
         release_training_windows(conn, (manifest.get('snapshot_lifecycle') or {}).get('boundary'))
         if job_id:
             conn.execute('INSERT OR REPLACE INTO __training_published_jobs VALUES(?,?)', (agent_id, job_id))
+    store.persist("generation_activate", activate, durable=True)
     store.touch_agent_index()

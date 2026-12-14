@@ -631,6 +631,8 @@ class RealRecoveryTests(unittest.TestCase):
             )], before_rows)
 
     def test_ready_generation_rejects_modified_metadata_after_scratch_loss(self):
+        self.store.start_persistence()
+        self.addCleanup(self.store.stop_persistence)
         agent, before = self._trained_generation()
         aid = agent['id']
         args = (self.store, self.destination, aid, agent_config_fingerprint(agent), agent_config_fingerprint)
@@ -663,6 +665,10 @@ class RealRecoveryTests(unittest.TestCase):
         self.assertEqual(published['marker'], 'trained')
         publish_generation(*args, **options)
         self.assertEqual(self.store.get_model(aid), published)
+        metrics = self.store._persistence.snapshot()
+        self.assertEqual(metrics['committed']['generation_activate'], 1)
+        self.assertEqual(metrics['committed']['generation_page'], 1)
+        self.assertEqual(metrics['failures'], 2)
 
     def test_correct_arriving_after_staging_prevents_activation(self):
         import history_recovery
