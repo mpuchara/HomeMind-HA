@@ -411,6 +411,9 @@ class TrainingWALTests(unittest.TestCase):
                 expected = legacy.statistics_at(stamp)
                 self.assertEqual(shared.statistics_at(stamp), expected)
                 self.assertEqual(indexed.statistics_at(stamp), expected)
+            self.assertGreater(indexed.prefix_hits, 0)
+            self.assertLessEqual(indexed.prefix_bytes + indexed.bytes + indexed.status()['cursor_bytes'],
+                                 indexed.max_bytes)
             self.assertGreater(shared.window_hits, 0)
             status = shared.status()
             self.assertLessEqual(status['window_bytes'] + status['compressed_bytes'] + status['cursor_bytes'],

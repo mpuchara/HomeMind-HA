@@ -69,18 +69,40 @@ class CausalHomeStatistics:
             self._fingerprint_row(source_digest, row)
             self._observe(model, row, learn=False)
         model.reset_movement_state()
+        self._checkpoint_dropped = False
+        self._prefixes = []
+        self.prefix_bytes = self.prefix_hits = 0
         self._save(model, self.start)
         interval = max(300.0, (self.end - self.start) / 64.0)
         boundary = self.start + interval
+        last_stamp = self.start
+        next_prefix = 128
         for row in self._rows(self.start, self.end):
             self._fingerprint_row(source_digest, row)
             available = self._available(row)
+            # Extra seek points must never expire a hypothesis or split ties.
+            # Only use a prefix inside the same canonical checkpoint interval.
+            if (self.ram_index is not None and self.rows >= next_prefix
+                    and last_stamp < available <= boundary and last_stamp > self.times[-1]
+                    and self.prefix_bytes < self.max_bytes // 2):
+                blob = self._encode(model)
+                size = sys.getsizeof(blob) + 128
+                if self.prefix_bytes + size <= self.max_bytes // 2:
+                    self._prefixes.append((last_stamp, blob))
+                    self.prefix_bytes += size
+                next_prefix = self.rows + 128
+            last_stamp = available
             while boundary < available and boundary < self.end:
                 model.expire(boundary)
                 self._save(model, boundary)
                 boundary += interval
             self._observe(model, row)
             self.rows += 1
+        # Canonical checkpoints always have first claim on the budget. A
+        # missing canonical checkpoint changes which expiries replay applies.
+        if self.bytes + self.prefix_bytes > self.max_bytes or self._checkpoint_dropped:
+            self._prefixes.clear()
+            self.prefix_bytes = 0
         self.source_fingerprint = source_digest.digest()
         self.identity = hashlib.sha256(
             repr((self.CONTRACT, self.start, self.end, context.registry_revision,
@@ -275,12 +297,16 @@ class CausalHomeStatistics:
                       evidence=self.context.evidence_metadata(eid),
                       event_ts=float(row['ts']), received_ts=self._available(row))
 
-    def _save(self, model, timestamp):
+    def _encode(self, model):
         raw = {'stats': model.export(), 'runtime': {name: getattr(model, name) for name in self.FIELDS},
                'area_sources': {area: sorted(ids) for area, ids in model.area_sources.items()},
                'arrivals': list(model.arrivals)}
-        blob = zlib.compress(json.dumps(raw, separators=(',', ':')).encode())
+        return zlib.compress(json.dumps(raw, separators=(',', ':')).encode())
+
+    def _save(self, model, timestamp):
+        blob = self._encode(model)
         if self.bytes + len(blob) > self.max_bytes:
+            self._checkpoint_dropped = True
             if not self.snapshots:
                 raise ValueError('initial causal home checkpoint exceeds memory budget')
             return
@@ -396,17 +422,22 @@ class CausalHomeStatistics:
             self._window = None
             self.window_bytes = 0
         previous = self._cursors.pop(cursor, None)
-        if previous is not None and previous[0] == index and previous[1] <= timestamp:
+        lo, blob = self.times[index], self.snapshots[index]
+        if self._prefixes:
+            pos = bisect.bisect_right(self._prefixes, timestamp, key=lambda pair: pair[0]) - 1
+            if pos >= 0 and self._prefixes[pos][0] > lo:
+                lo, blob = self._prefixes[pos]
+        if previous is not None and previous[0] == index and lo <= previous[1] <= timestamp:
             _, lo, model, model_bytes = previous
             self.cursor_hits += 1
         else:
-            raw = json.loads(zlib.decompress(self.snapshots[index]))
+            self.prefix_hits += int(lo > self.times[index])
+            raw = json.loads(zlib.decompress(blob))
             model = RoomBeliefModel(self.context.options.get('home_model_half_life_days', 45), raw['stats'])
             for name, value in raw['runtime'].items():
                 setattr(model, name, value)
             model.area_sources = {area: set(ids) for area, ids in raw['area_sources'].items()}
             model.arrivals.extend((area, stamp) for area, stamp in raw['arrivals'])
-            lo = self.times[index]
             model_bytes = None
             self.cursor_restores += 1
         for row in self._query_rows(lo, timestamp):
@@ -415,7 +446,7 @@ class CausalHomeStatistics:
             model_bytes = None
         if model_bytes is None:
             model_bytes = self._model_bytes(model)
-        remaining = max(0, self.max_bytes - self.bytes - self.window_bytes)
+        remaining = max(0, self.max_bytes - self.bytes - self.prefix_bytes - self.window_bytes)
         if model_bytes <= remaining:
             self._cursors[cursor] = (index, timestamp, model, model_bytes)
             while len(self._cursors) > 2 or sum(item[3] for item in self._cursors.values()) > remaining:
@@ -428,6 +459,7 @@ class CausalHomeStatistics:
     def status(self):
         return {'contract': self.CONTRACT, 'direct_sources': len(self.entities),
                 'index_rows': self.index_rows, 'shared_pages': self.shared_pages, 'source_rows': self.rows, 'snapshots': len(self.times),
+                'prefix_bytes': self.prefix_bytes, 'prefix_hits': self.prefix_hits,
                 'compressed_bytes': self.bytes,
                 'query_calls': self.query_calls, 'query_rows': self.query_rows,
                 'cursor_hits': self.cursor_hits, 'cursor_restores': self.cursor_restores,
